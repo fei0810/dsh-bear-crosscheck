@@ -1,0 +1,427 @@
+// Browser extension loaded by the DSH client module loader.
+window.__ModuleLoader__.load({
+  id: 'dsh-bear-crosscheck',
+  factory: require => {
+    const React = require('react');
+    const h = React.createElement;
+    const { useState, useEffect } = React;
+    const id = 'dsh-bear-crosscheck';
+    const kind = 'bear-evidence';
+    const CRED_REFS = [
+      'BEAR_BOHRIUM_ACCESS_KEY',
+      'BEAR_EXA_API_KEYS',
+      'BEAR_PARALLEL_API_KEYS',
+      'BEAR_S2_API_KEYS',
+      'BEAR_NCBI_API_KEY',
+      'BEAR_OPENALEX_API_KEYS',
+    ];
+    const SUPP_TITLE_RE = /^(?:supplemental|supplementary)\s+(?:information|material|materials|data|file|files|figure|table|appendix)\b|^figure\s+\d+\s*[—–-]\s*figure\s+supplement\b|^(?:additional\s+file|multimedia\s+component)\s+\d+\b/i;
+    const verdict = { keep: '可保留', revise: '建议改写', omit: '建议移除此处引用', unverified: '待核实' };
+    const css = `
+      .bear-review{box-sizing:border-box;background:var(--dsw-alias-card-fill,#fff);color:var(--dsw-alias-label-primary,#22352f);border:1px solid var(--dsw-alias-border-l2,#cbd8d2);border-radius:var(--dsw-radius-lg,10px);padding:16px;font:14px/1.6 system-ui,sans-serif;overflow-wrap:anywhere}
+      .bear-review *{box-sizing:border-box}.bear-review h3{font-size:16px;margin:0}.bear-review p,.bear-review blockquote{margin:8px 0}
+      .bear-review .actions{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin:10px 0 0}
+      .bear-review button,.bear-review a{font:inherit;font-size:13px;color:var(--dsw-alias-label-primary,#205544);background:var(--dsw-alias-bg-layer-3,#fff);border:1px solid var(--dsw-alias-border-l3,#b5cbc2);border-radius:var(--dsw-radius-sm,6px);padding:4px 10px;cursor:pointer;text-decoration:none;transition:background 100ms ease,border-color 100ms ease}
+      .bear-review button:hover,.bear-review a:hover{background:var(--dsw-alias-interactive-bg-hover-solid,#e4f0e9)}
+      .bear-review button[aria-pressed=true]{background:var(--dsw-alias-state-business-tertiary,#e4f0e9);border-color:var(--dsw-alias-state-business-primary,#205544);color:var(--dsw-alias-label-primary,#205544)}
+      .bear-review button:disabled{opacity:.5;cursor:default}
+      .bear-review .sentence{border-top:1px solid var(--dsw-alias-border-l2,#dce4df);padding:12px 0 4px;margin-top:12px}
+      .bear-review small,.bear-papers p{color:var(--dsw-alias-label-secondary,#53665e)}
+      .bear-review .manuscript{white-space:pre-wrap}.bear-review mark{color:inherit;background:rgba(245,178,39,.26);border-radius:3px;padding:1px 3px}
+      body[data-ds-dark-theme] .bear-review mark{background:rgba(247,173,49,.24);color:var(--dsw-alias-label-primary,#f5f7fa)}
+      .bear-review blockquote{border-inline-start:3px solid var(--dsw-alias-state-business-primary,#75a18e);padding:4px 12px;white-space:pre-wrap;font:15px/1.65 Georgia,serif;color:var(--dsw-alias-label-primary,inherit)}
+      .bear-review textarea,.bear-review input{font:inherit;background:var(--dsw-alias-bg-base,#fff);color:var(--dsw-alias-label-primary,#22352f);border:1px solid var(--dsw-alias-border-l4,#98afa3);border-radius:var(--dsw-radius-sm,6px);padding:6px 8px;width:100%}
+      .bear-papers{padding:10px 14px;margin:8px 0}.bear-papers summary{cursor:pointer;font-weight:600}.bear-papers summary small{font-weight:400}
+      .bear-papers ol{padding-left:22px;margin:0}.bear-papers li{padding:7px 0}.bear-papers li a,.bear-papers li a:hover{font:inherit;color:var(--dsw-alias-link,#185744);background:transparent;text-decoration:underline;text-underline-offset:3px;border:0;padding:0}
+      .bear-papers li small{display:block}.bear-papers p{font-size:13px}
+      .bear-review textarea{min-height:72px}.bear-review .pending{color:var(--dsw-alias-state-warn-label,#835611)}
+      body[data-ds-dark-theme] .bear-review .pending{color:var(--dsw-alias-state-warn-secondary,#f7ad31)}
+      .bear-review :focus-visible,.bear-cfg :focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#17694d);outline-offset:2px}
+      .bear-cfg{box-sizing:border-box;background:var(--dsw-alias-bg-module-platform,rgba(127,127,127,.10));color:var(--dsw-alias-label-primary,inherit);border:1px solid var(--dsw-alias-border-l3,rgba(127,127,127,.28));border-radius:10px;padding:16px;font:13px/1.6 system-ui,sans-serif;margin:8px 0}
+      .bear-cfg *{box-sizing:border-box}.bear-cfg h4{margin:0 0 8px;font-size:14px;font-weight:600}
+      .bear-cfg .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;margin:10px 0}
+      .bear-cfg label{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--dsw-alias-label-secondary,inherit)}
+      .bear-cfg input,.bear-cfg select{font:inherit;font-size:13px;color:var(--dsw-alias-label-primary,inherit);background:var(--dsw-alias-bg-layer-3,rgba(127,127,127,.12));border:1px solid var(--dsw-alias-border-l4,rgba(127,127,127,.35));border-radius:6px;padding:6px 9px;width:100%}
+      .bear-cfg option{background:var(--dsw-alias-bg-base,#1e1f22);color:var(--dsw-alias-label-primary,inherit)}
+      .bear-cfg .row{display:flex;gap:8px;align-items:center}.bear-cfg .row input{flex:1}
+      .bear-cfg .actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-top:12px}
+      .bear-cfg button{font:inherit;font-size:13px;color:var(--dsw-alias-label-primary,inherit);background:var(--dsw-alias-bg-layer-3,rgba(127,127,127,.15));border:1px solid var(--dsw-alias-border-l4,rgba(127,127,127,.35));border-radius:6px;padding:5px 12px;cursor:pointer}
+      .bear-cfg button.primary{background:var(--dsw-alias-state-business-primary,#1f7a5c);color:#fff;border-color:transparent}
+      .bear-cfg button:disabled{opacity:.5;cursor:default}
+      .bear-cfg details{margin-top:12px;border-top:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.2));padding-top:10px}
+      .bear-cfg summary{cursor:pointer;font-weight:500}.bear-cfg small{display:block;color:var(--dsw-alias-label-tertiary,#888);margin-top:3px}
+    `;
+    const btn = (label, onClick, extra) => h('button', { type: 'button', onClick, ...extra }, label);
+    function highlight(text, focus) {
+      const start = focus ? text.indexOf(focus) : -1;
+      return start < 0 ? text : h(React.Fragment, null, text.slice(0, start), h('mark', null, focus), text.slice(start + focus.length));
+    }
+    function changed(original, revision) {
+      let left = 0, right = 0;
+      while (left < original.length && left < revision.length && original[left] === revision[left]) left++;
+      while (right < original.length - left && right < revision.length - left &&
+        original[original.length - right - 1] === revision[revision.length - right - 1]) right++;
+      return h(React.Fragment, null, revision.slice(0, left), h('mark', null, revision.slice(left, revision.length - right)), revision.slice(revision.length - right));
+    }
+    function formatSectionLabel(raw) {
+      const s = typeof raw === 'string' ? raw.trim() : '';
+      if (!s) return '';
+      let m = /^(?:s|sec)[_-]?(\d+[a-z0-9._-]*)$/i.exec(s);
+      if (m) return '第 ' + m[1] + ' 节';
+      m = /^(?:fig|figure)[_-]?(\d+[a-z0-9._-]*)$/i.exec(s);
+      if (m) return '图 ' + m[1];
+      m = /^(?:tbl|table)[_-]?(\d+[a-z0-9._-]*)$/i.exec(s);
+      if (m) return '表 ' + m[1];
+      return s;
+    }
+    function place(ref) {
+      const paper = new URL(ref.url);
+      const rawLoc = ref.section || (!ref.page && paper.hash.slice(1));
+      const location = [ref.page && '第 ' + ref.page + ' 页', formatSectionLabel(rawLoc)].filter(Boolean).join(' · ');
+      return [ref.scope === 'abstract_only' && '仅摘要', paper.hostname, location].filter(Boolean).join(' · ');
+    }
+    const citation = ref => '[' + place(ref) + '](<' + ref.url + '>)';
+    function Evidence({ review, row, index, select }) {
+      const item = review.items[row], ref = item?.evidence[index];
+      if (!ref) return h('p', null, '暂未定位到对应的原文段落。');
+      return h('section', { className: 'bear-review', 'aria-label': '原文对照' }, h('style', null, css),
+        h('h3', null, '原文对照'), h('small', null, '稿件第 ' + (row + 1) + ' 句'),
+        h('p', null, highlight(item.original, ref.focus)),
+        item.revision && item.revision !== item.original && h('p', null, highlight(item.revision, ref.focus)),
+        h('div', { className: 'actions', 'aria-label': '选择出处' }, item.evidence.map((r, i) =>
+          btn('出处 ' + (i + 1), () => select(i), { key: r.id + i, 'aria-pressed': i === index }))),
+        h('p', null, h('strong', null, ref.title || '论文原文')), h('small', null, place(ref)),
+        ref.layout === 'region' ? h('p', { className: 'pending' }, '此处包含公式或跨栏排版，建议打开原页核对。') :
+          !ref.layout && ref.page && /#page=/.test(ref.url) ? h('p', null, '历史会话摘录，请打开原文页面核对。') :
+          h('blockquote', null, ref.before, h('mark', null, ref.quote), ref.after),
+        h('a', { href: ref.url, target: '_blank', rel: 'noopener noreferrer' }, ref.layout === 'region' ? '打开原页区域' : '查看论文原文'));
+    }
+    function Pane({ useTabInfo }) {
+      const { tab } = useTabInfo();
+      const params = tab.navigation.params;
+      const [choice, setChoice] = useState(null);
+      if (!params?.review) return null;
+      const selected = choice?.navigation === tab.navigation.revision ? choice.index : params.index;
+      return h(Evidence, { ...params, index: selected, select: index => setChoice({ navigation: tab.navigation.revision, index }) });
+    }
+    function reviewMarkdown(review, states) {
+      let text = '', cursor = 0;
+      const notes = [];
+      for (const [i, item] of review.items.entries()) {
+        const state = states[i] || {};
+        text += review.draft.slice(cursor, item.at);
+        const sentence = state.accepted ? item.revision : state.edit ?? item.original;
+        text += sentence;
+        cursor = item.at + item.original.length;
+        const status = state.accepted ? '已采纳' : state.edit != null ? '已编辑，待复核' : '未采纳';
+        notes.push('### 第 ' + (i + 1) + ' 句 · ' + status, '原句：' + item.original,
+          verdict[item.decision] + (item.reason ? '。' + item.reason : ''), '当前稿句：' + sentence,
+          ...item.evidence.map(ref => (ref.layout === 'region' ? '需对照原页核实。' : '> ' + ref.quote) + '\n\n' + citation(ref)), '');
+      }
+      const paragraph = (text + review.draft.slice(cursor)).trim();
+      return { paragraph, record: '# 有据可查 · 核对记录\n\n' + paragraph + '\n\n' + notes.join('\n\n') };
+    }
+    async function save(record, reviewId) {
+      const name = '有据可查-' + reviewId + '.md';
+      if (window.showSaveFilePicker) {
+        const handle = await window.showSaveFilePicker({ suggestedName: name, types: [{ description: 'Markdown', accept: { 'text/markdown': ['.md'] } }] });
+        const out = await handle.createWritable();
+        await out.write(record);
+        await out.close();
+        return '核对记录已保存';
+      }
+      const url = URL.createObjectURL(new Blob([record], { type: 'text/markdown;charset=utf-8' }));
+      const link = document.createElement('a');
+      link.href = url; link.download = name; link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
+      return '已开始下载核对记录';
+    }
+    function Sheet({ review, open, sessionId }) {
+      const storageKey = 'bear-review/' + sessionId + '/' + review.id;
+      const [states, setStates] = useState(() => {
+        try { return JSON.parse(sessionStorage.getItem(storageKey)) || {}; } catch { return {}; }
+      });
+      const [message, setMessage] = useState('');
+      const update = (i, delta) => {
+        const next = { ...states, [i]: { ...states[i], ...delta } };
+        setStates(next);
+        try { sessionStorage.setItem(storageKey, JSON.stringify(next)); } catch {}
+      };
+      async function act(fn) {
+        try { setMessage(await fn()); }
+        catch (err) { setMessage(err.name === 'AbortError' ? '已取消保存' : '操作未完成：' + err.message); }
+      }
+      const copy = text => act(async () => { await navigator.clipboard.writeText(text); return '已复制'; });
+      const output = reviewMarkdown(review, states);
+      const accepted = review.items.filter((_, i) => states[i]?.accepted).length;
+      return h('article', { className: 'bear-review', 'aria-label': '稿句核对' }, h('style', null, css),
+        h('h3', null, '稿句核对'), h('small', null, '已采纳 ' + accepted + ' / ' + review.items.length + ' 句'),
+        review.items.map((item, i) => {
+          const state = states[i] || {}, editable = Boolean(item.revision);
+          const editing = state.edit != null, dirty = editing && state.edit !== item.revision;
+          const follow = '请重新核对这句稿件：「' + (state.edit ?? item.original) + '」。论文来源：' +
+            (state.source || item.evidence.map(r => r.url).join('、') || '（请补充 DOI 或论文链接）');
+          return h('section', { key: i, className: 'sentence' },
+            h('strong', null, (review.items.length > 1 ? '第 ' + (i + 1) + ' 句 · ' : '') + verdict[item.decision]),
+            h('p', { className: 'manuscript' }, item.original), item.reason && h('small', null, item.reason),
+            item.decision === 'revise' && !editing && h('p', { className: 'manuscript' }, changed(item.original, item.revision)),
+            editing && h('textarea', { 'aria-label': '编辑稿句', value: state.edit,
+              onChange: event => update(i, { edit: event.target.value, accepted: false }) }),
+            dirty && h('p', { className: 'pending' }, '已编辑，待复核'),
+            !item.evidence.length && h('input', { placeholder: '补充 DOI 或论文链接', 'aria-label': '补充论文来源',
+              value: state.source || '', onChange: event => update(i, { source: event.target.value }) }),
+            h('div', { className: 'actions' },
+              item.evidence.map((ref, j) => btn('核对原文 ' + (j + 1), () => open(review, i, j), { key: j })),
+              editable && !dirty && btn(state.accepted ? '撤销采纳' : '采纳此句', () => update(i, { accepted: !state.accepted, edit: null })),
+              editable && btn(editing ? '取消编辑' : '编辑', () => update(i, { edit: editing ? null : item.revision, accepted: false })),
+              editable && !dirty && btn('复制稿句', () => copy(item.revision)),
+              (dirty || !editable) && btn('复制复核请求', () => copy(follow))));
+        }),
+        h('div', { className: 'actions' },
+          review.items.length > 1 && btn('复制已核段落', () => copy(output.paragraph), { disabled: accepted !== review.items.length }),
+          btn('保存核对记录', () => act(() => save(output.record, review.id)))),
+        h('small', { role: 'status' }, message));
+    }
+    // DSH normalizes direct calls and nested PTC calls into the same chat
+    // tree. Trust the tool named on the result, never JSON from a wrapper.
+    const turnKey = 'crosscheck-review';
+    function turnEvidence(turn) {
+      let previous = [], value = { papers: [], review: null };
+      return snapshot => {
+        const roots = snapshot.locations.getTurn(turn).map(key => snapshot.nodes.get(key))
+          .filter(node => node?.kind === 'tool-call').map(node => node.data.root);
+        if (roots.length === previous.length && roots.every((root, index) => root === previous[index])) return value;
+        previous = roots;
+        const papers = new Map();
+        let review = null;
+        function visit(block) {
+          if (block?.kind === 'tool-result' && !block.isError && ['bear_search', 'bear_review'].includes(block.name)) {
+            let payload;
+            try { payload = JSON.parse(block.content.find(part => part.type === 'text').text); } catch { /* no usable result */ }
+            if (block.name === 'bear_review' && payload?.ok && payload.format === 'crosscheck.review.v1') review = payload;
+            if (block.name === 'bear_search' && Array.isArray(payload?.results)) {
+              for (const hit of payload.results) {
+                if (!hit?.title || hit.citable === false || SUPP_TITLE_RE.test(hit.title.trim())) continue;
+                let url;
+                try { url = new URL(hit.doi ? 'https://doi.org/' + hit.doi : hit.url); } catch { continue; }
+                if (url.protocol !== 'https:' || url.username || url.password) continue;
+                const key = hit.doi?.toLowerCase() || url.href;
+                if (!papers.has(key)) papers.set(key, { key, url: url.href, title: hit.title, year: hit.year, venue: hit.venue,
+                  preprint: hit.publication_status === 'preprint', scope: hit.claim_scope, studyType: hit.study_signals?.study_type });
+              }
+            }
+          }
+          for (const child of block?.subCalls ?? []) visit(child);
+        }
+        roots.forEach(visit);
+        const rankPaper = p => (p.scope === 'metadata_only' && !p.venue ? 2 : p.studyType === 'protocol' ? 1 : (p.scope === 'abstract' || p.scope === 'fulltext') ? 0 : 1);
+        value = { papers: [...papers.values()].sort((a, b) => rankPaper(a) - rankPaper(b)).slice(0, 12), review };
+        return value;
+      };
+    }
+    // Decode individual character references only. Article titles remain plain
+    // React text, including any markup-like content supplied by an index.
+    function displayTitle(title) {
+      return title.replace(/&(?:#\d+|#x[0-9a-f]+|[a-z][a-z0-9]+);/gi, entity => {
+        const decoder = document.createElement('textarea');
+        decoder.innerHTML = entity;
+        return decoder.value;
+      });
+    }
+    function Papers({ papers }) {
+      const hasNonArticle = papers.some(p => p.studyType === 'protocol' || p.scope === 'structured_registry');
+      return h('details', { className: 'bear-review bear-papers' }, h('style', null, css),
+        h('summary', null, hasNonArticle ? '查看检索到的文献' : '查看检索到的论文', h('small', null, ' · ' + papers.length + ' 篇')),
+        h('p', null, '以下为本次检索命中的相关文献（最多列出 12 篇），回答实际引用的出处以正文标注为准。'),
+        h('ol', null, papers.map(paper => h('li', { key: paper.key },
+          h('a', { href: paper.url, target: '_blank', rel: 'noopener noreferrer' }, displayTitle(paper.title)),
+          h('small', null, [paper.year, paper.venue, paper.preprint && '预印本', paper.studyType === 'protocol' && '实验方案',
+            ({ abstract: '含摘要', metadata_only: '仅题录', discovery_only: '文献线索', structured_registry: '注册记录', fulltext: '全文' })[paper.scope]
+          ].filter(Boolean).join(' · '))))));
+    }
+    function unwrapRemote(res) {
+      if (res && typeof res === 'object' && typeof res.ok === 'boolean') {
+        if (!res.ok) throw new Error(res.error?.message || res.error?.code || '读取或保存密钥失败，请稍后重试');
+        return res.value;
+      }
+      return res;
+    }
+    const SOURCE_NAMES = { 'user-env': '桌面凭据', env: '环境变量', file: '凭据文件', config: '配置文件' };
+    function credHint(info) {
+      if (!info) return '状态未知';
+      if (!info.configured) return '未配置';
+      const src = info.source ? ('来源：' + (SOURCE_NAMES[info.source] || info.source)) : '';
+      return ['已配置', src, info.masked].filter(Boolean).join(' · ');
+    }
+    function BundleConfig({ configForms, remote }) {
+      const form = React.useMemo(() => configForms?.get?.('bear-crosscheck'), [configForms]);
+      const [snap, setSnap] = useState(() => form?.getSnapshot?.() ?? { status: 'unavailable', writable: false });
+      const [draft, setDraft] = useState({});
+      const [secrets, setSecrets] = useState({});
+      const [creds, setCreds] = useState({});
+      const [saving, setSaving] = useState(false);
+      const [notice, setNotice] = useState('');
+      const refreshCreds = React.useCallback(async () => {
+        if (!remote?.credentials?.describe) return;
+        try { setCreds(unwrapRemote(await remote.credentials.describe(CRED_REFS)) || {}); } catch {}
+      }, [remote]);
+      useEffect(() => {
+        if (!form?.subscribe) return;
+        setSnap(form.getSnapshot());
+        return form.subscribe(() => setSnap(form.getSnapshot()));
+      }, [form]);
+      useEffect(() => {
+        void refreshCreds();
+        const off = remote?.$on?.('credentials/reference-updated', () => { void refreshCreds(); });
+        return typeof off === 'function' ? off : undefined;
+      }, [remote, refreshCreds]);
+      const r = snap.value?.retrieval || {};
+      const sm = r.bohr || {};
+      const tier = draft.tier ?? r.tier ?? 'keyless';
+      const depth = draft.depth ?? r.depth ?? 'standard';
+      const smMode = draft.mode ?? sm.mode ?? 'mid';
+      const smPolicy = draft.policy ?? sm.policy ?? 'gap_or_deep';
+      const smPref = draft.preference ?? sm.preference ?? 'auto';
+      const smPay = draft.payment_source ?? sm.payment_source ?? 'auto';
+      const budgetCny = draft.budget_cny ?? r.paid?.budget_cny ?? 0;
+      const canSaveCfg = snap.status === 'ready' && snap.writable !== false && Object.keys(draft).length > 0;
+      const hasSecretInput = CRED_REFS.some(ref => Boolean((secrets[ref] || '').trim()));
+      const setField = (k, v) => { setNotice(''); setDraft(d => ({ ...d, [k]: v })); };
+      const setSecret = (ref, v) => {
+        setNotice('');
+        setSecrets(s => ({ ...s, [ref]: v }));
+        if (ref === 'BEAR_BOHRIUM_ACCESS_KEY' && v.trim() && tier === 'keyless') setDraft(d => ({ ...d, tier: 'paid' }));
+      };
+      async function onSave() {
+        setSaving(true);
+        setNotice('');
+        try {
+          for (const ref of CRED_REFS) {
+            const raw = (secrets[ref] || '').trim();
+            if (raw && remote?.credentials?.set) unwrapRemote(await remote.credentials.set(ref, raw));
+          }
+          if (form && snap.writable !== false && Object.keys(draft).length) {
+            const ops = [];
+            if (draft.tier !== undefined) ops.push({ op: 'set', path: ['retrieval', 'tier'], value: draft.tier });
+            if (draft.depth !== undefined) ops.push({ op: 'set', path: ['retrieval', 'depth'], value: draft.depth });
+            if (draft.budget_cny !== undefined) ops.push({ op: 'set', path: ['retrieval', 'paid', 'budget_cny'], value: draft.budget_cny });
+            for (const k of ['mode', 'policy', 'preference', 'payment_source']) {
+              if (draft[k] !== undefined) ops.push({ op: 'set', path: ['retrieval', 'bohr', k], value: draft[k] });
+            }
+            if (ops.length) {
+              const ok = await form.mutate(ops, snap.revision);
+              if (!ok) throw new Error('当前环境无法写入设置，请刷新页面后重试');
+            }
+          }
+          setDraft({});
+          setSecrets({});
+          await refreshCreds();
+          setNotice('设置已保存，下次检索立即生效');
+        } catch (err) {
+          setNotice('保存失败：' + (err?.message || String(err)));
+        } finally {
+          setSaving(false);
+        }
+      }
+      async function onUnset(ref) {
+        if (!remote?.credentials?.unset) return;
+        setSaving(true);
+        setNotice('');
+        try {
+          await unwrapRemote(await remote.credentials.unset(ref));
+          await refreshCreds();
+          setNotice('已清除已保存的密钥（' + ref + '）');
+        } catch (err) {
+          setNotice('清除失败：' + (err?.message || String(err)));
+        } finally {
+          setSaving(false);
+        }
+      }
+      const selectField = (labelText, value, onChange, opts) => h('label', null, labelText,
+        h('select', { value, disabled: saving || snap.writable === false, onChange: e => onChange(e.target.value) },
+          opts.map(([v, text]) => h('option', { key: v, value: v }, text))));
+      const secretRow = (ref, labelText, placeholder) => h('label', { key: ref }, labelText,
+        h('div', { className: 'row' },
+          h('input', { type: 'password', autoComplete: 'off', placeholder, value: secrets[ref] || '',
+            disabled: saving, onChange: e => setSecret(ref, e.target.value) }),
+          creds[ref]?.configured && creds[ref]?.writable && btn('清除', () => onUnset(ref), { disabled: saving })),
+        h('small', null, ref + ' · ' + credHint(creds[ref])));
+      return h('section', { className: 'bear-cfg', 'aria-label': '有据可查检索设置' }, h('style', null, css),
+        h('h4', null, '检索与密钥设置'),
+        h('div', { className: 'grid' },
+          selectField('检索模式', tier, v => setField('tier', v), [
+            ['keyless', '公开学术库（免密钥，默认）'],
+            ['standard', '公开学术库 + 免费提速密钥'],
+            ['paid', '进阶检索（推荐接入玻尔 CLI）'],
+          ]),
+          selectField('检索深度', depth, v => setField('depth', v), [
+            ['quick', '快速核查（耗时短）'],
+            ['standard', '常规检索（默认）'],
+            ['deep', '深度检索（扩展检索词与补充源）'],
+          ])),
+        secretRow('BEAR_BOHRIUM_ACCESS_KEY', '玻尔 AccessKey（推荐，填入后自动开启进阶检索）', '粘贴玻尔 AccessKey；留空则保留当前已存密钥'),
+        h('div', { className: 'grid' },
+          selectField('玻尔 CLI 检索规格', smMode, v => setField('mode', v), [
+            ['ultra_low', '极速（最快，省额度）'],
+            ['low', '轻量（较快）'],
+            ['mid', '均衡（推荐）'],
+            ['high', '深度（覆盖最广，耗时较长）'],
+          ]),
+          selectField('玻尔 CLI 调用时机', smPolicy, v => setField('policy', v), [
+            ['gap_or_deep', '公开库优先，结果不足时补充（默认）'],
+            ['primary', '每次检索直接启用'],
+          ]),
+          selectField('文献语言偏好', smPref, v => setField('preference', v), [
+            ['auto', '跟随提问语言（默认）'],
+            ['English', '英文文献优先'],
+            ['Chinese', '中文文献优先'],
+            ['default', '平台默认策略'],
+          ]),
+          selectField('玻尔扣费顺序', smPay, v => setField('payment_source', v), [
+            ['auto', '优先抵扣免费额度与光子（默认）'],
+            ['photon', '仅使用光子'],
+            ['balance', '仅使用账户余额'],
+          ])),
+        h('details', null,
+          h('summary', null, '其他可选检索源与限额（Exa / Parallel / Semantic Scholar / PubMed / OpenAlex）'),
+          h('div', { className: 'grid' },
+            secretRow('BEAR_EXA_API_KEYS', 'Exa API Key', '留空则保留当前已存密钥'),
+            secretRow('BEAR_PARALLEL_API_KEYS', 'Parallel API Key', '留空则保留当前已存密钥'),
+            secretRow('BEAR_S2_API_KEYS', 'Semantic Scholar API Key（免费提速）', '留空则保留当前已存密钥'),
+            secretRow('BEAR_NCBI_API_KEY', 'NCBI PubMed API Key（免费提速）', '留空则保留当前已存密钥'),
+            secretRow('BEAR_OPENALEX_API_KEYS', 'OpenAlex API Key（免费提速）', '留空则保留当前已存密钥'),
+            h('label', null, 'Exa / Parallel 单次会话消费上限（元）',
+              h('input', { type: 'number', min: 0, step: 0.5, value: String(budgetCny), disabled: saving || snap.writable === false,
+                onChange: e => { const n = Number(e.target.value); setField('budget_cny', Number.isFinite(n) && n >= 0 ? n : 0); } }),
+              h('small', null, '仅限制 Exa 与 Parallel；玻尔 CLI 论文检索使用玻尔账户自身额度，不受此项影响')))),
+        h('div', { className: 'actions' },
+          h('button', { type: 'button', className: 'primary', disabled: saving || (!canSaveCfg && !hasSecretInput), onClick: onSave }, saving ? '保存中…' : '保存设置'),
+          btn('放弃修改', () => { setDraft({}); setSecrets({}); setNotice(''); }, { disabled: saving || (!Object.keys(draft).length && !hasSecretInput) })),
+        notice && h('small', { role: 'status' }, notice));
+    }
+    function Tail({ turn, open, sessionId, useChat }) {
+      const select = React.useMemo(() => turnEvidence(turn.turn), [turn.turn]);
+      const { review, papers } = useChat(select);
+      if (review) return h(Sheet, { key: review.id, review, open, sessionId });
+      return papers?.length ? h(Papers, { papers }) : null;
+    }
+    return { inject: ['slots', 'sidebarRightTabs', 'sidebarRight'], apply(ctx) {
+      ctx.effect(() => ctx.sidebarRightTabs.register({ id, kind, title: () => '原文对照' }), 'bear: evidence tab');
+      ctx.effect(() => ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({
+        name: 'sidebar.right.pane.tab', key: id,
+      }, Pane)), 'bear: evidence pane');
+      ctx.effect(() => ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register({
+        name: 'conversation.chat.turnTail', id: turnKey, inject: sessionId => ({ sessionId,
+          open: (review, row, index) => ctx.sidebarRight.openTab(kind, { params: { review, row, index } }),
+        }),
+      }, Tail)), 'bear: review card');
+      ctx.inject?.(['configForms', 'remote', 'remote.credentials'], scoped => {
+        const registerConfig = () => scoped.slots.inject('plugins.bundle.config', () => scoped.slots.register({
+          name: 'plugins.bundle.config', key: 'dsh-bear-crosscheck',
+        }, props => h(BundleConfig, { ...props, configForms: scoped.configForms, remote: scoped.remote })));
+        if (typeof scoped.effect === 'function') scoped.effect(registerConfig, 'bear: bundle config');
+        else registerConfig();
+      });
+    } };
+  },
+});

@@ -1,0 +1,260 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { access, mkdtemp, readFile, rm, symlink } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
+import vm from 'node:vm';
+import { apply, Config, inject, name } from '../plugin/index.mjs';
+
+const execFileAsync = promisify(execFile);
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const exists = p => access(p).then(() => true, () => false);
+
+test('[DSH 插件] 注册恰好 3 个工具，不带比赛遗产工具，并支持 client/review.js 渲染', async () => {
+  assert.equal(name, 'bear');
+  assert.deepEqual(inject, ['tools']);
+  assert.ok(Config);
+
+  const registered = new Map();
+  let disposed = false;
+  let promptAdded = false;
+  const ctx = {
+    on() {},
+    inject(names, fn) {
+      if (names.includes('systemPrompt')) {
+        fn({ systemPrompt: { section() { promptAdded = true; } } });
+      }
+    },
+    effect(fn) {
+      const cleanup = fn();
+      assert.equal(typeof cleanup, 'function');
+      cleanup();
+      disposed = true;
+    },
+    get() { return undefined; },
+    tools: { register(def) { registered.set(def.name, def); } },
+  };
+  apply(ctx, {});
+  assert.equal(promptAdded, true);
+  assert.equal(disposed, true);
+  assert.deepEqual([...registered.keys()].sort(), ['bear_read', 'bear_review', 'bear_search']);
+
+  let client;
+  let Tail;
+  let BundleConfig;
+  let registeredTabTitle = '';
+  const clientSrc = await readFile(join(ROOT, 'plugin/client/review.js'), 'utf8');
+  assert.ok(clientSrc.includes('--dsw-alias-card-fill'), 'client CSS must use DSH card fill token');
+  assert.ok(clientSrc.includes('--dsw-alias-label-primary'), 'client CSS must use DSH label primary token');
+  assert.equal(/background\s*:\s*(?:#fff\b|white\b)/i.test(clientSrc), false, 'client CSS must not hardcode light-only #fff/white background');
+  let hookIdx = 0;
+  const hookStates = [];
+  const effectCbs = [];
+  const react = {
+    useMemo: fn => fn(),
+    useState: init => {
+      const idx = hookIdx++;
+      if (!(idx in hookStates)) hookStates[idx] = typeof init === 'function' ? init() : init;
+      return [hookStates[idx], v => { hookStates[idx] = typeof v === 'function' ? v(hookStates[idx]) : v; }];
+    },
+    useEffect: fn => { effectCbs.push(fn); },
+    useCallback: fn => fn,
+    createElement: (type, props, ...children) => ({ type, props, children }),
+  };
+  vm.runInNewContext(clientSrc, {
+    URL,
+    document: { createElement: () => ({ set innerHTML(v) { this.value = v === '&#174;' ? '®' : v; } }) },
+    window: { __ModuleLoader__: { load: mod => { client = mod.factory(() => react); } } },
+  });
+  const fakeCredSets = [];
+  const fakeMutates = [];
+  const injectDepsSeen = [];
+  const fakeRemote = {
+    credentials: {
+      describe: async () => ({
+        ok: true,
+        value: { BEAR_BOHRIUM_ACCESS_KEY: { configured: true, source: 'user-env', writable: true } },
+      }),
+      set: async (ref, val) => { fakeCredSets.push([ref, val]); return { ok: true, value: undefined }; },
+      unset: async () => ({ ok: true, value: undefined }),
+    },
+    $on: () => () => {},
+  };
+  const fakeConfigForms = {
+    get: ns => ({
+      getSnapshot: () => ({ status: 'ready', writable: true, revision: 3, value: { retrieval: { tier: 'keyless', depth: 'standard', paid: { budget_cny: 0 }, bohr: { mode: 'mid', policy: 'gap_or_deep', preference: 'auto', payment_source: 'auto' } } } }),
+      subscribe: () => () => {},
+      mutate: async (ops, rev) => { fakeMutates.push({ ns, ops, rev }); return true; },
+    }),
+  };
+  client.apply({
+    effect: fn => fn(),
+    inject: (deps, fn) => {
+      injectDepsSeen.push(deps);
+      return fn({
+        configForms: fakeConfigForms,
+        remote: fakeRemote,
+        effect: fn2 => fn2(),
+        slots: {
+          inject: (_name, fn2) => fn2(),
+          register: (slot, component) => {
+            if (slot.name === 'plugins.bundle.config' && slot.key === 'dsh-bear-crosscheck') BundleConfig = component;
+          },
+        },
+      });
+    },
+    sidebarRightTabs: { register(tab) { registeredTabTitle = tab.title(); } },
+    sidebarRight: { openTab() {} },
+    slots: {
+      inject: (_name, fn) => fn(),
+      register: (slot, component) => { if (slot.id === 'crosscheck-review') Tail = component; },
+    },
+  });
+  assert.equal(registeredTabTitle, '原文对照');
+  assert.equal(typeof BundleConfig, 'function');
+  assert.deepEqual([...injectDepsSeen[0]], ['configForms', 'remote', 'remote.credentials']);
+
+  const searchText = JSON.stringify({
+    results: [
+      { title: 'REVERT &#174; method', doi: '10.1000/revert', year: 2024, venue: 'PLOS One', claim_scope: 'abstract' },
+      { title: 'Supplemental Information 3: GAPDH', doi: '10.7717/peerj.8568/supp-11', citable: false, claim_scope: 'metadata_only' },
+      { title: 'Linear Range Protocol v1', doi: '10.17504/protocols.io.g78bzrw', year: 2017, claim_scope: 'abstract', study_signals: { study_type: 'protocol' } },
+    ],
+  });
+  const nestedCall = { name: 'run_code', subCalls: [{ kind: 'tool-result', name: 'bear_search', content: [{ type: 'text', text: searchText }] }] };
+  const el = Tail({
+    turn: { turn: 1 },
+    open() {},
+    sessionId: 's1',
+    useChat: select => select({ locations: { getTurn: () => ['n1'] }, nodes: new Map([['n1', { kind: 'tool-call', data: { root: nestedCall } }]]) }),
+  });
+  assert.equal(el.props.papers.length, 2, 'non-citable supplement must be excluded from candidate drawer');
+  assert.equal(el.props.papers[0].url, 'https://doi.org/10.1000/revert');
+  assert.equal(el.props.papers[1].studyType, 'protocol');
+  const renderedPapers = el.type(el.props);
+  assert.ok(JSON.stringify(renderedPapers).includes('实验方案'));
+
+  // Verify BundleConfig unwraps Typert { ok: true, value } credential envelope and displays 已配置 · 来源 user-env
+  hookIdx = 0;
+  hookStates.length = 0;
+  effectCbs.length = 0;
+  const cfgOuter1 = BundleConfig({ view: 'page' });
+  if (typeof cfgOuter1.type === 'function') cfgOuter1.type(cfgOuter1.props);
+  for (const fn of effectCbs.splice(0)) fn();
+  await new Promise(r => setTimeout(r, 10));
+  hookIdx = 0;
+  const cfgOuter = BundleConfig({ view: 'page' });
+  const cfgTree = typeof cfgOuter.type === 'function' ? cfgOuter.type(cfgOuter.props) : cfgOuter;
+  const cfgJson = JSON.stringify(cfgTree);
+  assert.ok(cfgJson.includes('BEAR_BOHRIUM_ACCESS_KEY'));
+  assert.ok(cfgJson.includes('已配置 · 来源：桌面凭据'), 'must unwrap Typert { ok: true, value } envelope');
+  assert.equal(cfgJson.includes('BEAR_BOHRIUM_ACCESS_KEY · 状态未知'), false);
+  const textParts = [];
+  const collectText = node => {
+    if (typeof node === 'string') { textParts.push(node); return; }
+    if (Array.isArray(node)) { node.forEach(collectText); return; }
+    if (!node || typeof node !== 'object' || node.type === 'style') return;
+    if (node.props?.placeholder) textParts.push(node.props.placeholder);
+    collectText(node.children);
+  };
+  collectText(cfgTree);
+  const cfgVisibleText = textParts.join('\n');
+  assert.ok(cfgVisibleText.includes('检索与密钥设置'));
+  assert.ok(cfgVisibleText.includes('保存设置'));
+  assert.ok(cfgVisibleText.includes('公开学术库（免密钥，默认）'));
+  assert.ok(cfgVisibleText.includes('玻尔 AccessKey（推荐，填入后自动开启进阶检索）'));
+  for (const bannedUi of ['检索档位 (tier)', 'ultra_low', 'gap_or_deep', '来源 user-env', 'budget_cny', '强推', 'SciMaster AccessKey', '同源']) {
+    assert.equal(cfgVisibleText.includes(bannedUi), false, `BundleConfig visible text must not contain "${bannedUi}"`);
+  }
+  const zhMeta = JSON.parse(await readFile(join(ROOT, 'locale/zh.json'), 'utf8'));
+  const enMeta = JSON.parse(await readFile(join(ROOT, 'locale/en.json'), 'utf8'));
+  assert.equal(zhMeta.meta?.title, '有据可查 · 论文查证与科研问答');
+  assert.equal(enMeta.meta?.title, 'Bear CrossCheck · Paper Verification & Research Q&A');
+  const pkgJson = JSON.parse(await readFile(join(ROOT, 'package.json'), 'utf8'));
+  assert.ok(String(pkgJson.repository?.url || '').includes('fei0810/dsh-bear-crosscheck'));
+  const iconSvg = await readFile(join(ROOT, 'plugin/icon.svg'), 'utf8');
+  assert.equal(iconSvg.includes('#3b2a1e'), false, 'plugin/icon.svg must use redesigned icon, not legacy brown placeholder');
+  const readmeText = await readFile(join(ROOT, 'README.md'), 'utf8');
+  const detailText = await readFile(join(ROOT, 'docs/DETAIL.md'), 'utf8');
+  assert.ok(readmeText.includes('@熊言熊语') && readmeText.includes('kaopu_bear'), 'README must include developer credit and WeChat');
+  assert.ok(detailText.includes('@熊言熊语') && detailText.includes('kaopu_bear'), 'DETAIL.md must include developer credit and WeChat');
+  for (const rel of ['locale/zh.json', 'locale/en.json', 'README.md', 'docs/DETAIL.md', 'plugin/config.mjs', 'docs/DEVELOPMENT.md', 'plugin/CONFIG.md', 'plugin/client/review.js', 'package.json', 'skills/bear-crosscheck/SKILL.md']) {
+    const text = await readFile(join(ROOT, rel), 'utf8');
+    if (['locale/zh.json', 'README.md', 'docs/DETAIL.md', 'plugin/config.mjs'].includes(rel)) {
+      assert.ok(text.includes('推荐'), `${rel} should use restrained 推荐 wording`);
+    }
+    for (const banned of ['强推', '强推荐', '各种', 'SciMaster', 'scimaster', '同源', 'search-paper', '双壳', '重新出发', '联邦学术检索', '引感', 'CiteSense', 'citesense']) {
+      assert.equal(text.includes(banned), false, `${rel} must not contain "${banned}"`);
+    }
+  }
+  const visit = (node, fn) => {
+    if (!node || typeof node !== 'object') return;
+    fn(node);
+    if (Array.isArray(node.children)) node.children.forEach(c => visit(c, fn));
+    if (Array.isArray(node)) node.forEach(c => visit(c, fn));
+  };
+  let foundAkInput = false;
+  visit(cfgTree, n => {
+    if (n.type === 'input' && n.props?.type === 'password' && !foundAkInput) {
+      foundAkInput = true;
+      assert.equal(typeof n.props.onChange, 'function');
+    }
+  });
+  assert.equal(foundAkInput, true);
+});
+
+test('[打包与无 DSH 独立运行] npm pack 产物无比赛遗产且可在仅含 pdfjs-dist 环境下加载 MCP', async () => {
+  const work = await mkdtemp(join(tmpdir(), 'crosscheck-pack-'));
+  try {
+    const { stdout: packOut } = await execFileAsync('npm', ['pack', '--pack-destination', work, '--json'], { cwd: ROOT });
+    const packed = JSON.parse(packOut);
+    const tgzPath = join(work, packed[0].filename);
+    const extractDir = join(work, 'unpacked');
+    await execFileAsync('mkdir', ['-p', extractDir]);
+    await execFileAsync('tar', ['-xzf', tgzPath, '-C', extractDir]);
+
+    const pkgDir = join(extractDir, 'package');
+    for (const expected of [
+      'bin/bear-crosscheck-mcp.mjs',
+      'mcp/server.mjs',
+      'skills/bear-crosscheck/SKILL.md',
+      'plugin/index.mjs',
+      'plugin/core-runtime.mjs',
+      'plugin/client/review.js',
+      'src/search/bohr-search.mjs',
+      'locale/zh.json',
+      'docs/DETAIL.md',
+    ]) {
+      assert.ok(await exists(join(pkgDir, expected)), `tarball must include ${expected}`);
+    }
+    for (const forbidden of [
+      'node_modules',
+      'src/search/scimaster-search.mjs',
+      'src/orchestrator',
+      'src/delivery',
+      'src/audit',
+      'src/worker.mjs',
+      'plugin/report.mjs',
+      'plugin/audit.mjs',
+    ]) {
+      assert.equal(await exists(join(pkgDir, forbidden)), false, `tarball must NOT include ${forbidden}`);
+    }
+
+    // Symlink ONLY pdfjs-dist (without any @deepseek-ai/* package) to prove pure MCP independence.
+    await execFileAsync('mkdir', ['-p', join(pkgDir, 'node_modules')]);
+    await symlink(join(ROOT, 'node_modules', 'pdfjs-dist'), join(pkgDir, 'node_modules', 'pdfjs-dist'));
+
+    const mcpUrl = pathToFileURL(join(pkgDir, 'mcp/server.mjs')).href;
+    const runtimeUrl = pathToFileURL(join(pkgDir, 'plugin/core-runtime.mjs')).href;
+    const { stdout: checkOut } = await execFileAsync(process.execPath, [
+      '--input-type=module', '-e',
+      `const m = await import(${JSON.stringify(mcpUrl)}); const r = await import(${JSON.stringify(runtimeUrl)}); console.log(JSON.stringify({ mcp: typeof m.createMcpServer, rt: typeof r.createCrossCheckRuntime }));`,
+    ]);
+    assert.deepEqual(JSON.parse(checkOut), { mcp: 'function', rt: 'function' });
+  } finally {
+    await rm(work, { recursive: true, force: true });
+  }
+});

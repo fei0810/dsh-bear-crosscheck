@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" role="img" aria-label="Bear CrossCheck">
+  <defs>
+    <linearGradient id="bc-bg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#195E4A" />
+      <stop offset="1" stop-color="#0C2E24" />
+    </linearGradient>
+    <linearGradient id="bc-lens" x1="32" y1="31" x2="52" y2="51" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#165341" />
+      <stop offset="1" stop-color="#0B2920" />
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#bc-bg)" stroke="#3B9377" stroke-opacity="0.45" stroke-width="1.2" />
+  <rect x="11.5" y="10.5" width="31.5" height="40" rx="4.5" fill="#FAF7F0" />
+  <rect x="17" y="17.2" width="16.5" height="3.2" rx="1.6" fill="#1C5C49" />
+  <rect x="17" y="24.6" width="16.5" height="4.2" rx="2" fill="#F5A623" />
+  <rect x="17" y="33.4" width="10.5" height="2.8" rx="1.4" fill="#9BB0A8" />
+  <line x1="49.6" y1="48.6" x2="54.5" y2="53.5" stroke="#0C2E24" stroke-width="6.2" stroke-linecap="round" />
+  <line x1="49.6" y1="48.6" x2="54.5" y2="53.5" stroke="#34D399" stroke-width="3.8" stroke-linecap="round" />
+  <circle cx="34.2" cy="31.2" r="4.8" fill="#0C2E24" />
+  <circle cx="50.8" cy="31.2" r="4.8" fill="#0C2E24" />
+  <circle cx="34.2" cy="31.2" r="3.4" fill="#124234" stroke="#34D399" stroke-width="2" />
+  <circle cx="50.8" cy="31.2" r="3.4" fill="#124234" stroke="#34D399" stroke-width="2" />
+  <circle cx="42.5" cy="41.5" r="13.5" fill="#0C2E24" />
+  <circle cx="42.5" cy="41.5" r="11.5" fill="url(#bc-lens)" stroke="#34D399" stroke-width="2.5" />
+  <path d="M37.4 41.7l3.4 3.5 7.2-7.4" stroke="#FFFFFF" stroke-width="3.1" stroke-linecap="round" stroke-linejoin="round" />
+</svg>

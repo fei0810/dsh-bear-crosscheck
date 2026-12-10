@@ -1,0 +1,26 @@
+# 有据可查（Bear CrossCheck）配置参考
+
+## 1. DSH 插件配置项（`plugin/config.mjs`）
+
+在 DeepSeek Harness 桌面端中，打开 **插件 → 有据可查 · 论文查证与科研问答** 即可通过「检索与密钥设置」表单热修改以下 `retrieval.*` 项与 `BEAR_BOHRIUM_ACCESS_KEY` 等密钥（写入 `~/.dsh/.credentials.yaml` 与当前 profile patch，下一次检索立即生效；macOS 桌面应用不会读取 `~/.zshrc`，也可在 `~/.dsh/.env` 中配置）：
+
+| 路径 | 默认值 | 说明 |
+| --- | --- | --- |
+| `retrieval.tier` | `'keyless'` | `'keyless'` 免密钥开放源；`'standard'` 免费密钥；`'paid'` 开启进阶检索 |
+| `retrieval.depth` | `'standard'` | `'quick'` / `'standard'` / `'deep'` |
+| `retrieval.credentials.bohrium` | `null`（回落 `BEAR_BOHRIUM_ACCESS_KEY`） | **推荐**：玻尔 AccessKey 凭据引用名 |
+| `retrieval.credentials.exa` | `null`（回落 `BEAR_EXA_API_KEYS`） | 可选 Exa 密钥引用名 |
+| `retrieval.credentials.parallel` | `null`（回落 `BEAR_PARALLEL_API_KEYS`） | 可选 Parallel 密钥引用名 |
+| `retrieval.paid.budget_cny` | `0` | 仅约束 `exa_paid` 与 `parallel_paid` 的单次会话消费上限（元） |
+| `retrieval.bohr.mode` | `'mid'` | `'ultra_low'` / `'low'` / `'mid'` / `'high'` |
+| `retrieval.bohr.preference` | `'auto'` | `'auto'`（跟随提问语言自动选择） / `'English'` / `'Chinese'` / `'default'` |
+| `retrieval.bohr.payment_source` | `'auto'` | `'auto'`（优先抵扣免费额度与光子） / `'photon'` / `'balance'` |
+| `retrieval.bohr.policy` | `'gap_or_deep'` | `'gap_or_deep'` 公开库优先、结果不足或指定 `use_advanced` 时补充；`'primary'` 每次检索直接启用。**同一用户轮次最多 1 次自动玻尔 CLI 调用，首发 `primary` 与 `gap_or_deep` 自动回退跨批次共享该额度；显式传 `use_advanced=true` 或 `evidence_gap` 例外（仍受 `max_searches_per_run` 约束）。** |
+| `retrieval.bohr.transport` | `'http'` | `'http'` 直连 `https://open.bohrium.com`（默认）；`'cli'` 调用本机 `bohr` 命令行 |
+| `storage.state_dir` | `null` | 默认 `~/.bear-crosscheck/state` |
+
+## 2. MCP 环境变量（`bin/bear-crosscheck-mcp.mjs`）
+
+- 设置 `BEAR_BOHRIUM_ACCESS_KEY`（或 `BOHR_ACCESS_KEY`）时，`fromEnvConfig()` 会自动启用 `tier = 'paid'` 与 `bohr_paid`，无需额外开关。
+- 如同时使用 Exa / Parallel，设置 `BEAR_EXA_API_KEYS` / `BEAR_PARALLEL_API_KEYS` 并设置正数 `BEAR_PAID_BUDGET_CNY`。
+- 可选免费提速密钥：`BEAR_OPENALEX_API_KEYS`、`BEAR_NCBI_API_KEY`、`BEAR_S2_API_KEYS`、`BEAR_CONTACT_EMAIL`。

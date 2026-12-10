@@ -1,0 +1,112 @@
+{
+  "name": "dsh-bear-crosscheck",
+  "version": "3.5.2",
+  "author": "@熊言熊语 (WeChat: kaopu_bear)",
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/fei0810/dsh-bear-crosscheck#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/fei0810/dsh-bear-crosscheck.git"
+  },
+  "bugs": {
+    "url": "https://github.com/fei0810/dsh-bear-crosscheck/issues"
+  },
+  "description": "Cross-platform scholarly evidence & draft verification assistant (MCP Server + DeepSeek Harness plugin). Open scholarly indexes first, with Bohrium CLI (bohr-cli) (recommended), Exa, and Parallel support.",
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "deepseek-harness",
+    "dsh",
+    "literature-search",
+    "citation-verification",
+    "bohrium",
+    "bohr-cli"
+  ],
+  "type": "module",
+  "bin": {
+    "bear-crosscheck-mcp": "./bin/bear-crosscheck-mcp.mjs"
+  },
+  "exports": {
+    ".": "./plugin/index.mjs",
+    "./mcp": "./mcp/server.mjs",
+    "./client": "./plugin/client/review.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./plugin/icon.svg"
+  },
+  "scripts": {
+    "check": "node scripts/check-package.mjs",
+    "test": "node scripts/check-package.mjs && node --test --test-concurrency=1 tests/*.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "dsh": "^0.2.3-alpha.2",
+    "node": ">=24"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./plugin/cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-chat",
+        "@deepseek-ai/dsh-client-ui-sidebar-right",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-plugin-manager",
+        "@deepseek-ai/dsh-api-remotes"
+      ]
+    }
+  },
+  "dependencies": {
+    "pdfjs-dist": "5.4.296"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "4.0.5",
+    "@deepseek-ai/dsh-agent": "0.2.1-rc.5",
+    "@deepseek-ai/dsh-agent-loop": "0.2.1-rc.5",
+    "@deepseek-ai/dsh-llm": "0.2.1-rc.5",
+    "@deepseek-ai/dsh-llm-pi-ai": "0.2.1-rc.5",
+    "@deepseek-ai/dsh-session": "0.2.1-rc.5",
+    "@deepseek-ai/dsh-session-projection": "0.2.1-rc.5",
+    "@deepseek-ai/dsh-system-prompt": "0.2.1-rc.5",
+    "@deepseek-ai/dsh-tools": "0.2.1-rc.5",
+    "@deepseek-ai/schemastery": "3.18.5"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": { "optional": true },
+    "@deepseek-ai/dsh-agent": { "optional": true },
+    "@deepseek-ai/dsh-agent-loop": { "optional": true },
+    "@deepseek-ai/dsh-llm": { "optional": true },
+    "@deepseek-ai/dsh-llm-pi-ai": { "optional": true },
+    "@deepseek-ai/dsh-session": { "optional": true },
+    "@deepseek-ai/dsh-session-projection": { "optional": true },
+    "@deepseek-ai/dsh-system-prompt": { "optional": true },
+    "@deepseek-ai/dsh-tools": { "optional": true },
+    "@deepseek-ai/schemastery": { "optional": true }
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "4.0.5",
+    "@deepseek-ai/dsh-agent": "0.2.1-rc.5",
+    "@deepseek-ai/dsh-agent-loop": "0.2.1-rc.5",
+    "@deepseek-ai/dsh-llm": "0.2.1-rc.5",
+    "@deepseek-ai/dsh-llm-pi-ai": "0.2.1-rc.5",
+    "@deepseek-ai/dsh-session": "0.2.1-rc.5",
+    "@deepseek-ai/dsh-session-projection": "0.2.1-rc.5",
+    "@deepseek-ai/dsh-system-prompt": "0.2.1-rc.5",
+    "@deepseek-ai/dsh-tools": "0.2.1-rc.5",
+    "@deepseek-ai/schemastery": "3.18.5"
+  },
+  "files": [
+    "bin",
+    "mcp",
+    "plugin",
+    "src",
+    "skills",
+    "locale",
+    "docs",
+    "README.md",
+    "LICENSE"
+  ]
+}
