@@ -10,7 +10,7 @@
 import { TOOL_CONTRACTS } from '../plugin/contracts.mjs';
 import { QA_GUIDANCE, presentRead, summarizeSearch } from '../plugin/qa-presentation.mjs';
 
-export const MCP_VERSION = '3.5.2';
+export const MCP_VERSION = '3.5.3';
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2025-03-26', '2024-11-05']);
 
 const TOOL_ANNOTATIONS = Object.freeze({

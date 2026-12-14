@@ -1,4 +1,4 @@
-# 有据可查 · Bear CrossCheck (`v3.5.2`)
+# 有据可查 · Bear CrossCheck (`v3.5.3`)
 
 面向科研写作与日常文献查证的开源插件。支持作为标准 MCP Server 接入 Claude Code、Codex、Cursor 等客户端，也可作为原生插件安装在 DeepSeek Harness 桌面端。
 
@@ -46,10 +46,10 @@
 dsh plugin --profile desktop add dsh-bear-crosscheck
 
 # 方式 B：通过本地离线包安装
-dsh plugin --profile desktop add "$PWD/dsh-bear-crosscheck-3.5.2.tgz"
+dsh plugin --profile desktop add "$PWD/dsh-bear-crosscheck-3.5.3.tgz"
 ```
 
-安装后可在 **插件 → 有据可查 · 论文查证与科研问答** 的「检索与密钥设置」中直接填入玻尔 AccessKey 并保存生效（无需重启）。对话回答下方可展开查看本轮检索到的候选文献；发送待核对稿句时，会自动生成逐句核对卡与右侧「原文对照」面板。
+安装后可在新建对话输入框上方的模式菜单（如 `PTC 模式 ⌄`）切换到 **「有据可查 · 论文查证」** 专属模式；在普通/PTC 默认对话中也会持续挂载 `bear_search` / `bear_read` / `bear_review` 工具并自动生效。可在 **插件 → 有据可查 · 论文查证与科研问答** 的「检索与密钥设置」中直接填入玻尔 AccessKey 并保存生效（无需重启）。对话回答下方可展开查看本轮检索到的候选文献；发送待核对稿句时，会自动生成逐句核对卡与右侧「原文对照」面板。
 
 ## 开发者与交流
 

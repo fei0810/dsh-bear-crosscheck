@@ -177,6 +177,12 @@ test('[DSH 插件] 注册恰好 3 个工具，不带比赛遗产工具，并支�
   assert.ok(String(pkgJson.repository?.url || '').includes('fei0810/dsh-bear-crosscheck'));
   const iconSvg = await readFile(join(ROOT, 'plugin/icon.svg'), 'utf8');
   assert.equal(iconSvg.includes('#3b2a1e'), false, 'plugin/icon.svg must use redesigned icon, not legacy brown placeholder');
+  const patchYml = await readFile(join(ROOT, 'plugin/cordis.patch.yml'), 'utf8');
+  assert.ok(patchYml.includes('- id: bear-crosscheck'), 'cordis.patch.yml must register host row');
+  assert.ok(patchYml.includes("name: 'dsh-bear-crosscheck'"), 'cordis.patch.yml must reference dsh-bear-crosscheck');
+  assert.ok(patchYml.includes('- id: preset-bear-crosscheck'), 'cordis.patch.yml must register preset row');
+  assert.ok(patchYml.includes("name: '@deepseek-ai/dsh-agent-preset'"), 'cordis.patch.yml must instantiate dsh-agent-preset');
+  assert.ok(patchYml.includes('name: 有据可查 · 论文查证'), 'cordis.patch.yml must expose preset display name');
   const readmeText = await readFile(join(ROOT, 'README.md'), 'utf8');
   const detailText = await readFile(join(ROOT, 'docs/DETAIL.md'), 'utf8');
   assert.ok(readmeText.includes('@熊言熊语') && readmeText.includes('kaopu_bear'), 'README must include developer credit and WeChat');
@@ -222,6 +228,7 @@ test('[打包与无 DSH 独立运行] npm pack 产物无比赛遗产且可在仅
       'mcp/server.mjs',
       'skills/bear-crosscheck/SKILL.md',
       'plugin/index.mjs',
+      'plugin/cordis.patch.yml',
       'plugin/core-runtime.mjs',
       'plugin/client/review.js',
       'src/search/bohr-search.mjs',
