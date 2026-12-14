@@ -287,7 +287,7 @@ export async function fetchBohrQuota({ apiKey = '', baseUrl = DEFAULT_BOHR_BASE_
       headers: {
         accessKey: key,
         'x-request-id': randomUUID(),
-        'user-agent': 'bear-crosscheck/3.5.3',
+        'user-agent': 'bear-crosscheck/3.5.4',
       },
       request,
       signal,
@@ -440,7 +440,7 @@ export async function searchBohr(query, options = {}) {
   const headers = {
     accessKey: apiKey,
     'content-type': 'application/json; charset=utf-8',
-    'user-agent': 'bear-crosscheck/3.5.3',
+    'user-agent': 'bear-crosscheck/3.5.4',
     ...(paymentSource === 'photon' || paymentSource === 'balance' ? { 'X-Bohrium-Payment-Source': paymentSource } : {}),
   };
 
@@ -518,7 +518,7 @@ export async function searchBohr(query, options = {}) {
         headers: {
           accessKey: apiKey,
           'x-request-id': randomUUID(),
-          'user-agent': 'bear-crosscheck/3.5.3',
+          'user-agent': 'bear-crosscheck/3.5.4',
         },
         request,
         signal: options.signal,

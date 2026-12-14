@@ -1,4 +1,4 @@
-# 有据可查 · Bear CrossCheck (`v3.5.3`)
+# 有据可查 · Bear CrossCheck (`v3.5.4`)
 
 面向科研写作与日常文献查证的开源插件。支持作为标准 MCP Server 接入 Claude Code、Codex、Cursor 等客户端，也可作为原生插件安装在 DeepSeek Harness 桌面端。
 
@@ -17,11 +17,50 @@
 - **推荐接入玻尔 CLI（`bohr-cli`）**：填入玻尔 AccessKey（`BEAR_BOHRIUM_ACCESS_KEY`）即可启用玻尔 CLI 论文检索（优先抵扣平台免费额度与光子），对中文科研提问、跨学科检索与反例排查效果更好。
 - **开放兼容其他检索源**：支持按需配置 Exa、Parallel（带单次会话消费上限保护），以及 OpenAlex、NCBI PubMed、Semantic Scholar 的免费提速密钥。
 
-## 快速安装
+## 安装与使用（普通用户直接通过 npm 安装，无需下载源码）
 
-### 方式一：作为 MCP Server 接入 Claude Code / Codex / Cursor
+### 方式一：安装到 DeepSeek Harness 桌面端（推荐）
 
-不填密钥即可直接使用公开学术库；推荐配置玻尔 AccessKey（`BEAR_BOHRIUM_ACCESS_KEY`）启用玻尔 CLI（`bohr-cli`）论文检索：
+适用版本：DeepSeek Harness 桌面端 `0.2.3-alpha.2` 至 `0.3.x`。
+
+在终端直接通过 npm 安装、升级或卸载：
+
+```sh
+# 从 npm 安装插件
+dsh plugin --profile desktop add dsh-bear-crosscheck
+
+# 升级到最新版本
+dsh plugin --profile desktop update dsh-bear-crosscheck
+
+# 卸载插件
+dsh plugin --profile desktop remove dsh-bear-crosscheck
+```
+
+也可以在 DeepSeek Harness 桌面端的 **插件** 页面中直接输入包名 `dsh-bear-crosscheck` 安装；如果安装或升级时桌面端正处于打开状态，重启桌面端一次即可生效。
+
+安装后的日常使用步骤：
+
+1. **选择模式或直接提问**：新建对话时，在输入框上方的模式菜单（如 `PTC 模式 ⌄`）切换到 **「有据可查 · 论文查证」** 专属模式；在普通或 PTC 默认对话中也会自动挂载 `bear_search`、`bear_read`、`bear_review` 生效，直接提科研问题或贴入待核对段落即可。
+2. **免密钥即用 / 可选填入玻尔 AccessKey**：默认即可检索 14 个公开学术库；推荐进入 **插件 → 有据可查 · 论文查证与科研问答 → 检索与密钥设置** 填入玻尔 AccessKey（`BEAR_BOHRIUM_ACCESS_KEY`）并点击保存，无需重启即可生效。
+3. **查看文献与对照原文**：回答科研问题时，回复下方可展开查看本轮检索到的候选文献；发送待核对段落时，会自动生成逐句核对卡与右侧「原文对照」面板，支持一键采纳建议改写并复制。
+
+### 方式二：接入 Claude Code / Codex / Cursor（通过 npm `npx` 作为 MCP Server）
+
+前置条件：本机已安装 Node.js `>= 24`，无需克隆仓库。
+
+- **Claude Code**：
+
+```sh
+claude mcp add bear-crosscheck -- npx -y dsh-bear-crosscheck
+```
+
+- **Codex**：
+
+```sh
+codex mcp add bear-crosscheck -- npx -y dsh-bear-crosscheck
+```
+
+- **通用 MCP JSON 配置**（可直接贴入 Claude Code / Cursor / 其他 MCP 客户端配置文件；如果不配密钥，删掉 `env` 字段即可直接使用公开学术库）：
 
 ```json
 {
@@ -37,19 +76,19 @@
 }
 ```
 
-也可在本地执行 `node bin/bear-crosscheck-mcp.mjs --print-config` 输出配置示例，并将 `skills/bear-crosscheck/SKILL.md` 复制或软链到 `.agents/skills/bear-crosscheck/SKILL.md`。
+### 开发者本地安装（可选）
 
-### 方式二：安装到 DeepSeek Harness 桌面端
+仅在本地调试源码或离线分发 `.tgz` 包时使用：
 
 ```sh
-# 方式 A：通过 npm 在线安装（发布后可用）
-dsh plugin --profile desktop add dsh-bear-crosscheck
+# 离线安装本地打包产物到 DeepSeek Harness 桌面端
+dsh plugin --profile desktop add "$PWD/dsh-bear-crosscheck-3.5.4.tgz"
 
-# 方式 B：通过本地离线包安装
-dsh plugin --profile desktop add "$PWD/dsh-bear-crosscheck-3.5.3.tgz"
+# 在源码目录输出 MCP 配置示例
+node bin/bear-crosscheck-mcp.mjs --print-config
 ```
 
-安装后可在新建对话输入框上方的模式菜单（如 `PTC 模式 ⌄`）切换到 **「有据可查 · 论文查证」** 专属模式；在普通/PTC 默认对话中也会持续挂载 `bear_search` / `bear_read` / `bear_review` 工具并自动生效。可在 **插件 → 有据可查 · 论文查证与科研问答** 的「检索与密钥设置」中直接填入玻尔 AccessKey 并保存生效（无需重启）。对话回答下方可展开查看本轮检索到的候选文献；发送待核对稿句时，会自动生成逐句核对卡与右侧「原文对照」面板。
+如需搭配配套工作流规范，可将 `skills/bear-crosscheck/SKILL.md` 复制或软链到 `.agents/skills/bear-crosscheck/SKILL.md`。
 
 ## 开发者与交流
 
