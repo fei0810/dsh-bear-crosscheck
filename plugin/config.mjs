@@ -4,6 +4,7 @@
  * 不在模块顶层 import @deepseek-ai/schemastery，以便 MCP 与离线测试
  * 在无 DSH 宿主的纯 Node 环境下直接加载。
  */
+import { splitLocalDirList } from './local-paths.mjs';
 
 export const KEYLESS_PROVIDERS = Object.freeze([
   'openalex', 'crossref', 'ncbi_eutils', 'europe_pmc', 'arxiv', 'openaire',
@@ -55,6 +56,13 @@ export const DEFAULT_CONFIG = Object.freeze({
       openalex: null,
     }),
     contact_email: false,
+    local_library: Object.freeze({
+      enabled: true,
+      dirs: Object.freeze([]),
+      attachment_roots: Object.freeze([]),
+      zotero_bib: null,
+      max_files: 200,
+    }),
     paid: Object.freeze({
       budget_cny: 0,
       max_searches_per_run: 40,
@@ -101,6 +109,18 @@ export function buildConfigSchema(Schema) {
       }).description('检索密钥引用名'),
       contact_email: Schema.boolean().default(false)
         .description('为真时从宿主凭据读取联系邮箱，用于 Crossref/NCBI 礼貌池'),
+      local_library: Schema.object({
+        enabled: Schema.boolean().default(true)
+          .description('启用本地 PDF / Zotero 文献库检索（配置 dirs 或 zotero_bib 后生效）'),
+        dirs: Schema.array(Schema.string()).default([])
+          .description('本地论文 PDF 文件夹路径列表（支持 ~/ 开头，自动增量索引）'),
+        attachment_roots: Schema.array(Schema.string()).default([])
+          .description('额外授权读取的本地附件根目录（如 ~/Zotero/storage；仅允许显式授权目录，不自动扫描）'),
+        zotero_bib: Schema.string().default(null)
+          .description('可选：Zotero / Better BibTeX 导出的 .bib 文件路径（自动关联题录、DOI 与同目录受控 PDF 附件）'),
+        max_files: Schema.natural().min(1).max(2000).default(200)
+          .description('本地索引最多收录的 PDF 文件数（1-2000）'),
+      }).description('本地 PDF / Zotero 文献库（可选）'),
       paid: Schema.object({
         budget_cny: Schema.number().min(0).default(0)
           .description('Exa / Parallel 单次会话消费上限（元）；玻尔 CLI 使用平台自身额度，不受此项限制'),
@@ -213,8 +233,18 @@ export async function resolveRetrievalPlan(config, resolveCredential) {
   const { tier, allow, credentialKeys } = retrievalAllowSet(config.retrieval);
   const keys = {};
   const degradations = [];
+  let bohrTrustedHostOnly = false;
   for (const key of credentialKeys) {
-    const value = resolveCredential ? await resolveCredential(credentialRef(config, key)) : undefined;
+    let value = resolveCredential ? await resolveCredential(credentialRef(config, key)) : undefined;
+    if (!value && key === 'bohrium' && !config.retrieval?.credentials?.bohrium && resolveCredential) {
+      for (const fallbackRef of ['BOHR_ACCESS_KEY', 'BOHRIUM_ACCESS_KEY']) {
+        value = await resolveCredential(fallbackRef);
+        if (value) {
+          bohrTrustedHostOnly = true;
+          break;
+        }
+      }
+    }
     if (value) keys[key] = value;
   }
   const allowSet = new Set(allow);
@@ -293,6 +323,7 @@ export async function resolveRetrievalPlan(config, resolveCredential) {
         baseUrl: bh.base_url,
         transport: bh.transport,
         bohrBinary: bh.bohr_binary,
+        ...(bohrTrustedHostOnly ? { trustedHostOnly: true } : {}),
       },
     },
   };
@@ -303,7 +334,7 @@ export async function resolveRetrievalPlan(config, resolveCredential) {
  * 只要设置了 BEAR_BOHRIUM_ACCESS_KEY / BOHR_ACCESS_KEY 即自动启用 paid + bohr_paid。
  */
 export function fromEnvConfig(env = process.env) {
-  const bohriumKey = (env.BEAR_BOHRIUM_ACCESS_KEY || env.BOHR_ACCESS_KEY || '').trim();
+  const bohriumKey = (env.BEAR_BOHRIUM_ACCESS_KEY || env.BOHR_ACCESS_KEY || env.BOHRIUM_ACCESS_KEY || '').trim();
   const exaKey = (env.BEAR_EXA_API_KEYS || env.EXA_API_KEYS || env.EXA_API_KEY || '').trim();
   const parallelKey = (env.BEAR_PARALLEL_API_KEYS || env.PARALLEL_API_KEYS || env.PARALLEL_API_KEY || '').trim();
   const s2Key = (env.BEAR_S2_API_KEYS || env.S2_API_KEYS || env.S2_API_KEY || '').trim();
@@ -324,11 +355,23 @@ export function fromEnvConfig(env = process.env) {
   const bhPoll = Number(env.BEAR_BOHR_POLL_INTERVAL_MS);
   const bhMax = Number(env.BEAR_BOHR_MAX_SEARCHES);
 
+  const localDirs = splitLocalDirList(env.BEAR_LOCAL_LIBRARY_DIRS || '');
+  const attachmentRoots = splitLocalDirList(env.BEAR_LOCAL_ATTACHMENT_ROOTS || '');
+  const zoteroBib = (env.BEAR_ZOTERO_BIB || '').trim() || null;
+  const rawLocalMax = Number(env.BEAR_LOCAL_LIBRARY_MAX_FILES);
+
   const rawConfig = {
     retrieval: {
       tier,
       depth,
       contact_email: Boolean(contactEmail),
+      local_library: {
+        enabled: env.BEAR_LOCAL_LIBRARY_ENABLED !== '0',
+        dirs: localDirs,
+        attachment_roots: attachmentRoots,
+        zotero_bib: zoteroBib,
+        ...(Number.isSafeInteger(rawLocalMax) && rawLocalMax >= 1 && rawLocalMax <= 2000 ? { max_files: rawLocalMax } : {}),
+      },
       paid: {
         budget_cny: budgetCny,
         max_searches_per_run: Number.isSafeInteger(Number(env.BEAR_MAX_PAID_SEARCHES_PER_RUN)) ? Number(env.BEAR_MAX_PAID_SEARCHES_PER_RUN) : 40,

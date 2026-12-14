@@ -7,11 +7,15 @@
  *   - tools/list & tools/call (bear_search, bear_read, bear_review)
  *   - prompts/list & prompts/get (academic-qa, check-manuscript)
  */
+import { createHash } from 'node:crypto';
 import { TOOL_CONTRACTS } from '../plugin/contracts.mjs';
 import { QA_GUIDANCE, presentRead, summarizeSearch } from '../plugin/qa-presentation.mjs';
 
-export const MCP_VERSION = '3.6.0';
+export const MCP_VERSION = '3.7.0';
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2025-03-26', '2024-11-05']);
+const MAX_MCP_FRAME_BYTES = 8 * 1024 * 1024;
+const MAX_HEADER_BYTES = 16 * 1024;
+const sha256 = v => createHash('sha256').update(String(v ?? '')).digest('hex');
 
 const TOOL_ANNOTATIONS = Object.freeze({
   bear_search: {
@@ -131,6 +135,15 @@ export function createMcpServer({
   let buffer = Buffer.alloc(0);
   let closed = false;
   const inflight = new Map();
+  const recentReviewOutputs = new Set();
+  const trackReviewText = text => {
+    const clean = String(text ?? '').replace(/\s+/gu, ' ').trim();
+    if (clean.length < 16) return;
+    const h = sha256(clean);
+    recentReviewOutputs.delete(h);
+    recentReviewOutputs.add(h);
+    if (recentReviewOutputs.size > 48) recentReviewOutputs.delete(recentReviewOutputs.keys().next().value);
+  };
 
   function send(message) {
     if (closed) return;
@@ -217,7 +230,18 @@ export function createMcpServer({
             raw = await runtime.read(args, { ownerId, signal: ac.signal });
             rendered = presentRead(raw);
           } else {
-            raw = await runtime.review(args, { ownerId, sessionMessages: null, signal: ac.signal });
+            const draftNorm = String(args?.draft ?? '').replace(/\s+/gu, ' ').trim();
+            if (draftNorm && (recentReviewOutputs.has(sha256(draftNorm)) || /"format"\s*:\s*"crosscheck\.review\.v1"/.test(draftNorm))) {
+              raw = { ok: false, error: 'Refusing to re-audit a previous bear_review output; supply the user original draft text instead.' };
+            } else {
+              raw = await runtime.review(args, { ownerId, sessionMessages: null, signal: ac.signal });
+            }
+            if (raw?.ok && Array.isArray(raw.items)) {
+              for (const item of raw.items) {
+                if (item?.revision) trackReviewText(item.revision);
+              }
+              trackReviewText(raw.items.map(it => it.revision || it.original).filter(Boolean).join(' '));
+            }
             rendered = raw;
           }
           const isError = Boolean(raw?.ok === false && (raw?.error || raw?.status === 'cancelled'));
@@ -263,14 +287,27 @@ export function createMcpServer({
           buffer = Buffer.alloc(0);
           return;
         }
-        framing = /^Content-Length:/i.test(preview) ? 'lsp' : 'jsonl';
+        const low = preview.toLowerCase();
+        if (low.length < 15 && 'content-length:'.startsWith(low)) return;
+        framing = low.startsWith('content-length:') ? 'lsp' : 'jsonl';
       }
 
       if (framing === 'lsp') {
         const sepIdx = buffer.indexOf('\r\n\r\n');
         const altIdx = sepIdx >= 0 ? sepIdx : buffer.indexOf('\n\n');
         const sepLen = sepIdx >= 0 ? 4 : 2;
-        if (altIdx < 0) return;
+        if (altIdx < 0) {
+          if (buffer.length > MAX_HEADER_BYTES) {
+            buffer = Buffer.alloc(0);
+            send(jsonRpcError(null, -32600, 'Header exceeds limit'));
+          }
+          return;
+        }
+        if (altIdx > MAX_HEADER_BYTES) {
+          buffer = Buffer.alloc(0);
+          send(jsonRpcError(null, -32600, 'Header exceeds limit'));
+          return;
+        }
         const headerText = buffer.slice(0, altIdx).toString('utf8');
         const match = /Content-Length:\s*(\d+)/i.exec(headerText);
         if (!match) {
@@ -279,6 +316,11 @@ export function createMcpServer({
           continue;
         }
         const bodyLen = Number(match[1]);
+        if (!Number.isSafeInteger(bodyLen) || bodyLen < 0 || bodyLen > MAX_MCP_FRAME_BYTES) {
+          buffer = Buffer.alloc(0);
+          send(jsonRpcError(null, -32600, 'Frame exceeds 8 MB limit'));
+          return;
+        }
         const frameEnd = altIdx + sepLen + bodyLen;
         if (buffer.length < frameEnd) return;
         const jsonText = buffer.slice(altIdx + sepLen, frameEnd).toString('utf8');
@@ -292,7 +334,18 @@ export function createMcpServer({
         void handleMessage(parsed);
       } else {
         const nlIdx = buffer.indexOf('\n');
-        if (nlIdx < 0) return;
+        if (nlIdx < 0) {
+          if (buffer.length > MAX_MCP_FRAME_BYTES) {
+            buffer = Buffer.alloc(0);
+            send(jsonRpcError(null, -32600, 'Frame exceeds 8 MB limit'));
+          }
+          return;
+        }
+        if (nlIdx > MAX_MCP_FRAME_BYTES) {
+          buffer = buffer.slice(nlIdx + 1);
+          send(jsonRpcError(null, -32600, 'Frame exceeds 8 MB limit'));
+          continue;
+        }
         const line = buffer.slice(0, nlIdx).toString('utf8').trim();
         buffer = buffer.slice(nlIdx + 1);
         if (!line) continue;

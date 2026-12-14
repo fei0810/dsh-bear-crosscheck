@@ -136,7 +136,7 @@ export function presentHit(hit) {
     doi: hit.identifiers?.doi ?? null, url: hit.canonical_url ?? null, citable: hit.citable,
     ...(hit.structured_fields?.is_preprint ? { publication_status: 'preprint', preprint_server: hit.structured_fields.preprint_server } : {}),
     discovered_by: hit.discovered_by, ...(hit.structured_fields?.related_versions?.length ? { related_versions: hit.structured_fields.related_versions } : {}), claim_scope: hit.claim_scope, source_id: hit.source_id, doc_id: hit.doc_id,
-    local_path: hit.local_path, origin: hit.origin, read_with: readSelector(hit),
+    origin: hit.origin, read_with: readSelector(hit),
     study_signals: extractStudySignals(hit),
     ...(compacted.truncated ? { summary_truncated: true } : {}),
     summary: compacted.text || undefined,
@@ -149,11 +149,12 @@ export function summarizeSearch(value) {
     transport_status: value.transport_status, effective_mode: value.effective_mode,
     retrieval_assessment: { status: value.retrieval_assessment?.status, missing: value.retrieval_assessment?.sufficiency?.missing },
     providers_queried: value.providers_queried, evidence_set: value.evidence_set,
-    diagnostics: value.diagnostics?.slice(0, 16).map(({ provider, status, reason_code, task_id }) => ({
+    diagnostics: value.diagnostics?.slice(0, 16).map(({ provider, status, reason_code, task_id, error_detail }) => ({
       provider,
       status,
       ...(reason_code && reason_code !== status ? { reason_code } : {}),
       ...(task_id ? { task_id } : {}),
+      ...(error_detail ? { error_detail: String(error_detail).slice(0, 160) } : {}),
     })),
     degradations: value.degradations?.slice(0, 12).map(({ reason_code }) => reason_code),
     ...(value.session_context ? { session_context: value.session_context } : {}),
@@ -181,6 +182,19 @@ export function summarizeSearch(value) {
     }
     summary.omitted_hits--;
   }
+  if (Buffer.byteLength(JSON.stringify(summary)) > 7400 && summary.title_candidates?.length) {
+    while (summary.title_candidates.length > 0 && Buffer.byteLength(JSON.stringify(summary)) > 7400) {
+      summary.title_candidates.pop();
+    }
+    if (!summary.title_candidates.length) delete summary.title_candidates;
+  }
+  while (summary.results.length > 0 && Buffer.byteLength(JSON.stringify(summary)) > 7400) {
+    summary.results.pop();
+    summary.omitted_hits++;
+  }
+  if (Buffer.byteLength(JSON.stringify(summary)) > 7400 && Array.isArray(summary.diagnostics)) {
+    for (const d of summary.diagnostics) delete d.error_detail;
+  }
   return summary;
 }
 
@@ -195,12 +209,12 @@ export function presentRead(value) {
   const view = {
     ok: value.ok, status,
     source: source && { title: source.title?.slice(0, 350), doi: source.doi, url: source.url,
-      doc_id: source.doc_id, local_path: source.local_path, read_scope: source.read_scope },
+      doc_id: source.doc_id, origin: source.origin, read_scope: source.read_scope },
     ...(value.wording_check ? { wording_check: value.wording_check } : {}),
     ...(value.design_coverage ? { design_coverage: value.design_coverage } : {}),
     ...(value.numeric_comparisons?.length ? { compare_before_review: value.numeric_comparisons.map(pair => ({ phrase: pair.phrase, reports: pair.reports })) } : {}),
     next, ...(['invalid_request', 'needs_selection'].includes(status) ? { correction: degradations?.[0]?.impact } : {}), degradations: degradations?.slice(0, 8).map(({ reason_code }) => reason_code),
-    candidates: value.candidates?.slice(0, 5).map(({ doc_id, title, local_path }) => ({ doc_id, title, local_path })),
+    candidates: value.candidates?.slice(0, 5).map(({ doc_id, title }) => ({ doc_id, title })),
     evidence_cards: [],
   };
   view.citation_guidance = 'For a research question, answer directly with the judgment, material conditions and linked papers once supported. Label any remaining uncertainty.';

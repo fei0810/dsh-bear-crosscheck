@@ -3,6 +3,7 @@ import { promisify } from 'node:util';
 import { execFile } from 'node:child_process';
 import { resolve } from 'node:path';
 import { sha256, within } from '../core/identity.mjs';
+import { parsePdfBytes } from './corpus-pdf.mjs';
 import { withOutboundHttpPermit, noteHostRateLimit } from './public-literature.mjs';
 import { isSafePublicUrl } from './parallel-mcp.mjs';
 import { sanitizeDiagnosticUrl } from './federated-search.mjs';
@@ -34,60 +35,68 @@ function formatPagedPdfText(rawPages, totalPages, maxChars = 180000) {
   return { text: parts.join('\n\n'), truncated };
 }
 
-export async function inspectPdf(path, { maxExtractChars = 180000 } = {}) {
-  const bytes = await readFile(path);
+export async function inspectPdf(path, { maxExtractChars = 180000, bytes: passedBytes = null } = {}) {
+  const bytes = passedBytes ?? await readFile(path);
   if (bytes.subarray(0, 5).toString() !== '%PDF-') throw new Error('Invalid PDF magic');
   const fileSha = sha256(bytes);
-  let pages = NaN;
-  let pageCounter = 'pdfinfo';
-  let pdfTitle = null;
-  try {
-    const { stdout } = await exec('pdfinfo', [path], { timeout: 10000, maxBuffer: 1048576 });
-    pages = Number(/^Pages:\s+(\d+)/m.exec(stdout)?.[1]);
-    const rawTitle = /^Title:\s+(.+)$/m.exec(stdout)?.[1]?.trim();
-    if (rawTitle && !/^(?:untitled|microsoft\s+word|acrobat)/i.test(rawTitle)) pdfTitle = rawTitle.slice(0, 240);
-  } catch {
-    pages = NaN;
-  }
-  if (!Number.isSafeInteger(pages) || pages < 1) {
-    const fitzCount = (await exec('python3', ['-I', '-c', 'import sys, fitz; d = fitz.open(sys.argv[1]); print(len(d))', path], { timeout: 10000, maxBuffer: 1048576 })).stdout.trim();
-    pages = Number(fitzCount);
-    pageCounter = 'pymupdf';
-  }
-  if (!Number.isSafeInteger(pages) || pages < 1) throw new Error('Cannot verify PDF page count');
-
   const cached = pdfExtractionCache.get(fileSha);
   if (cached) {
-    return { path, bytes: bytes.length, sha256: fileSha, pages, page_counter: pageCounter, ...cached };
+    return { path, bytes: bytes.length, sha256: fileSha, ...cached };
   }
 
+  let pages = NaN;
+  let pageCounter = 'pdfjs-dist';
+  let pdfTitle = null;
   let extractedText = '';
   let truncated = false;
-  let extractor = 'pdftotext';
+  let extractor = 'pdfjs-dist';
   let header = '';
+  let parsedArtifact = null;
+
   try {
-    const { stdout } = await exec('pdftotext', ['-layout', path, '-'], { timeout: 12000, maxBuffer: 16 * 1024 * 1024 });
-    const rawPages = String(stdout ?? '').split('\f');
-    if (rawPages.length > pages && rawPages.at(-1)?.trim() === '') rawPages.pop();
+    parsedArtifact = await parsePdfBytes(bytes, { maxChars: maxExtractChars });
+    pages = parsedArtifact.page_count;
+    const rawPages = parsedArtifact.pages.map(p => p.text ?? parsedArtifact.full_text.slice(p.start, p.end));
     const formatted = formatPagedPdfText(rawPages, pages, maxExtractChars);
     extractedText = formatted.text;
-    truncated = formatted.truncated;
+    truncated = formatted.truncated || Boolean(parsedArtifact.truncated);
     header = sanitizeExtractedText(rawPages.slice(0, 2).join('\n')).slice(0, 2000);
-  } catch {
-    extractedText = '';
-  }
-
-  if (extractedText.replace(/\s+/g, '').length < 100) {
-    extractor = 'pymupdf';
-    try {
-      const pyScript = 'import sys, json, fitz; d = fitz.open(sys.argv[1]); print(json.dumps([p.get_text("text") or "" for p in d], ensure_ascii=False))';
-      const { stdout } = await exec('python3', ['-I', '-c', pyScript, path], { timeout: 12000, maxBuffer: 16 * 1024 * 1024 });
-      const rawPages = JSON.parse(stdout);
-      const formatted = formatPagedPdfText(Array.isArray(rawPages) ? rawPages : [], pages, maxExtractChars);
-      extractedText = formatted.text;
-      truncated = formatted.truncated;
-      if (!header && Array.isArray(rawPages)) header = sanitizeExtractedText(rawPages.slice(0, 2).join('\n')).slice(0, 2000);
-    } catch { /* Page counting succeeds independently of text availability. */ }
+  } catch (pdfErr) {
+    if (pdfErr?.code === 'PDF_NO_TEXT_LAYER' && Number.isSafeInteger(pdfErr?.details?.page_count)) {
+      pages = pdfErr.details.page_count;
+    } else {
+      try {
+        const { stdout } = await exec('pdfinfo', [path], { timeout: 10000, maxBuffer: 1048576 });
+        pages = Number(/^Pages:\s+(\d+)/m.exec(stdout)?.[1]);
+        pageCounter = 'pdfinfo';
+        const rawTitle = /^Title:\s+(.+)$/m.exec(stdout)?.[1]?.trim();
+        if (rawTitle && !/^(?:untitled|microsoft\s+word|acrobat)/i.test(rawTitle)) pdfTitle = rawTitle.slice(0, 240);
+      } catch {
+        pages = NaN;
+      }
+      if (!Number.isSafeInteger(pages) || pages < 1) {
+        try {
+          const fitzCount = (await exec('python3', ['-I', '-c', 'import sys, fitz; d = fitz.open(sys.argv[1]); print(len(d))', path], { timeout: 10000, maxBuffer: 1048576 })).stdout.trim();
+          pages = Number(fitzCount);
+          pageCounter = 'pymupdf';
+        } catch {
+          pages = NaN;
+        }
+      }
+      if (!Number.isSafeInteger(pages) || pages < 1) throw new Error('Cannot verify PDF page count');
+      try {
+        extractor = 'pdftotext';
+        const { stdout } = await exec('pdftotext', ['-layout', path, '-'], { timeout: 12000, maxBuffer: 16 * 1024 * 1024 });
+        const rawPages = String(stdout ?? '').split('\f');
+        if (rawPages.length > pages && rawPages.at(-1)?.trim() === '') rawPages.pop();
+        const formatted = formatPagedPdfText(rawPages, pages, maxExtractChars);
+        extractedText = formatted.text;
+        truncated = formatted.truncated;
+        header = sanitizeExtractedText(rawPages.slice(0, 2).join('\n')).slice(0, 2000);
+      } catch {
+        extractedText = '';
+      }
+    }
   }
 
   const head2Pages = header || extractedText.slice(0, 2400);
@@ -98,6 +107,8 @@ export async function inspectPdf(path, { maxExtractChars = 180000 } = {}) {
   const headerDoi = candidates.length === 1 ? candidates[0] : null;
   const textSha = sha256(Buffer.from(extractedText));
   const cachePayload = {
+    pages,
+    page_counter: pageCounter,
     title: pdfTitle,
     extractor,
     header_text: header.slice(0, 2000),
@@ -115,14 +126,27 @@ export async function inspectPdf(path, { maxExtractChars = 180000 } = {}) {
     path,
     bytes: bytes.length,
     sha256: fileSha,
-    pages,
-    page_counter: pageCounter,
     ...cachePayload,
+    ...(parsedArtifact ? { _parsed: parsedArtifact } : {}),
   };
+}
+
+async function prepareSafeAcquisitionDir(directory) {
+  const resolvedDir = resolve(directory);
+  await mkdir(resolvedDir, { recursive: true });
+  const dirStat = await lstat(resolvedDir);
+  if (dirStat.isSymbolicLink()) throw new Error('Refusing symlinked PDF acquisition directory');
+  const realDir = await realpath(resolvedDir);
+  const realStat = await lstat(realDir);
+  if (realStat.isSymbolicLink() || !realStat.isDirectory()) {
+    throw new Error('Refusing symlinked PDF acquisition directory');
+  }
+  return realDir;
 }
 
 export async function acquirePdf(url, directory, signal, maxBytes = 50331648, { request = fetch, maxConcurrent = 16, maxPerHost = 4 } = {}) {
   if (!isSafePublicUrl(url)) throw new Error('Refusing unsafe or non-public PDF URL');
+  const realDir = await prepareSafeAcquisitionDir(directory);
   let currentUrl = new URL(url.trim()).href;
   let response = null;
   for (let hops = 0; hops < 10; hops++) {
@@ -182,14 +206,10 @@ export async function acquirePdf(url, directory, signal, maxBytes = 50331648, { 
   const { bytes, finalUrl } = response;
   const digest = sha256(bytes);
   if (bytes.subarray(0, 5).toString() !== '%PDF-') throw new Error('Download is not a PDF');
-  const resolvedDir = resolve(directory);
-  await mkdir(resolvedDir, { recursive: true });
-  const dirStat = await lstat(resolvedDir);
-  if (dirStat.isSymbolicLink() || (await realpath(resolvedDir)) !== resolvedDir) {
-    throw new Error('Refusing symlinked PDF acquisition directory');
-  }
-  const path = resolve(resolvedDir, digest + '.pdf');
-  if (!within(resolvedDir, path)) throw new Error('PDF path escapes acquisition directory');
+  const verifiedDir = await prepareSafeAcquisitionDir(directory);
+  if (verifiedDir !== realDir) throw new Error('PDF acquisition directory changed during download');
+  const path = resolve(verifiedDir, digest + '.pdf');
+  if (!within(verifiedDir, path)) throw new Error('PDF path escapes acquisition directory');
   for (const target of [path, path + '.acquisition.json']) {
     try {
       if ((await lstat(target)).isSymbolicLink()) throw new Error('Refusing symlinked PDF target file');
@@ -203,8 +223,8 @@ export async function acquirePdf(url, directory, signal, maxBytes = 50331648, { 
   try { await rename(tmpPdf, path); } catch (err) { await rm(tmpPdf, { force: true }).catch(() => {}); throw err; }
   const origCleanUrl = sanitizeDiagnosticUrl(url);
   const finalCleanUrl = sanitizeDiagnosticUrl(finalUrl);
-  const inspected = await inspectPdf(path);
-  const { text: extractedBody, ...metaFields } = inspected;
+  const inspected = await inspectPdf(path, { bytes });
+  const { text: extractedBody, _parsed, ...metaFields } = inspected;
   const identity = {
     ...metaFields,
     url: finalCleanUrl,
@@ -218,5 +238,5 @@ export async function acquirePdf(url, directory, signal, maxBytes = 50331648, { 
   const tmpMeta = `${path}.acquisition.json.tmp-${suffix}`;
   await writeFile(tmpMeta, JSON.stringify(identity, null, 2), { mode: 0o644 });
   try { await rename(tmpMeta, path + '.acquisition.json'); } catch (err) { await rm(tmpMeta, { force: true }).catch(() => {}); throw err; }
-  return { ...identity, text: extractedBody };
+  return { ...identity, text: extractedBody, ...(_parsed ? { _parsed } : {}) };
 }

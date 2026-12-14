@@ -164,6 +164,32 @@ export function createPaidRuntime({ ledgerPath = null, budgetCny = 0, maxSearche
     };
   };
 
+  /** 无写入副作用的只读状态查询：绝不提前创建零额度账本。 */
+  const readStatus = async () => {
+    let ledger = null;
+    if (ledgerPath) {
+      try {
+        ledger = validatePaidLedger(JSON.parse(await readFile(ledgerPath, 'utf8')));
+      } catch (err) {
+        if (err?.code !== 'ENOENT') ledger = null;
+      }
+    }
+    const effectiveLimit = ledger ? Math.min(ledger.limit_fen, limit) : limit;
+    const reservedFen = ledger?.reserved_fen ?? 0;
+    const remainingFen = Math.max(0, effectiveLimit - reservedFen);
+    return {
+      configured: Boolean(ledgerPath && effectiveLimit > 0),
+      budget_cny: Number((effectiveLimit / 100).toFixed(2)),
+      limit_fen: effectiveLimit,
+      reserved_fen: reservedFen,
+      remaining_fen: remainingFen,
+      confirmed_amount_cny: ledger?.confirmed_amount_cny ?? '0.00',
+      searches_reserved: searchesReserved,
+      pending_searches: pendingSearches,
+      max_searches_per_run: maxSearchesPerRun,
+    };
+  };
+
   const reserve = ({ tool, requestId = randomUUID(), quantity = 1, countsAsSearch = true } = {}) => {
     if (typeof tool !== 'string' || !tool.trim()) return Promise.reject(budgetError('BEAR_PAID_TOOL_INVALID', 'A paid tool name is required'));
     const countSearch = Boolean(countsAsSearch);
@@ -203,6 +229,7 @@ export function createPaidRuntime({ ledgerPath = null, budgetCny = 0, maxSearche
     reserve,
     preflight,
     snapshot,
+    readStatus,
     fork: () => createPaidRuntime({ ledgerPath, budgetCny, maxSearchesPerRun }),
     settle: async (reservationOrId, details) => {
       const id = typeof reservationOrId === 'string' ? reservationOrId : reservationOrId?.request_id;

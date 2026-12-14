@@ -1,11 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { access, mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { compactAbstract, extractStudySignals, presentHit, presentRead, QA_GUIDANCE, summarizeSearch } from '../plugin/qa-presentation.mjs';
 import { projectPmcSections } from '../plugin/pmc-sections.mjs';
 import { findWordingEvidence } from '../plugin/passage-link.mjs';
 import { selectReadSource } from '../plugin/read-selector.mjs';
 import { runRead } from '../plugin/read.mjs';
 import { createCrossCheckRuntime } from '../plugin/core-runtime.mjs';
+import { createReviewLedger } from '../plugin/draft-review.mjs';
+import { createPaidRuntime } from '../src/search/paid-budget.mjs';
 
 test('[锚点] extractStudySignals 正确识别 meta_analysis / replication 与不熟悉亚组提示', () => {
   const gronau = extractStudySignals({
@@ -432,4 +437,89 @@ test('[3.4.7 跨分析样本量隔离与首读救援] qualifier 命中 Table 1 �
   assert.ok(outB.design_coverage.other_analysis_sample_sections.some(s => s.startsWith('Table 1')));
   assert.match(outB.design_coverage.targeted_followup_hint, /Do not apply those numbers to the primary analysis/i);
   assert.match(outB.design_coverage.targeted_followup_hint, /targeted bear_read on this same DOI/i);
+});
+
+test('[3.7.0 护栏] sentences 防 %/倍率混淆降级、拒绝新增裸 URL、readStatus 零落盘及 summarizeSearch 7400B 硬限', async () => {
+  const ledger = createReviewLedger();
+  const owner = 'guard-u1';
+  const r = ledger.remember(owner, {
+    ok: true,
+    status: 'ready',
+    evidence_cards: [{
+      open_url: 'https://doi.org/10.1000/unit#page=1',
+      title: 'Unit Test Study',
+      read_scope: 'full_text',
+      char_start: 0,
+      char_end: 56,
+      quote: 'Outcome improved by 15% compared with placebo in rats.',
+      context: { before: '', after: '' },
+    }],
+  });
+  const eid = r.evidence_cards[0].evidence_id;
+
+  // 1. Swapping 15% to 15× must downgrade sentence to unverified
+  const unitRev = ledger.finish(owner, {
+    draft: 'Outcome improved by 15%.',
+    done: true,
+    sentences: [{ original: 'Outcome improved by 15%.', text: 'Outcome improved 15× vs placebo.', excerpts: [eid] }],
+  });
+  assert.equal(unitRev.ok, true);
+  assert.equal(unitRev.items[0].decision, 'unverified');
+  assert.equal(unitRev.items[0].revision, '');
+
+  // 2. Adding a bare URL in proposed prose must be rejected
+  const urlRev = ledger.finish(owner, {
+    draft: 'Outcome improved by 15%.',
+    done: true,
+    sentences: [{ original: 'Outcome improved by 15%.', text: 'Outcome improved by 15% see https://evil.example.com/p.', excerpts: [eid] }],
+  });
+  assert.equal(urlRev.ok, false);
+  assert.match(urlRev.error, /bare URLs/i);
+
+  // 3. paid-budget readStatus() must NOT create a 0-CNY ledger file
+  const tmpBudget = await mkdtemp(join(tmpdir(), 'bear-budget-ro-'));
+  try {
+    const ledgerPath = join(tmpBudget, 'ledger.json');
+    const rt0 = createPaidRuntime({ ledgerPath, budgetCny: 0 });
+    const ro = await rt0.readStatus();
+    assert.equal(ro.configured, false);
+    assert.equal(ro.limit_fen, 0);
+    await assert.rejects(access(ledgerPath), { code: 'ENOENT' });
+  } finally {
+    await rm(tmpBudget, { recursive: true, force: true });
+  }
+
+  // 4. summarizeSearch final payload with long Chinese title_candidates stays <= 7400 bytes
+  const bigSummary = summarizeSearch({
+    status: 'completed',
+    scope: 'external',
+    total_hits: 3,
+    citable_hits: 3,
+    transport_status: 'completed',
+    effective_mode: 'biomed',
+    retrieval_assessment: { status: 'sufficient', sufficiency: { missing: [] } },
+    providers_queried: ['crossref'],
+    evidence_set: { id: 'es-1234567890abcdef', sha256: 'a'.repeat(64), count: 3 },
+    diagnostics: [],
+    degradations: [],
+    title_candidates: Array.from({ length: 8 }, (_, idx) => ({
+      hit_id: `tc-${idx}`,
+      title: `中文超长候选标题测试第${idx}篇 `.repeat(15),
+      identifiers: { doi: `10.1000/tc.${idx}` },
+      canonical_url: `https://doi.org/10.1000/tc.${idx}`,
+      summary: '摘要测试内容'.repeat(120),
+      citable: true,
+      claim_scope: 'abstract',
+    })),
+    results: Array.from({ length: 3 }, (_, idx) => ({
+      hit_id: `r-${idx}`,
+      title: `Paper ${idx}`,
+      identifiers: { doi: `10.1000/p.${idx}` },
+      canonical_url: `https://doi.org/10.1000/p.${idx}`,
+      summary: 'Abstract text '.repeat(40),
+      citable: true,
+      claim_scope: 'abstract',
+    })),
+  });
+  assert.ok(Buffer.byteLength(JSON.stringify(bigSummary)) <= 7400, `Expected <= 7400B, got ${Buffer.byteLength(JSON.stringify(bigSummary))}`);
 });

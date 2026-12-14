@@ -8,6 +8,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import vm from 'node:vm';
 import { apply, Config, inject, name } from '../plugin/index.mjs';
+import { buildConfigSchema } from '../plugin/config.mjs';
+import { acquirePdf } from '../src/search/pdf-acquisition.mjs';
 
 const execFileAsync = promisify(execFile);
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -17,6 +19,24 @@ test('[DSH 插件] 注册恰好 3 个工具，不带比赛遗产工具，并支�
   assert.equal(name, 'bear');
   assert.deepEqual(inject, ['tools']);
   assert.ok(Config);
+  const sNode = (kind, inner) => ({
+    kind, inner, isVolatile: false,
+    default() { return this; }, description() { return this; }, min() { return this; }, max() { return this; },
+    volatile() { this.isVolatile = true; return this; },
+  });
+  const builtSchema = buildConfigSchema({
+    object: f => sNode('object', f), string: () => sNode('string'), boolean: () => sNode('boolean'),
+    number: () => sNode('number'), natural: () => sNode('natural'), array: i => sNode('array', i),
+    union: a => sNode('union', a), const: v => sNode('const', v),
+  });
+  const checkNoNestedVolatile = (s, inVol = false, p = '$') => {
+    if (!s || typeof s !== 'object') return;
+    if (s.isVolatile) assert.equal(inVol, false, `Nested volatile field prohibited at ${p}`);
+    if (s.kind === 'object' && s.inner) {
+      for (const [k, v] of Object.entries(s.inner)) checkNoNestedVolatile(v, inVol || s.isVolatile, `${p}.${k}`);
+    }
+  };
+  checkNoNestedVolatile(builtSchema);
 
   const registered = new Map();
   let disposed = false;
@@ -166,6 +186,7 @@ test('[DSH 插件] 注册恰好 3 个工具，不带比赛遗产工具，并支�
   assert.ok(cfgVisibleText.includes('保存设置'));
   assert.ok(cfgVisibleText.includes('公开学术库（免密钥，默认）'));
   assert.ok(cfgVisibleText.includes('玻尔 AccessKey（推荐，填入后自动开启进阶检索）'));
+  assert.ok(cfgVisibleText.includes('本地 PDF / Zotero 文献库（可选，免联网精读）'));
   for (const bannedUi of ['检索档位 (tier)', 'ultra_low', 'gap_or_deep', '来源 user-env', 'budget_cny', '强推', 'SciMaster AccessKey', '同源']) {
     assert.equal(cfgVisibleText.includes(bannedUi), false, `BundleConfig visible text must not contain "${bannedUi}"`);
   }
@@ -263,6 +284,25 @@ test('[打包与无 DSH 独立运行] npm pack 产物无比赛遗产且可在仅
       `const m = await import(${JSON.stringify(mcpUrl)}); const r = await import(${JSON.stringify(runtimeUrl)}); console.log(JSON.stringify({ mcp: typeof m.createMcpServer, rt: typeof r.createCrossCheckRuntime }));`,
     ]);
     assert.deepEqual(JSON.parse(checkOut), { mcp: 'function', rt: 'function' });
+
+    const skillMd = await readFile(join(ROOT, 'skills/bear-crosscheck/SKILL.md'), 'utf8');
+    assert.match(skillMd, /^user-invocable:\s*false$/m, 'bundled SKILL.md must declare user-invocable: false');
+
+    // Verify acquirePdf works inside macOS /var tmpdir without throwing symlink false positive
+    const pdfDir = join(work, 'pdf-dl');
+    await assert.rejects(
+      acquirePdf('https://127.0.0.1/bad', join(work, 'unused')),
+      /unsafe or non-public/i,
+    );
+    const badDirLink = join(work, 'link-dir');
+    await symlink(extractDir, badDirLink);
+    await assert.rejects(
+      acquirePdf('https://example.com/a.pdf', badDirLink, undefined, 1024, {
+        request: async () => { throw new Error('NETWORK_MUST_NOT_RUN'); },
+      }),
+      /symlinked PDF acquisition directory/i,
+    );
+    void pdfDir;
   } finally {
     await rm(work, { recursive: true, force: true });
   }

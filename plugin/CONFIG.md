@@ -17,6 +17,11 @@
 | `retrieval.bohr.payment_source` | `'auto'` | `'auto'`（优先抵扣免费额度与光子） / `'photon'` / `'balance'` |
 | `retrieval.bohr.policy` | `'gap_or_deep'` | `'gap_or_deep'` 公开库优先、结果不足或指定 `use_advanced` 时补充；`'primary'` 每次检索直接启用。**同一用户轮次最多 1 次自动玻尔 CLI 调用，首发 `primary` 与 `gap_or_deep` 自动回退跨批次共享该额度；显式传 `use_advanced=true` 或 `evidence_gap` 例外（仍受 `max_searches_per_run` 约束）。** |
 | `retrieval.bohr.transport` | `'http'` | `'http'` 直连 `https://open.bohrium.com`（默认）；`'cli'` 调用本机 `bohr` 命令行 |
+| `retrieval.local_library.enabled` | `true` | 配置目录或 `.bib` 后自动挂载本地 PDF / Zotero 文献库 |
+| `retrieval.local_library.dirs` | `[]` | 本地 PDF 文件夹路径列表（逗号/换行分隔或数组），按大小与 mtime 增量索引 |
+| `retrieval.local_library.attachment_roots` | `[]` | 额外授权读取的本地附件目录（如 `~/Zotero/storage`；不自动全盘扫描，仅放行被 `.bib` 引用的文件） |
+| `retrieval.local_library.zotero_bib` | `null` | Zotero 导出的 `.bib` 文件路径（解析元数据、DOI 与受控目录内的 PDF 附件） |
+| `retrieval.local_library.max_files` | `200` | 单次扫描本地 PDF 数量上限（1–2000） |
 | `storage.state_dir` | `null` | 默认 `~/.bear-crosscheck/state` |
 
 ## 2. MCP 环境变量（`bin/bear-crosscheck-mcp.mjs`）
@@ -24,3 +29,4 @@
 - 设置 `BEAR_BOHRIUM_ACCESS_KEY`（或 `BOHR_ACCESS_KEY`）时，`fromEnvConfig()` 会自动启用 `tier = 'paid'` 与 `bohr_paid`，无需额外开关。
 - 如同时使用 Exa / Parallel，设置 `BEAR_EXA_API_KEYS` / `BEAR_PARALLEL_API_KEYS` 并设置正数 `BEAR_PAID_BUDGET_CNY`。
 - 可选免费提速密钥：`BEAR_OPENALEX_API_KEYS`、`BEAR_NCBI_API_KEY`、`BEAR_S2_API_KEYS`、`BEAR_CONTACT_EMAIL`。
+- 可选本地文献库：`BEAR_LOCAL_LIBRARY_DIRS`（目录分隔列表）、`BEAR_LOCAL_ATTACHMENT_ROOTS`（外部附件授权目录，如 Zotero storage）、`BEAR_ZOTERO_BIB`（`.bib` 路径）、`BEAR_LOCAL_LIBRARY_MAX_FILES`（默认 `200`，范围 `1–2000`）、`BEAR_LOCAL_LIBRARY_ENABLED=0/1`。

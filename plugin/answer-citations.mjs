@@ -137,7 +137,13 @@ function terminalReview(messages) {
 async function* renderReview(card) {
   const text = card.items.map(item => {
     const sentence = item.revision || '待核实：' + item.reason;
-    const sources = item.evidence.map(ref => ref.layout === 'region' ? '[打开原页区域](<' + ref.url + '>)' : '> ' + ref.quote + '\n\n[原文出处](<' + ref.url + '>)');
+    const sources = item.evidence.map(ref => {
+      const isHttps = typeof ref.url === 'string' && ref.url.startsWith('https://');
+      const srcTag = isHttps
+        ? `[${ref.layout === 'region' ? '打开原页区域' : '原文出处'}](<${ref.url}>)`
+        : `（本地文献库${ref.page ? ` · 第 ${ref.page} 页` : ''}）`;
+      return ref.layout === 'region' ? srcTag : `> ${ref.quote}\n\n${srcTag}`;
+    });
     return [sentence, ...sources].join('\n\n');
   }).join('\n\n');
   yield { type: 'block-start', index: 0, blockType: 'text' };

@@ -45,7 +45,9 @@ window.__ModuleLoader__.load({
       .bear-cfg *{box-sizing:border-box}.bear-cfg h4{margin:0 0 8px;font-size:14px;font-weight:600}
       .bear-cfg .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;margin:10px 0}
       .bear-cfg label{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--dsw-alias-label-secondary,inherit)}
-      .bear-cfg input,.bear-cfg select{font:inherit;font-size:13px;color:var(--dsw-alias-label-primary,inherit);background:var(--dsw-alias-bg-layer-3,rgba(127,127,127,.12));border:1px solid var(--dsw-alias-border-l4,rgba(127,127,127,.35));border-radius:6px;padding:6px 9px;width:100%}
+      .bear-cfg input:not([type=checkbox]),.bear-cfg select,.bear-cfg textarea{font:inherit;font-size:13px;color:var(--dsw-alias-label-primary,inherit);background:var(--dsw-alias-bg-layer-3,rgba(127,127,127,.12));border:1px solid var(--dsw-alias-border-l4,rgba(127,127,127,.35));border-radius:6px;padding:6px 9px;width:100%}
+      .bear-cfg label.chk{flex-direction:row;align-items:center;gap:8px;font-size:13px;color:var(--dsw-alias-label-primary,inherit);cursor:pointer}
+      .bear-cfg input[type=checkbox]{width:15px;height:15px;accent-color:var(--dsw-alias-state-business-primary,#1f7a5c)}
       .bear-cfg option{background:var(--dsw-alias-bg-base,#1e1f22);color:var(--dsw-alias-label-primary,inherit)}
       .bear-cfg .row{display:flex;gap:8px;align-items:center}.bear-cfg .row input{flex:1}
       .bear-cfg .actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-top:12px}
@@ -79,6 +81,9 @@ window.__ModuleLoader__.load({
       return s;
     }
     function place(ref) {
+      if (typeof ref?.url === 'string' && ref.url.startsWith('bear-local://')) {
+        return ['本地文献库', ref.page && '第 ' + ref.page + ' 页', formatSectionLabel(ref.section)].filter(Boolean).join(' · ');
+      }
       try {
         const paper = new URL(ref.url);
         const rawLoc = ref.section || (!ref.page && paper.hash.slice(1));
@@ -89,10 +94,15 @@ window.__ModuleLoader__.load({
       }
     }
     const escMdLabel = s => String(s || '').replace(/[\[\]\r\n\\`*_<>]/g, ' ').trim();
-    const citation = ref => '[' + escMdLabel(place(ref)) + '](<' + (safeHttpsUrl(ref.url) || ref.url) + '>)';
+    const citation = ref => {
+      const label = escMdLabel(place(ref));
+      const safeUrl = safeHttpsUrl(ref?.url);
+      return safeUrl ? '[' + label + '](<' + safeUrl + '>)' : label;
+    };
     function Evidence({ review, row, index, select }) {
       const item = review.items[row], ref = item?.evidence[index];
       if (!ref) return h('p', null, '暂未定位到对应的原文段落。');
+      const safeUrl = safeHttpsUrl(ref.url);
       return h('section', { className: 'bear-review', 'aria-label': '原文对照' }, h('style', null, css),
         h('h3', null, '原文对照'), h('small', null, '稿件第 ' + (row + 1) + ' 句'),
         h('p', null, highlight(item.original, ref.focus)),
@@ -101,9 +111,11 @@ window.__ModuleLoader__.load({
           btn('出处 ' + (i + 1), () => select(i), { key: r.id + i, 'aria-pressed': i === index }))),
         h('p', null, h('strong', null, ref.title || '论文原文')), h('small', null, place(ref)),
         ref.layout === 'region' ? h('p', { className: 'pending' }, '此处包含公式或跨栏排版，建议打开原页核对。') :
-          !ref.layout && ref.page && /#page=/.test(ref.url) ? h('p', null, '历史会话摘录，请打开原文页面核对。') :
+          !ref.layout && ref.page && /#page=/.test(ref.url) && safeUrl ? h('p', null, '历史会话摘录，请打开原文页面核对。') :
           h('blockquote', null, ref.before, h('mark', null, ref.quote), ref.after),
-        h('a', { href: ref.url, target: '_blank', rel: 'noopener noreferrer' }, ref.layout === 'region' ? '打开原页区域' : '查看论文原文'));
+        safeUrl
+          ? h('a', { href: safeUrl, target: '_blank', rel: 'noopener noreferrer' }, ref.layout === 'region' ? '打开原页区域' : '查看论文原文')
+          : h('small', null, '本地 PDF 文献' + (ref.page ? ' · 第 ' + ref.page + ' 页' : '') + '（请在本地文献库核对原页）'));
     }
     function Pane({ useTabInfo }) {
       const { tab } = useTabInfo();
@@ -137,7 +149,7 @@ window.__ModuleLoader__.load({
             return `- [${clueTag[c.kind] || '相关线索'}] ${link}${c.year ? '（' + c.year + '）' : ''}${c.note ? '：' + escMdLabel(c.note) : ''}`;
           }), '');
         if (review.deep_review_handoff) {
-          notes.push('提示：如需开展多轮 5 维反证压力测试或正反双侧裁决，可进一步配合 ' + review.deep_review_handoff + ' 深入核查。', '');
+          notes.push('提示：如需更深入的反方证据核查报告，可进一步配合 ' + review.deep_review_handoff + ' 核查。', '');
         }
       }
       const paragraph = (text + review.draft.slice(cursor)).trim();
@@ -220,7 +232,7 @@ window.__ModuleLoader__.load({
           const state = states[i] || {}, editable = Boolean(item.revision);
           const editing = state.edit != null, dirty = editing && state.edit !== item.revision;
           const follow = '请重新核对这句稿件：「' + (state.edit ?? item.original) + '」。论文来源：' +
-            (state.source || item.evidence.map(r => r.url).join('、') || '（请补充 DOI 或论文链接）');
+            (state.source || item.evidence.map(r => safeHttpsUrl(r.url) || ('本地文献：' + (r.title || place(r)))).join('、') || '（请补充 DOI 或论文链接）');
           return h('section', { key: i, className: 'sentence' },
             h('strong', null, (review.items.length > 1 ? '第 ' + (i + 1) + ' 句 · ' : '') + verdict[item.decision]),
             h('p', { className: 'manuscript' }, item.original), item.reason && h('small', null, item.reason),
@@ -251,7 +263,7 @@ window.__ModuleLoader__.load({
               clue.year && h('small', null, '（' + clue.year + (clue.venue ? ' · ' + clue.venue : '') + '）'),
               clue.note && h('small', null, clue.note));
           })),
-          review.deep_review_handoff && h('small', { className: 'pending' }, '提示：已检出反方线索，如需 5 维多轮压力测试与威胁矩阵报告，可用 bear-counter / bear-review 技能进一步深挖。')),
+          review.deep_review_handoff && h('small', { className: 'pending' }, '提示：已检出反方线索，如需更深入的反方证据核查报告，可用 bear-counter / bear-review 技能进一步深挖。')),
         h('small', { role: 'status' }, message));
     }
     function BatchAuditCard({ audit }) {
@@ -395,6 +407,12 @@ window.__ModuleLoader__.load({
       const smPref = draft.preference ?? sm.preference ?? 'auto';
       const smPay = draft.payment_source ?? sm.payment_source ?? 'auto';
       const budgetCny = draft.budget_cny ?? r.paid?.budget_cny ?? 0;
+      const localLib = r.local_library || {};
+      const localEnabled = draft.local_enabled ?? (localLib.enabled !== false);
+      const localDirsText = draft.local_dirs ?? (Array.isArray(localLib.dirs) ? localLib.dirs.join('\n') : '');
+      const localAttachText = draft.attachment_roots ?? (Array.isArray(localLib.attachment_roots) ? localLib.attachment_roots.join('\n') : '');
+      const zoteroBib = draft.zotero_bib ?? (localLib.zotero_bib || '');
+      const localMaxFiles = draft.local_max_files ?? localLib.max_files ?? 200;
       const canSaveCfg = snap.status === 'ready' && snap.writable !== false && Object.keys(draft).length > 0;
       const hasSecretInput = CRED_REFS.some(ref => Boolean((secrets[ref] || '').trim()));
       const setField = (k, v) => { setNotice(''); setDraft(d => ({ ...d, [k]: v })); };
@@ -416,6 +434,21 @@ window.__ModuleLoader__.load({
             if (draft.tier !== undefined) ops.push({ op: 'set', path: ['retrieval', 'tier'], value: draft.tier });
             if (draft.depth !== undefined) ops.push({ op: 'set', path: ['retrieval', 'depth'], value: draft.depth });
             if (draft.budget_cny !== undefined) ops.push({ op: 'set', path: ['retrieval', 'paid', 'budget_cny'], value: draft.budget_cny });
+            if (draft.local_enabled !== undefined) ops.push({ op: 'set', path: ['retrieval', 'local_library', 'enabled'], value: Boolean(draft.local_enabled) });
+            if (draft.local_dirs !== undefined) {
+              const dirs = String(draft.local_dirs).split(/[\n,;]+/).map(s => s.trim()).filter(Boolean);
+              ops.push({ op: 'set', path: ['retrieval', 'local_library', 'dirs'], value: dirs });
+            }
+            if (draft.attachment_roots !== undefined) {
+              const roots = String(draft.attachment_roots).split(/[\n,;]+/).map(s => s.trim()).filter(Boolean);
+              ops.push({ op: 'set', path: ['retrieval', 'local_library', 'attachment_roots'], value: roots });
+            }
+            if (draft.zotero_bib !== undefined) {
+              ops.push({ op: 'set', path: ['retrieval', 'local_library', 'zotero_bib'], value: String(draft.zotero_bib).trim() || null });
+            }
+            if (draft.local_max_files !== undefined) {
+              ops.push({ op: 'set', path: ['retrieval', 'local_library', 'max_files'], value: draft.local_max_files });
+            }
             for (const k of ['mode', 'policy', 'preference', 'payment_source']) {
               if (draft[k] !== undefined) ops.push({ op: 'set', path: ['retrieval', 'bohr', k], value: draft[k] });
             }
@@ -494,6 +527,31 @@ window.__ModuleLoader__.load({
             ['photon', '仅使用光子'],
             ['balance', '仅使用账户余额'],
           ])),
+        h('details', null,
+          h('summary', null, '本地 PDF / Zotero 文献库（可选，免联网精读）'),
+          h('div', { className: 'actions' },
+            h('label', { className: 'chk' },
+              h('input', { type: 'checkbox', checked: Boolean(localEnabled), disabled: saving || snap.writable === false,
+                onChange: e => setField('local_enabled', e.target.checked) }),
+              '启用本地文献库检索')),
+          h('div', { className: 'grid' },
+            h('label', null, '本地 PDF 文件夹路径（每行一个或逗号分隔）',
+              h('textarea', { rows: 2, placeholder: '~/Papers 或 /Users/you/Papers', value: localDirsText,
+                disabled: saving || snap.writable === false, onChange: e => setField('local_dirs', e.target.value) }),
+              h('small', null, '扫描并索引所列目录内的 PDF；仅在精读具体论文时按需解析全文')),
+            h('label', null, 'Zotero 导出的 .bib 路径（可选）',
+              h('input', { type: 'text', placeholder: '~/Documents/library.bib', value: zoteroBib,
+                disabled: saving || snap.writable === false, onChange: e => setField('zotero_bib', e.target.value) }),
+              h('small', null, '解析条目标题、DOI、摘要与同目录受控 PDF 附件')),
+            h('label', null, '外部附件授权目录（可选，如 ~/Zotero/storage）',
+              h('textarea', { rows: 2, placeholder: '~/Zotero/storage', value: localAttachText,
+                disabled: saving || snap.writable === false, onChange: e => setField('attachment_roots', e.target.value) }),
+              h('small', null, '仅放行 .bib 引用的附件文件，不自动扫描整个目录')),
+            h('label', null, '本地 PDF 索引上限（1–2000 篇）',
+              h('input', { type: 'number', min: 1, max: 2000, step: 50, value: String(localMaxFiles),
+                disabled: saving || snap.writable === false,
+                onChange: e => { const n = Math.trunc(Number(e.target.value)); setField('local_max_files', Number.isFinite(n) && n >= 1 ? Math.min(2000, n) : 200); } }),
+              h('small', null, '默认 200 篇，按文件修改时间增量更新索引')))),
         h('details', null,
           h('summary', null, '其他可选检索源与限额（Exa / Parallel / Semantic Scholar / PubMed / OpenAlex）'),
           h('div', { className: 'grid' },

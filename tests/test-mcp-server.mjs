@@ -16,7 +16,7 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 test('[MCP CLI] --version 与 --print-config 输出有效配置', async () => {
   const { stdout: ver } = await execFileAsync(process.execPath, ['bin/bear-crosscheck-mcp.mjs', '--version'], { cwd: ROOT });
-  assert.equal(ver.trim(), '3.6.0');
+  assert.equal(ver.trim(), '3.7.0');
   const { stdout: cfgRaw } = await execFileAsync(process.execPath, ['bin/bear-crosscheck-mcp.mjs', '--print-config'], { cwd: ROOT });
   const cfg = JSON.parse(cfgRaw);
   assert.equal(cfg.mcpServers['bear-crosscheck'].command, 'npx');
@@ -68,8 +68,8 @@ test('[MCP stdio 子进程] initialize / tools/list / prompts / 玻尔 CLI 回�
       HTTPS_PROXY: 'http://127.0.0.1:9',
       http_proxy: 'http://127.0.0.1:9',
       https_proxy: 'http://127.0.0.1:9',
-      NO_PROXY: '127.0.0.1',
-      no_proxy: '127.0.0.1',
+      NO_PROXY: '',
+      no_proxy: '',
     },
   });
 
@@ -206,6 +206,43 @@ test('[MCP Content-Length 帧与取消] read -> review 闭环与 notifications/c
     const rev = JSON.parse(revCall.result.content[0].text);
     assert.equal(rev.ok, true);
     assert.equal(rev.items[0].decision, 'revise');
+
+    // Anti-self-review: feeding bear_review's own revised sentence back must be refused
+    const selfRev = await sendLsp({
+      jsonrpc: '2.0', id: 4, method: 'tools/call',
+      params: {
+        name: 'bear_review',
+        arguments: {
+          draft: 'In a randomized trial (N = 120), treatment improved the outcome by 15% relative to placebo.',
+          done: true,
+          sentences: [{ text: 'In a randomized trial (N = 120), treatment improved the outcome by 15% relative to placebo.', excerpts: [cardId] }],
+        },
+      },
+    }, 4);
+    const selfParsed = JSON.parse(selfRev.result.content[0].text);
+    assert.equal(selfParsed.ok, false);
+    assert.match(selfParsed.error, /re-audit|original draft/i);
+
+    // Chunked Content-Length header split ('Cont' + 'ent-Length: ...') & >8MB frame cap
+    const pingBody = JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'ping' });
+    const fullHeader = `Content-Length: ${Buffer.byteLength(pingBody)}\r\n\r\n${pingBody}`;
+    const pingPromise = new Promise(r => waiters.set(5, r));
+    input.write(fullHeader.slice(0, 4));
+    await new Promise(r => setTimeout(r, 10));
+    input.write(fullHeader.slice(4));
+    const pingReply = await pingPromise;
+    assert.deepEqual(pingReply.result, {});
+
+    const oversizedReply = new Promise(r => waiters.set(null, r));
+    input.write(`Content-Length: ${9 * 1024 * 1024}\r\n\r\n`);
+    await new Promise(r => setTimeout(r, 20));
+    // Server recovers cleanly after oversized rejection and still answers next ping
+    const ping6 = new Promise(r => waiters.set(6, r));
+    const ping6Body = JSON.stringify({ jsonrpc: '2.0', id: 6, method: 'ping' });
+    input.write(`Content-Length: ${Buffer.byteLength(ping6Body)}\r\n\r\n${ping6Body}`);
+    const ping6Reply = await ping6;
+    assert.deepEqual(ping6Reply.result, {});
+    void oversizedReply;
   } finally {
     srv.close();
   }

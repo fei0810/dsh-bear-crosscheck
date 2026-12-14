@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { constants as fsConstants } from 'node:fs';
+import { access, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
+import { delimiter, dirname, isAbsolute, join } from 'node:path';
 
 export const DEFAULT_BOHR_BASE_URL = 'https://open.bohrium.com';
 export const BOHR_MODES = Object.freeze(['auto', 'ultra_low', 'low', 'mid', 'high']);
@@ -17,6 +18,13 @@ const PENDING_TASK_TTL_MS = 30 * 60_000;
 let bohrQuotaCircuitOpen = false;
 const pendingTaskMemory = new Map();
 const postCountsByScope = new Map();
+
+function reserveNewBohrCall(runScope, maxSearchesPerRun) {
+  const used = postCountsByScope.get(runScope) ?? 0;
+  if (used >= maxSearchesPerRun) return false;
+  postCountsByScope.set(runScope, used + 1);
+  return true;
+}
 
 export function resetBohrState() {
   bohrQuotaCircuitOpen = false;
@@ -49,6 +57,54 @@ export function normalizeBohrBaseUrl(rawUrl = DEFAULT_BOHR_BASE_URL) {
     throw Object.assign(new Error('Bohrium base URL must use HTTPS (HTTP allowed only on 127.0.0.1/localhost)'), { code: 'BOHR_INVALID_BASE_URL' });
   }
   return parsed.href.replace(/\/+$/, '');
+}
+
+function isTrustedBohriumHost(baseUrl) {
+  try {
+    const h = new URL(baseUrl).hostname.toLowerCase();
+    return h === 'open.bohrium.com' || h === 'bohrium.dp.tech' || h.endsWith('.bohrium.com') || h.endsWith('.dp.tech') || h === '127.0.0.1' || h === 'localhost';
+  } catch {
+    return false;
+  }
+}
+
+function buildCliPath(rawPath = process.env.PATH) {
+  const baseParts = String(rawPath ?? '').split(delimiter).filter(Boolean);
+  if (process.platform === 'win32') return baseParts.join(delimiter);
+  const home = homedir();
+  const extras = ['/opt/homebrew/bin', '/usr/local/bin', join(home, '.bohr', 'bin'), join(home, '.local', 'bin'), '/usr/bin', '/bin'];
+  const merged = [];
+  const seen = new Set();
+  for (const p of [...baseParts, ...extras]) {
+    if (!p || seen.has(p)) continue;
+    seen.add(p);
+    merged.push(p);
+  }
+  return merged.join(delimiter);
+}
+
+async function resolveExecutablePath(binary, pathEnv) {
+  const clean = String(binary || 'bohr').trim();
+  if (!clean) return null;
+  const exts = process.platform === 'win32'
+    ? String(process.env.PATHEXT || '.EXE;.CMD;.BAT').split(';').filter(Boolean)
+    : [''];
+  if (clean.includes('/') || clean.includes('\\') || isAbsolute(clean)) {
+    try {
+      await access(clean, process.platform === 'win32' ? fsConstants.F_OK : fsConstants.X_OK);
+      return clean;
+    } catch { return null; }
+  }
+  for (const dir of String(pathEnv ?? '').split(delimiter).filter(Boolean)) {
+    for (const ext of exts) {
+      const cand = join(dir, ext && !clean.toLowerCase().endsWith(ext.toLowerCase()) ? clean + ext : clean);
+      try {
+        await access(cand, process.platform === 'win32' ? fsConstants.F_OK : fsConstants.X_OK);
+        return cand;
+      } catch {}
+    }
+  }
+  return null;
 }
 
 function isSafeHttpUrl(raw) {
@@ -287,7 +343,7 @@ export async function fetchBohrQuota({ apiKey = '', baseUrl = DEFAULT_BOHR_BASE_
       headers: {
         accessKey: key,
         'x-request-id': randomUUID(),
-        'user-agent': 'bear-crosscheck/3.6.0',
+        'user-agent': 'bear-crosscheck/3.7.0',
       },
       request,
       signal,
@@ -309,9 +365,8 @@ export async function fetchBohrQuota({ apiKey = '', baseUrl = DEFAULT_BOHR_BASE_
 
 async function runCliTransport({
   query, apiKey, mode, preference, limit, paperLimit, score, paymentSource,
-  bohrBinary, pollIntervalMs, pollTimeoutMs, signal,
+  resolvedBinary, cliPath, pollIntervalMs, pollTimeoutMs, signal,
 }) {
-  const binary = String(bohrBinary || 'bohr').trim();
   const args = [
     'agents', 'scimaster', 'search-paper', 'submit', query,
     '--mode', mode,
@@ -336,7 +391,7 @@ async function runCliTransport({
     await mkdir(home, { recursive: true, mode: 0o700 });
     await mkdir(cfg, { recursive: true, mode: 0o700 });
     const env = {
-      PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin',
+      PATH: cliPath,
       HOME: home,
       BOHR_CONFIG_DIR: cfg,
       XDG_CONFIG_HOME: cfg,
@@ -344,8 +399,11 @@ async function runCliTransport({
       NO_COLOR: '1',
       BOHR_ACCESS_KEY: apiKey,
     };
+    for (const keepKey of ['SystemRoot', 'PATHEXT', 'TEMP', 'TMP', 'HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY', 'no_proxy', 'https_proxy', 'http_proxy', 'SSL_CERT_FILE', 'NODE_EXTRA_CA_CERTS']) {
+      if (process.env[keepKey] !== undefined) env[keepKey] = process.env[keepKey];
+    }
     const proc = await new Promise((resolvePromise, rejectPromise) => {
-      const child = spawn(binary, args, { env, shell: false, stdio: ['ignore', 'pipe', 'pipe'] });
+      const child = spawn(resolvedBinary, args, { env, shell: false, stdio: ['ignore', 'pipe', 'pipe'] });
       const stdout = [];
       const stderr = [];
       let total = 0;
@@ -396,6 +454,16 @@ export async function searchBohr(query, options = {}) {
   const endpoint = `${baseUrl}/openapi/v4/paper_search`;
   if (!cleanQuery) return { provider: 'bohr_paid', status: 'invalid_query', url: endpoint, hits: [] };
   if (!apiKey) return { provider: 'bohr_paid', status: 'bohr_missing_api_key', url: endpoint, hits: [] };
+  if (options.trustedHostOnly && options.transport !== 'cli' && !isTrustedBohriumHost(baseUrl)) {
+    return {
+      provider: 'bohr_paid',
+      status: 'untrusted_host',
+      reason_code: 'bohr_untrusted_base_url',
+      error_detail: 'Refusing to send host-inherited Bohrium credential to non-Bohrium custom base_url',
+      url: endpoint,
+      hits: [],
+    };
+  }
   if (bohrQuotaCircuitOpen) {
     return { provider: 'bohr_paid', status: 'quota_exhausted', reason_code: 'bohr_quota_exhausted', url: endpoint, hits: [] };
   }
@@ -407,6 +475,7 @@ export async function searchBohr(query, options = {}) {
   const defaultPaperLimit = Math.min(50, Math.max(20, limit * 2));
   const paperLimit = Math.trunc(boundedNumber(options.paperLimit, defaultPaperLimit, 1, 50));
   const score = boundedNumber(options.score, 70, 0, 100);
+
   const pollIntervalMs = Math.trunc(boundedNumber(options.pollIntervalMs, 2500, 50, 10000));
   const pollTimeoutMs = Math.trunc(boundedNumber(options.pollTimeoutMs, 180000, 200, 300000));
   const maxSearchesPerRun = Math.trunc(boundedNumber(options.maxSearchesPerRun, 6, 1, 50));
@@ -415,21 +484,52 @@ export async function searchBohr(query, options = {}) {
   const stateRoot = options.stateRoot ?? null;
 
   if (options.transport === 'cli') {
+    const cliPath = buildCliPath(process.env.PATH);
+    const binaryName = String(options.bohrBinary || 'bohr').trim();
+    const resolvedBinary = await resolveExecutablePath(binaryName, cliPath);
+    if (!resolvedBinary) {
+      return {
+        provider: 'bohr_paid',
+        status: 'bohr_cli_missing',
+        reason_code: 'bohr_binary_not_found',
+        error_detail: `未在 PATH 中找到 "${binaryName}" 可执行文件，请改用 transport="http" 或安装 bohr-cli`,
+        url: endpoint,
+        hits: [],
+      };
+    }
+    if (!reserveNewBohrCall(runScope, maxSearchesPerRun)) {
+      return {
+        provider: 'bohr_paid',
+        status: 'bohr_call_limit_reached',
+        reason_code: 'bohr_call_limit_reached',
+        url: endpoint,
+        hits: [],
+      };
+    }
     try {
       const cliRes = await runCliTransport({
         query: cleanQuery, apiKey, mode, preference, limit, paperLimit, score, paymentSource,
-        bohrBinary: options.bohrBinary, pollIntervalMs, pollTimeoutMs, signal: options.signal,
+        resolvedBinary, cliPath, pollIntervalMs, pollTimeoutMs, signal: options.signal,
       });
       if (!cliRes.ok) {
-        return { provider: 'bohr_paid', status: cliRes.status, reason_code: cliRes.reason_code, url: endpoint, hits: [] };
+        return {
+          provider: 'bohr_paid',
+          status: cliRes.status,
+          reason_code: cliRes.reason_code,
+          ...(cliRes.error ? { error_detail: cliRes.error.slice(0, 300) } : {}),
+          url: endpoint,
+          hits: [],
+        };
       }
       const hits = cliRes.items.map(sanitizeBohrItem).filter(Boolean).slice(0, limit);
       return { provider: 'bohr_paid', status: hits.length ? 'completed' : 'empty', url: endpoint, task_id: cliRes.taskId, hits };
     } catch (error) {
+      const msg = redactBohrSecret(error?.message || error?.code || 'cli_error', apiKey);
       return {
         provider: 'bohr_paid',
         status: error?.name === 'AbortError' ? 'aborted' : 'bohr_cli_error',
-        reason_code: redactBohrSecret(error?.code || error?.message || 'cli_error', apiKey).slice(0, 120),
+        reason_code: redactBohrSecret(error?.code || 'cli_error', apiKey).slice(0, 120),
+        error_detail: msg.slice(0, 300),
         url: endpoint,
         hits: [],
       };
@@ -441,7 +541,7 @@ export async function searchBohr(query, options = {}) {
   const headers = {
     accessKey: apiKey,
     'content-type': 'application/json; charset=utf-8',
-    'user-agent': 'bear-crosscheck/3.6.0',
+    'user-agent': 'bear-crosscheck/3.7.0',
     ...(paymentSource === 'photon' || paymentSource === 'balance' ? { 'X-Bohrium-Payment-Source': paymentSource } : {}),
   };
 
@@ -453,8 +553,7 @@ export async function searchBohr(query, options = {}) {
 
   try {
     if (!taskId) {
-      const used = postCountsByScope.get(runScope) ?? 0;
-      if (used >= maxSearchesPerRun) {
+      if (!reserveNewBohrCall(runScope, maxSearchesPerRun)) {
         return {
           provider: 'bohr_paid',
           status: 'bohr_call_limit_reached',
@@ -463,7 +562,6 @@ export async function searchBohr(query, options = {}) {
           hits: [],
         };
       }
-      postCountsByScope.set(runScope, used + 1);
       const submitBody = {
         query: cleanQuery,
         preference,
@@ -526,7 +624,7 @@ export async function searchBohr(query, options = {}) {
         headers: {
           accessKey: apiKey,
           'x-request-id': randomUUID(),
-          'user-agent': 'bear-crosscheck/3.6.0',
+          'user-agent': 'bear-crosscheck/3.7.0',
         },
         request,
         signal: options.signal,

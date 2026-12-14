@@ -1,5 +1,6 @@
 ---
 name: bear-crosscheck
+user-invocable: false
 description: Use when answering scientific research questions with verifiable peer-reviewed citations or checking a user's manuscript/AI-generated draft for factual errors, subgroup/baseline mismatches, and missing key papers using Bear CrossCheck (bear_search, bear_read, bear_review).
 ---
 
@@ -26,7 +27,7 @@ description: Use when answering scientific research questions with verifiable pe
 ## 二、科研问答流程（`bear_search` -> `bear_read`）
 
 1. 先调用 `bear_search`：
-   - 开放学术源（PubMed / Europe PMC / OpenAlex / Crossref / arXiv / bioRxiv / medRxiv）默认免密钥首搜。
+   - 开放学术源（PubMed / Europe PMC / OpenAlex / Crossref / arXiv / bioRxiv / medRxiv）默认免密钥首搜；若用户配置了本地 PDF 目录或 Zotero `.bib` 文献库，`bear_search` 会自动合并本地命中（或按用户要求传 `scope: "local"` 仅查本地库）。
    - 若存在明确证据缺口（如缺少独立复验、现场反例或不同污染物数据），在后续 `bear_search` 中填写 `evidence_gap`；若已配置玻尔 CLI（`bohr-cli`，推荐）或 Exa/Parallel，且问题是中文、跨学科复杂问题或需要找反证，可设 `use_advanced: true`。
 2. 优先看首轮 `bear_search` 返回的高相关原始实验研究与每条命中的 `study_signals`（`study_type`、`evidence_tier`、`scope_cues`），分辨元分析、独立复验与原始研究，以及亚组/样本量提示。
 3. 当首轮已有直接实验研究或摘要不足以确定关键数字、对照基线或排除条件时，先对高相关候选用 `read_with` 给出的 `doi`/`url` 调用 `bear_read`（加 `query` 和 `qualifier_query`）取开放全文原句核对，避免漏读首轮直接命中的论文而只追读回忆中的综述或方法文献；在代码/PTC 中读取 `evidence_cards` 时务必保留 `search_roles` 含 `design_context` 或带 `scope_cues` 的卡片（禁止固定 `.slice(0, 4)` 丢弃）、完整读取 `card.quote` 与 `card.scope_cues`。若答案需陈述样本量或分组而 `design_coverage.has_sample_counts` 为 `false`，沿同一 DOI 补一次定向 `bear_read`（`query` 定位具体表/结果指标，`qualifier_query` 定位方法或分组分配）。当 `session_context.known_citable_dois` 已覆盖核心研究（经过 1–2 批检索后），优先复用已知 DOI 精读而非继续连发 6 次以上探索检索。

@@ -2,8 +2,8 @@
 /**
  * @fileoverview Bear CrossCheck 包结构、依赖纯净度、行数硬帽、无遗产与 OPSEC 门禁。
  */
-import { access, readdir, readFile } from 'node:fs/promises';
-import { dirname, join, relative, resolve } from 'node:path';
+import { access, lstat, readdir, readFile, realpath } from 'node:fs/promises';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -54,12 +54,17 @@ const FORBIDDEN_SECRET_PATTERNS = [
 
 const exists = p => access(p).then(() => true, () => false);
 
-async function walk(dir, predicate = () => true) {
+async function walk(dir, predicate = () => true, realRoot = null) {
+  const baseRoot = realRoot ?? await realpath(dir);
   const out = [];
   for (const ent of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
     if (ent.name === 'node_modules' || ent.name === '.git' || ent.name === 'dist') continue;
     const full = join(dir, ent.name);
-    if (ent.isDirectory()) out.push(...await walk(full, predicate));
+    const lst = await lstat(full).catch(() => null);
+    if (!lst) continue;
+    const real = await realpath(full).catch(() => null);
+    if (!real || (real !== baseRoot && !real.startsWith(baseRoot + sep))) continue;
+    if (ent.isDirectory()) out.push(...await walk(full, predicate, baseRoot));
     else if (predicate(full, ent.name)) out.push(full);
   }
   return out.sort();

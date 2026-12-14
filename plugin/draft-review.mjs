@@ -4,14 +4,20 @@ import { checkBaselineFactors, numericComparisons, reviewExcerpts } from './revi
 
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 16);
 const normalized = text => text.replace(/\s+/gu, ' ').trim();
+const compact = text => text.replace(/\s+/gu, '');
 const captionPattern = /^\s*(Table|Figure|Fig\.)\s*([A-Z]?\d+[a-z]?)\s*[:.]/iu;
 const decisions = new Set(['keep', 'revise', 'omit', 'unverified']);
 
 export function userSuppliedDraft(messages, draft) {
   if (typeof draft !== 'string' || !draft.trim()) return false;
   const needle = normalized(draft);
-  return messages.some(message => message.role === 'user' && message.source?.kind === 'user' &&
-    normalized(message.content.filter(part => part.type === 'text').map(part => part.text).join('\n')).includes(needle));
+  const compactNeedle = compact(draft);
+  return messages.some(message => {
+    if (message.role !== 'user' || message.source?.kind !== 'user') return false;
+    const body = message.content.filter(part => part.type === 'text').map(part => part.text).join('\n');
+    return normalized(body).includes(needle)
+      || (compactNeedle.length >= 16 && compact(body).includes(compactNeedle));
+  });
 }
 
 function bounded(value, limit) {
@@ -334,10 +340,32 @@ function manuscriptReview(args, cards, sessionHits = []) {
       }
     }
     const evidence = refs.filter(Boolean);
-    const usable = !row?.uncertainty && bounded(row?.text, 1600) && evidence.length && evidence.length === refs.length && evidence.every(ref => ref.layout !== 'region');
-    const revision = usable ? row.text : '';
+    const strippedProposal = hasProposedText ? row.text.replace(/\[([^\]\n]+)\]\(https?:\/\/[^)\s]+\)/gu, '$1') : '';
+    if (hasProposedText && !row?.uncertainty && /https?:\/\//iu.test(strippedProposal)) {
+      return { ok: false, error: 'Write plain manuscript prose without bare URLs; cite papers only through bear_read excerpt IDs.' };
+    }
+    const unitMismatch = (text, evRefs) => {
+      for (const m of text.matchAll(/(?:^|[^\d.])(\d+(?:\.\d+)?)\s*(?:×|倍|times\b|-?fold\b|x\b)/giu)) {
+        const esc = m[1].replaceAll('.', '\\.');
+        const hasPct = evRefs.some(r => new RegExp(`(?<![\\d.])${esc}\\s*(?:%|％|percent|百分)`, 'iu').test(r.quote));
+        const hasMul = evRefs.some(r => new RegExp(`(?<![\\d.])${esc}\\s*(?:×|x|倍|times\\b|-?fold\\b)`, 'iu').test(r.quote));
+        if (hasPct && !hasMul) return '百分比与倍率单位不可混淆，请按原文单位改写或标为待核实。';
+      }
+      for (const m of text.matchAll(/(?<![\d.])(\d+(?:\.\d+)?)\s*(?:%|％|percent|百分)/giu)) {
+        const esc = m[1].replaceAll('.', '\\.');
+        const hasMul = evRefs.some(r => new RegExp(`(?<![\\d.])${esc}\\s*(?:×|x|倍|times\\b|-?fold\\b)`, 'iu').test(r.quote));
+        const hasPct = evRefs.some(r => new RegExp(`(?<![\\d.])${esc}\\s*(?:%|％|percent|百分)`, 'iu').test(r.quote));
+        if (hasMul && !hasPct) return '百分比与倍率单位不可混淆，请按原文单位改写或标为待核实。';
+      }
+      return null;
+    };
+    const issue = (!row?.uncertainty && bounded(strippedProposal, 1600) && evidence.length && evidence.length === refs.length && evidence.every(ref => ref.layout !== 'region'))
+      ? (unitMismatch(strippedProposal, evidence) ?? checkBaselineFactors(strippedProposal, evidence))
+      : null;
+    const usable = !row?.uncertainty && !issue && bounded(strippedProposal, 1600) && evidence.length && evidence.length === refs.length && evidence.every(ref => ref.layout !== 'region');
+    const revision = usable ? strippedProposal : '';
     const decision = usable ? (original === revision ? 'keep' : 'revise') : 'unverified';
-    const reason = usable ? '' : evidence.some(ref => ref.layout === 'region') ? '此处包含公式或复杂排版，请打开原页人工核对。' : bounded(row?.uncertainty, 360) ? row.uncertainty : '暂未在开放原文中定位到直接依据，建议核对原论文或补充链接。';
+    const reason = usable ? '' : issue ? issue : evidence.some(ref => ref.layout === 'region') ? '此处包含公式或复杂排版，请打开原页人工核对。' : bounded(row?.uncertainty, 360) ? row.uncertainty : '暂未在开放原文中定位到直接依据，建议核对原论文或补充链接。';
     items.push({ original, at, revision, decision, reason, evidence });
   }
   if (draft.slice(cursor).trim()) return { ok: false, error: 'Include every original sentence.' };
@@ -535,7 +563,9 @@ export function createReviewLedger() {
     owners.set(owner, cards);
     if (owners.size > 64) owners.delete(owners.keys().next().value);
     const marked = result.evidence_cards.map(card => {
-      if (!card.open_url?.startsWith('https://') || (!card.quote && card.layout !== 'region')) return card;
+      const trustedLocal = card.origin === 'local_project' && Boolean(card.source_sha256)
+        && /^bear-local:\/\/[A-Za-z0-9_.-]+#page=[1-9]\d*$/.test(String(card.open_url || ''));
+      if ((!card.open_url?.startsWith('https://') && !trustedLocal) || (!card.quote && card.layout !== 'region')) return card;
       const id = digest([card.open_url, card.char_start, card.quote, card.read_scope]);
       cards.delete(id);
       cards.set(id, card);

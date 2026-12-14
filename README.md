@@ -1,4 +1,4 @@
-# 有据可查 · Bear CrossCheck (`v3.6.0`)
+# 有据可查 · Bear CrossCheck (`v3.7.0`)
 
 面向科研写作与日常文献查证的开源插件。支持作为标准 MCP Server 接入 Claude Code、Codex、Cursor 等客户端，也可作为原生插件安装在 DeepSeek Harness 桌面端。
 
@@ -6,16 +6,41 @@
 
 ## 主要功能
 
-- **`bear_search`（文献检索）**：检索 PubMed、Europe PMC、OpenAlex、Crossref、arXiv 与 bioRxiv / medRxiv 等学术数据库，核验 DOI / PMID，关联预印本与正式发表版，并标记研究类型与证据层级。
-- **`bear_read`（原文定位）**：按需读取 PubMed Central、Europe PMC、arXiv 及开放获取 PDF 的具体段落与表格说明，核查关键数值、样本分组与限定条件。
+- **`bear_search`（文献检索）**：检索 PubMed、Europe PMC、OpenAlex、Crossref、arXiv 与 bioRxiv / medRxiv 等学术数据库（支持配置后同时检索本地 PDF 文件夹与 Zotero `.bib` 导出库），核验 DOI / PMID，关联预印本与正式发表版，并标记研究类型与证据层级。
+- **`bear_read`（原文定位）**：按需读取 PubMed Central、Europe PMC、arXiv、开放获取 PDF 及受控本地授权目录内 PDF 的具体段落与表格说明，核查关键数值、样本分组与限定条件。
 - **`bear_review`（逐句核对与批量验引）**：对论文初稿或 AI 生成段落做逐句核查（可保留 / 建议改写 / 待核实），附带同主题漏引/反方线索提示（需深度多轮攻防时可衔接 `bear-counter` / `bear-review`）；支持 `audit_mode="batch_citations"` 批量检查 `.md`/`.tex`/`.bib` 中的 DOI、预印本正式发表版与作者年份并导出修正 BibTeX。
 - **`skills/bear-crosscheck/SKILL.md`（科研问答与核验规范）**：可直接放入 `.agents/skills/` 的配套工作流说明，约束引用边界与输出规范。
+
+## 实机效果演示（DeepSeek Harness 桌面端）
+
+1. **科研问题查证与数值边界**：直接核对原始全文，区分全文与摘要级证据并列出实验条件对照。
+
+   ![科研问答实机效果](assets/demo-qa.jpg)
+
+2. **初稿逐句核对与右侧原文对照**：自动标出与原文不符之处并给出可一键采纳的改写建议，点击证据按钮即可在右侧栏高亮定位原论文段落。
+
+   ![初稿逐句核对与原文对照](assets/demo-review.jpg)
+
+3. **批量 BibTeX 引用核验**：一键解析条目，识别真实文献、待补全条目与编造 DOI 并支持导出修正版 BibTeX。
+
+   ![批量 BibTeX 引用核验](assets/demo-batch-audit.jpg)
 
 ## 检索源说明
 
 - **公开学术库默认免密钥可用**：开箱即可检索 PubMed、Europe PMC、OpenAlex、Crossref、arXiv、bioRxiv / medRxiv 等 14 个公开数据源，无需预先配置密钥。
 - **推荐接入玻尔 CLI（`bohr-cli`）**：填入玻尔 AccessKey（`BEAR_BOHRIUM_ACCESS_KEY`）即可启用玻尔 CLI 论文检索（默认 `mode: "auto"`，日常提问走轻量档位、深度检索或存在证据缺口自动升均衡档，优先抵扣平台免费额度与光子），对中文科研提问、跨学科检索与反例排查效果更好。
 - **开放兼容其他检索源**：支持按需配置 Exa、Parallel（带单次会话消费上限保护），以及 OpenAlex、NCBI PubMed、Semantic Scholar 的免费提速密钥。
+
+### 本地 PDF / Zotero `.bib` 文献库与安全边界（`attachment_roots`）
+
+如需在不联网或补充自有文献时检索本地论文 PDF，可配置本地文献库；默认采用目录白名单隔离，未授权路径与越界符号链接一律拦截，也不会回传本机绝对路径到模型提示词中：
+
+- **DeepSeek Harness 桌面端**：在 **插件 → 有据可查 · 论文查证与科研问答 → 检索与密钥设置** 中配置：
+  - `local_library.dirs`：主动扫描的本地 PDF 文件夹路径列表（支持逗号/换行分隔，按文件大小与 mtime 增量建立本地索引）。
+  - `local_library.zotero_bib`：Zotero 导出的 `.bib` 文件路径，用于解析条目标题、DOI 与 `file` 附件路径。
+  - `local_library.attachment_roots`：额外授权 `.bib` 读取的附件根目录（如 `~/Zotero/storage`）；仅放行位于这些授权根目录之内且被 `.bib` 引用的附件，不会对这些目录做全盘递归扫描。
+  - `local_library.max_files` / `local_library.enabled`：单次索引 PDF 上限（默认 `200`，范围 `1–2000`）与总开关。
+- **MCP 环境变量（Claude Code / Codex / Cursor）**：支持通过 `BEAR_LOCAL_LIBRARY_DIRS`、`BEAR_ZOTERO_BIB`、`BEAR_LOCAL_ATTACHMENT_ROOTS`、`BEAR_LOCAL_LIBRARY_MAX_FILES` 与 `BEAR_LOCAL_LIBRARY_ENABLED=0/1` 配置，详见 [CONFIG.md](plugin/CONFIG.md)。
 
 ## 安装与使用（普通用户直接通过 npm 安装，无需下载源码）
 
@@ -82,7 +107,7 @@ codex mcp add bear-crosscheck -- npx -y dsh-bear-crosscheck
 
 ```sh
 # 离线安装本地打包产物到 DeepSeek Harness 桌面端
-dsh plugin --profile desktop add "$PWD/dsh-bear-crosscheck-3.6.0.tgz"
+dsh plugin --profile desktop add "$PWD/dsh-bear-crosscheck-3.7.0.tgz"
 
 # 在源码目录输出 MCP 配置示例
 node bin/bear-crosscheck-mcp.mjs --print-config

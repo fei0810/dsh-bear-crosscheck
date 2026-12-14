@@ -5,6 +5,7 @@ import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { federatedSearch } from '../src/search/federated-search.mjs';
+import { createCrossCheckRuntime } from '../plugin/core-runtime.mjs';
 import {
   fetchBohrQuota,
   resetBohrState,
@@ -444,6 +445,160 @@ test('[Bohr 3.6.0] 并发 maxSearchesPerRun=1 原子占坑且 pendingTask 按 ru
     await searchBohr('shared topic isolation', { apiKey: 'ak-2', runScope: 'owner-2', stateRoot: stateDir, baseUrl: 'http://127.0.0.1:1', pollIntervalMs: 30, pollTimeoutMs: 80, request: slowReq });
     assert.equal(ownerPosts, 2, 'owner-2 must submit its own task instead of resuming owner-1 task');
   } finally {
+    await rm(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('[Bohr 3.7.0] CLI transport maxSearchesPerRun=1 并发原子占坑，且 runtime gap_or_deep 并发同轮只发 1 次自动 Bohr', async () => {
+  resetBohrState();
+  const tmpDir = await mkdtemp(join(tmpdir(), 'sm-cli-conc-'));
+  const stateDir = await mkdtemp(join(tmpdir(), 'sm-rt-conc-'));
+  const countFile = join(tmpDir, 'cli-calls.txt');
+  const fakeCli = join(tmpDir, 'bohr-conc-stub.mjs');
+  await writeFile(fakeCli, [
+    '#!/usr/bin/env node',
+    'import { appendFileSync } from "node:fs";',
+    `appendFileSync(${JSON.stringify(countFile)}, "1\\n");`,
+    'await new Promise(r => setTimeout(r, 25));',
+    'process.stdout.write(JSON.stringify({ ok: true, data: { task_id: "cli-conc-1", status: "done", items: [{ title: "CLI Concurrent Paper", doi: "10.1000/cliconc", year: 2025, abstract: "Z".repeat(120) }] } }) + "\\n");',
+  ].join('\n'));
+  await chmod(fakeCli, 0o755);
+
+  let bohrPosts = 0;
+  let openHits = [];
+  const srv = http.createServer((req, res) => {
+    req.on('data', () => {});
+    req.on('end', async () => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      if (req.url === '/openapi/v4/paper_search' && req.method === 'POST') {
+        bohrPosts += 1;
+        await new Promise(r => setTimeout(r, 30));
+        res.end(JSON.stringify({ code: 0, data: { task_id: `gap-conc-${bohrPosts}`, status: 'pending' } }));
+        return;
+      }
+      if (req.url.startsWith('/openapi/v4/paper_search/')) {
+        res.end(JSON.stringify({ code: 0, data: { status: 'done', items: [{ title: 'Bohr Gap Paper', doi: '10.1000/gap1', year: 2025, abstract: 'Y'.repeat(120) }] } }));
+        return;
+      }
+      res.end(JSON.stringify({ results: openHits, message: { items: openHits } }));
+    });
+  });
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${srv.address().port}`;
+  try {
+    const cliResults = await Promise.all([
+      searchBohr('cli conc 1', { apiKey: 'ak-cli-conc', transport: 'cli', bohrBinary: fakeCli, runScope: 'cli-conc-scope', maxSearchesPerRun: 1, pollIntervalMs: 10, pollTimeoutMs: 2000 }),
+      searchBohr('cli conc 2', { apiKey: 'ak-cli-conc', transport: 'cli', bohrBinary: fakeCli, runScope: 'cli-conc-scope', maxSearchesPerRun: 1, pollIntervalMs: 10, pollTimeoutMs: 2000 }),
+      searchBohr('cli conc 3', { apiKey: 'ak-cli-conc', transport: 'cli', bohrBinary: fakeCli, runScope: 'cli-conc-scope', maxSearchesPerRun: 1, pollIntervalMs: 10, pollTimeoutMs: 2000 }),
+    ]);
+    assert.equal(cliResults.filter(r => r.status === 'completed').length, 1);
+    assert.equal(cliResults.filter(r => r.status === 'bohr_call_limit_reached').length, 2);
+
+    resetBohrState();
+    const rt = createCrossCheckRuntime({
+      rawConfig: { retrieval: { tier: 'paid', bohr: { policy: 'gap_or_deep', base_url: baseUrl, poll_interval_ms: 50, timeout_ms: 2000 } } },
+      resolveCredential: id => (id === 'BEAR_BOHRIUM_ACCESS_KEY' ? 'ak-rt-gap' : ''),
+      stateDir,
+      federatedSearch: async (params, opts) => {
+        if (!opts.providers.includes('bohr_paid')) {
+          return { ok: true, status: 'empty', transport_status: 'empty', query: params.query, results: [], providers_queried: ['crossref'], diagnostics: [] };
+        }
+        const b = await searchBohr(params.query, { apiKey: opts.bohrApiKey, ...opts.bohr, runScope: opts.runScope, stateRoot: opts.stateRoot });
+        return { ok: true, status: b.hits?.length ? 'completed' : 'empty', transport_status: 'completed', query: params.query, results: b.hits ?? [], providers_queried: ['bohr_paid'], diagnostics: [] };
+      },
+    });
+    const fakeAgent = { session: { deriveMessages: () => [{ role: 'user', content: 'turn 1' }] } };
+    await Promise.all([
+      rt.search({ query: 'gap parallel query alpha' }, { ownerId: 'rt-u1', callId: 'c1', agent: fakeAgent }),
+      rt.search({ query: 'gap parallel query beta' }, { ownerId: 'rt-u1', callId: 'c2', agent: fakeAgent }),
+    ]);
+    assert.equal(bohrPosts, 1, 'concurrent gap_or_deep searches in same turn must emit at most 1 Bohr POST');
+
+    // Sequential check: first call hits open source cleanly (no Bohr used), second sequential call falls back to Bohr
+    const rtSeq = createCrossCheckRuntime({
+      rawConfig: { retrieval: { tier: 'paid', bohr: { policy: 'gap_or_deep', base_url: baseUrl, poll_interval_ms: 50, timeout_ms: 2000 } } },
+      resolveCredential: id => (id === 'BEAR_BOHRIUM_ACCESS_KEY' ? 'ak-rt-seq' : ''),
+      stateDir,
+      federatedSearch: async (params, opts) => {
+        if (params.query.includes('open-first')) {
+          return { ok: true, status: 'completed', transport_status: 'completed', query: params.query, results: [{ hit_id: 'cr1', provider: 'crossref', title: 'Open Paper', identifiers: { doi: '10.1000/open1' }, canonical_url: 'https://doi.org/10.1000/open1', summary: 'S'.repeat(120), citable: true, claim_scope: 'abstract' }], providers_queried: ['crossref'], diagnostics: [] };
+        }
+        const b = await searchBohr(params.query, { apiKey: opts.bohrApiKey, ...opts.bohr, runScope: opts.runScope, stateRoot: opts.stateRoot });
+        return { ok: true, status: 'completed', transport_status: 'completed', query: params.query, results: b.hits ?? [], providers_queried: ['crossref', 'bohr_paid'], diagnostics: [] };
+      },
+    });
+    const seqAgent = { session: { deriveMessages: () => [{ role: 'user', content: 'turn seq' }] } };
+    const s1 = await rtSeq.search({ query: 'open-first sufficient' }, { ownerId: 'rt-u2', callId: 's1', agent: seqAgent });
+    assert.equal(s1.session_context.auto_bohr_remaining_in_turn, 1);
+    const s2 = await rtSeq.search({ query: 'follow-up gap fallback' }, { ownerId: 'rt-u2', callId: 's2', agent: seqAgent });
+    assert.equal(s2.providers_queried.includes('bohr_paid'), true);
+    assert.equal(s2.session_context.auto_bohr_remaining_in_turn, 0);
+  } finally {
+    srv.close();
+    await rm(tmpDir, { recursive: true, force: true });
+    await rm(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('[Bohr 3.7.0 补充] 单源 bohr_paid 并发同轮只放行 1 次、CLI 缺二进制不扣额度、宿主回退键受限于信任域', async () => {
+  resetBohrState();
+  let postCount = 0;
+  const srv = http.createServer((req, res) => {
+    req.on('data', () => {});
+    req.on('end', async () => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      if (req.url === '/openapi/v4/paper_search' && req.method === 'POST') {
+        postCount += 1;
+        await new Promise(r => setTimeout(r, 25));
+        res.end(JSON.stringify({ code: 0, data: { task_id: `sole-${postCount}`, status: 'pending' } }));
+        return;
+      }
+      res.end(JSON.stringify({ code: 0, data: { status: 'done', items: [{ title: 'Sole Bohr Study', doi: '10.1000/sole1', year: 2025, abstract: 'W'.repeat(120) }] } }));
+    });
+  });
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${srv.address().port}`;
+  const stateDir = await mkdtemp(join(tmpdir(), 'sm-sole-bohr-'));
+  try {
+    // 1. CLI missing binary must NOT consume maxSearchesPerRun quota
+    const miss = await searchBohr('missing bin test', { apiKey: 'ak-miss', transport: 'cli', bohrBinary: '/nonexistent/bohr-missing-bin', runScope: 'miss-scope', maxSearchesPerRun: 1 });
+    assert.equal(miss.status, 'bohr_cli_missing');
+    assert.equal(miss.reason_code, 'bohr_binary_not_found');
+    assert.ok(miss.error_detail.includes('bohr-missing-bin'));
+    const nextOk = await searchBohr('after missing http test', { apiKey: 'ak-miss', runScope: 'miss-scope', maxSearchesPerRun: 1, baseUrl, pollIntervalMs: 10, pollTimeoutMs: 1000 });
+    assert.equal(nextOk.status, 'completed', 'missing binary must not burn runScope quota');
+
+    // 2. Host-inherited credentials (trustedHostOnly=true) must NOT go to untrusted custom base_url
+    const untrusted = await searchBohr('untrusted host test', { apiKey: 'ak-host', trustedHostOnly: true, baseUrl: 'https://evil-custom-proxy.example.com' });
+    assert.equal(untrusted.status, 'untrusted_host');
+    assert.equal(untrusted.reason_code, 'bohr_untrusted_base_url');
+
+    // 3. Single-provider bohr_paid only (no open sources enabled) must still enforce 1 auto call per turn
+    resetBohrState();
+    postCount = 0;
+    const rtSole = createCrossCheckRuntime({
+      rawConfig: {
+        retrieval: {
+          tier: 'paid',
+          enable: ['bohr_paid'],
+          disable: ['openalex', 'crossref', 'ncbi_eutils', 'europe_pmc', 'arxiv', 'openaire', 'datacite', 'hal', 'clinicaltrials_v2', 'pubchem_chembl', 'ietf', 'worldbank', 'google_patents', 'mediawiki_seed', 's2_lookup', 'exa_paid', 'parallel_paid'],
+          bohr: { policy: 'primary', base_url: baseUrl, poll_interval_ms: 50, timeout_ms: 2000 },
+        },
+      },
+      resolveCredential: id => (id === 'BEAR_BOHRIUM_ACCESS_KEY' ? 'ak-sole' : ''),
+      stateDir,
+    });
+    const soleAgent = { session: { deriveMessages: () => [{ role: 'user', content: 'sole turn' }] } };
+    const [r1, r2] = await Promise.all([
+      rtSole.search({ query: 'sole bohr query 1' }, { ownerId: 'sole-u', callId: 'c1', agent: soleAgent }),
+      rtSole.search({ query: 'sole bohr query 2' }, { ownerId: 'sole-u', callId: 'c2', agent: soleAgent }),
+    ]);
+    assert.equal(postCount, 1, 'bohr_paid-only turn must emit at most 1 POST under concurrency');
+    assert.ok([r1, r2].some(r => r.degradations?.some(d => d.reason_code === 'bohr_turn_limit_reached')));
+    assert.equal(r1.session_context.effective_tier, 'paid');
+    assert.equal(r1.session_context.review_limits.max_sentences, 8);
+  } finally {
+    srv.close();
     await rm(stateDir, { recursive: true, force: true });
   }
 });

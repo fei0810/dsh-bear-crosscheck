@@ -17,6 +17,7 @@ import { createReviewLedger, userSuppliedDraft } from './draft-review.mjs';
 import { auditManuscriptCitations, stripArxivVersion, surnameTokens, titleOverlap } from './manuscript-audit.mjs';
 import { PAID_PROVIDERS } from './config.mjs';
 import { createOpenAccessReader } from './open-access-reader.mjs';
+import { createLocalLibrary } from './local-library.mjs';
 import { coversPrimaryAnalysisSamples, hasSampleCounts, primaryQueryTerms } from './passage-link.mjs';
 import { runRead } from './read.mjs';
 import { extractStudySignals } from './qa-presentation.mjs';
@@ -68,6 +69,7 @@ export function createCrossCheckRuntime({
   retrievalAllowSet(initialConfig.retrieval);
 
   const stateRoot = resolveStateRoot(initialConfig, stateDir);
+  const localLibrary = createLocalLibrary({ getConfig: currentConfig, stateRoot });
   const paidBudgetsByOwner = new Map();
   const getPaidBudget = (cfg, ownerId = 'default') => {
     const ownerHash = createHash('sha256').update(String(ownerId || 'default')).digest('hex').slice(0, 12);
@@ -108,6 +110,7 @@ export function createCrossCheckRuntime({
     return sess;
   };
   const autoTurnLedger = new Map();
+  const inFlightAutoBohrTurns = new Set();
   const sessionHitsByOwner = new Map();
   const citationCacheByOwner = new Map();
   const hitDoi = h => String(h?.doi ?? h?.identifiers?.doi ?? '').toLowerCase();
@@ -200,7 +203,8 @@ export function createCrossCheckRuntime({
     };
 
     const hadBohr = plan.providers.includes('bohr_paid');
-    if (openOnly) {
+    let reservedAutoTurn = false;
+    if (openOnly && args?.scope !== 'local') {
       const openProviders = plan.providers.filter(p => !PAID_PROVIDERS.includes(p));
       if (!openProviders.length) {
         return {
@@ -229,48 +233,113 @@ export function createCrossCheckRuntime({
           bohr: { ...plan.searchOptions.bohr, policy: 'gap_or_deep' },
         },
       };
-    } else if (!explicitAdvanced && isSlotUsed() && hadBohr && plan.providers.some(p => p !== 'bohr_paid')) {
+    } else if (!explicitAdvanced && (isSlotUsed() || inFlightAutoBohrTurns.has(turnKey)) && hadBohr) {
+      const remaining = plan.providers.filter(p => p !== 'bohr_paid');
+      if (!remaining.length) {
+        const budgetStatus = await getPaidBudget(liveConfig, ownerId).readStatus();
+        return {
+          ok: true,
+          status: 'empty',
+          transport_status: 'empty',
+          query: String(args?.query ?? ''),
+          effective_mode: args?.mode ?? 'auto',
+          scope: args?.scope ?? (localLibrary.isConfigured() ? 'hybrid' : 'external'),
+          local_hits: [],
+          total_hits: 0,
+          citable_hits: 0,
+          results: [],
+          providers_queried: [],
+          evidence_set: { id: 'turn_limit', sha256: '', count: 0 },
+          diagnostics: [{
+            provider: 'bohr_paid',
+            status: 'bohr_turn_limit_reached',
+            reason_code: 'bohr_turn_limit_reached',
+            query: String(args?.query ?? ''),
+            hit_count: 0,
+            relevant_count: 0,
+            successful: false,
+          }],
+          degradations: [{
+            capability: 'retrieval.bohr_paid',
+            reason_code: 'bohr_turn_limit_reached',
+            impact: 'Automatic Bohrium search limit (1 per turn) already reached; pass use_advanced=true or continue in the next turn',
+            retryable: false,
+          }],
+          session_context: {
+            effective_tier: liveConfig.retrieval.tier,
+            known_citable_dois: typeof paperSession?.size === 'function' ? paperSession.size() : 0,
+            auto_bohr_remaining_in_turn: 0,
+            paid_budget: budgetStatus,
+            local_library: localLibrary.stats(),
+            review_limits: { max_sentences: 8, max_draft_chars: 4200, max_batch_citations: 25 },
+          },
+        };
+      }
       plan = {
         ...plan,
-        providers: plan.providers.filter(p => p !== 'bohr_paid'),
+        providers: remaining,
         searchOptions: {
           ...plan.searchOptions,
           bohrApiKey: '',
           bohr: { ...plan.searchOptions.bohr, policy: 'gap_or_deep' },
         },
       };
-    } else if (plan.providers.includes('bohr_paid') && (explicitAdvanced || plan.searchOptions?.bohr?.policy === 'primary')) {
-      markSlotUsed();
+    } else if (plan.providers.includes('bohr_paid')) {
+      if (explicitAdvanced || plan.searchOptions?.bohr?.policy === 'primary') {
+        markSlotUsed();
+      } else {
+        reservedAutoTurn = true;
+        inFlightAutoBohrTurns.add(turnKey);
+      }
     }
 
-    const res = await runSearch({
-      args,
-      plan,
-      federatedSearch: searchFn,
-      stateRoot,
-      signal,
-      paperSession,
-      routing,
-      callId: rawCallId,
-      ownerId,
-      paidRuntime: getPaidBudget(liveConfig, ownerId).fork(),
-      skipPersist: Boolean(openOnly),
-    });
+    const useLocal = localLibrary.isConfigured();
+    const effectiveArgs = (!args?.scope && useLocal) ? { ...args, scope: 'hybrid' } : args;
+    let res;
+    try {
+      res = await runSearch({
+        args: effectiveArgs,
+        plan,
+        federatedSearch: searchFn,
+        localSearch: useLocal ? opts => localLibrary.search(opts) : undefined,
+        stateRoot,
+        signal,
+        paperSession,
+        routing,
+        callId: rawCallId,
+        ownerId,
+        paidRuntime: getPaidBudget(liveConfig, ownerId).fork(),
+        skipPersist: Boolean(openOnly),
+      });
+    } finally {
+      if (reservedAutoTurn) inFlightAutoBohrTurns.delete(turnKey);
+    }
     if (!openOnly && res?.providers_queried?.includes('bohr_paid')) markSlotUsed();
     rememberSessionHits(ownerId, res?.results);
+    const budgetStatus = await getPaidBudget(liveConfig, ownerId).readStatus();
     return {
       ...res,
       session_context: {
+        effective_tier: liveConfig.retrieval.tier,
         known_citable_dois: typeof paperSession?.size === 'function' ? paperSession.size() : 0,
         auto_bohr_remaining_in_turn: isSlotUsed() ? 0 : (hadBohr ? 1 : 0),
+        paid_budget: budgetStatus,
+        local_library: localLibrary.stats(),
+        review_limits: { max_sentences: 8, max_draft_chars: 4200, max_batch_citations: 25 },
       },
     };
   }
 
   async function read(args = {}, { ownerId = 'default', signal, corpus = deferredLocalCorpus } = {}) {
+    const activeCorpus = (corpus === deferredLocalCorpus && localLibrary.isConfigured()) ? localLibrary : corpus;
+    let effectiveArgs = args;
+    if (args?.doi && !args?.doc_id && !args?.path && !args?.url && activeCorpus === localLibrary) {
+      const localDoc = await localLibrary.findByDoi(args.doi, { signal });
+      if (localDoc?.doc_id) effectiveArgs = { ...args, doc_id: localDoc.doc_id, doi: undefined };
+    }
     const raw = await runRead({
-      args,
-      corpus,
+      args: effectiveArgs,
+      corpus: activeCorpus,
       external: externalReader,
       signal,
     });

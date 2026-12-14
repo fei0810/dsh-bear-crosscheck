@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { auditManuscriptCitations, parseManuscriptCitations } from '../plugin/manuscript-audit.mjs';
 import { createCrossCheckRuntime } from '../plugin/core-runtime.mjs';
-import { buildPatchPreview, resolveRelatedClues } from '../plugin/draft-review.mjs';
+import { buildPatchPreview, resolveRelatedClues, userSuppliedDraft } from '../plugin/draft-review.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -1228,4 +1228,21 @@ test('[P1 Round-7 注释与关联过滤闭环]', async () => {
       assert.equal(out.items[0].canonical.doi, '10.1101/2024.08.08.888888');
     }
   }
+});
+
+test('[v3.7.0] userSuppliedDraft 允许 BibTeX 换行缩进重排且拦截捏造/非用户文本', () => {
+  const singleLineBib = '请核对：@article{eaton2013, author={Eaton, S.}, doi={10.1371/journal.pone.0072457}}';
+  const prettyPrintedBib = '@article{eaton2013,\n  author = {Eaton, S.},\n  doi = {10.1371/journal.pone.0072457}\n}';
+  const userMessages = [{
+    role: 'user',
+    source: { kind: 'user' },
+    content: [{ type: 'text', text: singleLineBib }],
+  }];
+  assert.equal(userSuppliedDraft(userMessages, prettyPrintedBib), true);
+  assert.equal(userSuppliedDraft(userMessages, '@article{fake2025,\n  doi = {10.9999/fake}\n}'), false);
+  assert.equal(userSuppliedDraft([{
+    role: 'assistant',
+    source: { kind: 'assistant' },
+    content: [{ type: 'text', text: prettyPrintedBib }],
+  }], prettyPrintedBib), false);
 });

@@ -11,6 +11,24 @@ import { createMcpServer, MCP_VERSION } from '../mcp/server.mjs';
 import { fromEnvConfig } from '../plugin/config.mjs';
 import { createCrossCheckRuntime } from '../plugin/core-runtime.mjs';
 
+function ensureLoopbackNoProxy(env = process.env) {
+  const required = ['127.0.0.1', 'localhost', '::1'];
+  const existing = [...String(env.NO_PROXY ?? ''), ...String(env.no_proxy ?? '')].length
+    ? [...String(env.NO_PROXY ?? '').split(','), ...String(env.no_proxy ?? '').split(',')]
+    : [];
+  const merged = [];
+  const seen = new Set();
+  for (const item of [...existing, ...required]) {
+    const clean = item.trim();
+    if (!clean || seen.has(clean.toLowerCase())) continue;
+    seen.add(clean.toLowerCase());
+    merged.push(clean);
+  }
+  const joined = merged.join(',');
+  env.NO_PROXY = joined;
+  env.no_proxy = joined;
+}
+
 function ensureMacSystemProxy() {
   if (process.platform !== 'darwin' || process.env.BEAR_DISABLE_SYSTEM_PROXY === '1') return;
   if (process.env.HTTP_PROXY || process.env.HTTPS_PROXY || process.env.http_proxy || process.env.https_proxy) return;
@@ -39,15 +57,14 @@ function ensureMacSystemProxy() {
         configured = true;
       }
     }
-    if (configured && !process.env.NO_PROXY && !process.env.no_proxy) {
-      process.env.NO_PROXY = '127.0.0.1,localhost';
-    }
+    if (configured) ensureLoopbackNoProxy(process.env);
   } catch {
     /* ignore missing/unreadable system proxy */
   }
 }
 
 ensureMacSystemProxy();
+ensureLoopbackNoProxy(process.env);
 
 if (typeof http.setGlobalProxyFromEnv === 'function') {
   http.setGlobalProxyFromEnv();
@@ -79,6 +96,10 @@ if (args.includes('--help') || args.includes('-h')) {
     '  BEAR_OPENALEX_API_KEYS    Optional free OpenAlex key',
     '  BEAR_NCBI_API_KEY         Optional free NCBI E-utilities key',
     '  BEAR_S2_API_KEYS          Optional free Semantic Scholar key',
+    '  BEAR_LOCAL_LIBRARY_DIRS   Local PDF directories (platform-safe delimiter)',
+    '  BEAR_LOCAL_ATTACHMENT_ROOTS Extra authorized attachment directories (e.g. Zotero storage)',
+    '  BEAR_ZOTERO_BIB           Path to exported Zotero .bib file',
+    '  BEAR_LOCAL_LIBRARY_MAX_FILES  Max local PDFs to index (default 200, range 1-2000)',
     '  BEAR_STATE_DIR            Custom state directory (default ~/.bear-crosscheck/state)',
     '',
   ].join('\n'));

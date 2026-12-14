@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Bear CrossCheck · Paper Verification & Research Q&A",
-    "description": "Answer research questions with verifiable papers and fact-check manuscript or AI drafts sentence by sentence. Searches 14 open scholarly indexes out of the box, with recommended Bohrium CLI (bohr-cli) paper search plus optional Exa and Parallel.",
+    "description": "Answer research questions with verifiable papers and fact-check manuscript or AI drafts sentence by sentence. Searches 14 open scholarly indexes and optional local PDF / Zotero libraries out of the box, with recommended Bohrium CLI (bohr-cli) paper search plus optional Exa and Parallel.",
     "detail": "docs/DETAIL.md"
   }
 }

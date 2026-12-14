@@ -362,8 +362,9 @@ export function createOpenAccessReader({ stateRoot, acquirePdf, fetchOpenArticle
       const directory = join(stateRoot, 'open-access');
       const candidates = source.pdf_urls?.length ? source.pdf_urls : [source.pdf_url ?? `https://europepmc.org/articles/${source.pmcid ?? pmcid}?pdf=render`];
       const { acquired, pdfUrl, pdfArxiv } = await acquireListedCopy(candidates, { acquire, directory, request, signal });
-      const bytes = await readFile(acquired.path);
-      const rawArtifact = await parse(bytes, { signal, maxPages: 200, maxChars: MAX_PARSE_CHARS });
+      const rawArtifact = (acquired._parsed && !acquired._parsed.truncated)
+        ? acquired._parsed
+        : await parse(await readFile(acquired.path), { signal, maxPages: 200, maxChars: MAX_PARSE_CHARS });
       // 规范化页记录：OA PDF 解析器不保证 printed_page 字段存在，补 null 对齐本地语料适配器。
       const normalizedPages = Array.isArray(rawArtifact.pages)
         ? rawArtifact.pages.map(p => ({ ...p, printed_page: p.printed_page !== undefined ? p.printed_page : null }))

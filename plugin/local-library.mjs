@@ -1,0 +1,594 @@
+/**
+ * @fileoverview 本地 PDF 文件夹与 Zotero BibTeX 文献库增量索引与按需原文读取。
+ *
+ * 零宿主依赖、零新增第三方包；仅在调用 bear_read 时惰性解析 PDF 全文并缓存至 stateRoot。
+ */
+import { createHash } from 'node:crypto';
+import { mkdir, readdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
+import { dirname, extname, join, sep } from 'node:path';
+import { canonicalJson } from '../src/core/corpus-schema.mjs';
+import { normalizeDoi, normalizeTitle } from '../src/search/corpus-query.mjs';
+import { buildAllowedRoots, expandHome, normalizeLocalBasename, parseBibAttachmentPaths, resolveSafeFile } from './local-paths.mjs';
+import { surnameTokens } from './manuscript-audit.mjs';
+import { hasSampleCounts } from './passage-link.mjs';
+
+const CACHE_SCHEMA_VERSION = 2;
+const MAX_SCAN_DEPTH = 5;
+const STOP_WORDS = new Set(['the', 'and', 'for', 'with', 'from', 'that', 'this', 'into', 'using', 'based', 'study', 'analysis']);
+
+const sha256 = v => createHash('sha256').update(v).digest('hex');
+
+let pdfParserPromise;
+function loadPdfParser() {
+  return (pdfParserPromise ??= import('../src/search/corpus-pdf.mjs'));
+}
+
+function queryTokens(raw) {
+  return (String(raw ?? '').normalize('NFKC').toLowerCase().match(/[\p{L}\p{N}]{2,}/gu) ?? [])
+    .filter(w => !STOP_WORDS.has(w));
+}
+
+function readBalancedValue(src, start) {
+  const open = src[start];
+  const close = open === '{' ? '}' : '"';
+  let depth = open === '{' ? 1 : 0;
+  let i = start + 1;
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === '\\') { i += 2; continue; }
+    if (open === '{') {
+      if (ch === '{') depth++;
+      else if (ch === '}') {
+        depth--;
+        if (depth === 0) return { value: src.slice(start + 1, i), end: i + 1 };
+      }
+    } else if (ch === close) {
+      return { value: src.slice(start + 1, i), end: i + 1 };
+    }
+    i++;
+  }
+  return { value: src.slice(start + 1), end: src.length };
+}
+
+function parseZoteroBib(content, bibDir) {
+  const byPath = new Map();
+  const src = String(content ?? '');
+  const headRe = /@([a-zA-Z]+)\s*\{\s*([^,\s{}]+)\s*,/g;
+  let m;
+  while ((m = headRe.exec(src))) {
+    if (m[1].toLowerCase() === 'comment' || m[1].toLowerCase() === 'string') continue;
+    let depth = 1;
+    let i = m.index + m[0].length;
+    let inQuote = false;
+    while (i < src.length && depth > 0) {
+      const ch = src[i];
+      if (ch === '\\') { i += 2; continue; }
+      if (ch === '"') inQuote = !inQuote;
+      else if (!inQuote) {
+        if (ch === '{') depth++;
+        else if (ch === '}') depth--;
+      }
+      i++;
+    }
+    const body = src.slice(m.index + m[0].length, Math.max(m.index + m[0].length, i - 1));
+    headRe.lastIndex = i;
+
+    const fields = {};
+    let pos = 0;
+    while (pos < body.length) {
+      while (pos < body.length && /[\s,]/.test(body[pos])) pos++;
+      if (pos >= body.length) break;
+      const km = /^([a-zA-Z0-9_-]+)\s*=\s*/.exec(body.slice(pos));
+      if (!km) { pos++; continue; }
+      const fk = km[1].toLowerCase();
+      pos += km[0].length;
+      if (pos >= body.length) break;
+      let val = '';
+      if (body[pos] === '{' || body[pos] === '"') {
+        const res = readBalancedValue(body, pos);
+        val = res.value;
+        pos = res.end;
+      } else {
+        const bare = /^[^,\s}]+/.exec(body.slice(pos))?.[0] || '';
+        val = bare;
+        pos += bare.length;
+      }
+      fields[fk] = val.replace(/\s+/g, ' ').trim();
+    }
+
+    const ym = /\b((?:19|20)\d{2})\b/.exec(fields.year || '');
+    const meta = {
+      title: (fields.title || '').replace(/[{}]/g, '').trim(),
+      authors: String(fields.author || '').split(/\s+and\s+/i).map(s => s.replace(/[{}]/g, '').trim()).filter(Boolean),
+      year: ym ? Number(ym[1]) : null,
+      venue: (fields.journal || fields.booktitle || '').replace(/[{}]/g, '').trim(),
+      doi: normalizeDoi(fields.doi || ''),
+      abstract: (fields.abstract || '').replace(/[{}]/g, '').trim(),
+    };
+    for (const p of parseBibAttachmentPaths(fields.file || '', bibDir)) {
+      byPath.set(p, meta);
+    }
+  }
+  return { byPath };
+}
+
+function titleFromFilename(filePath) {
+  return normalizeLocalBasename(filePath).replace(/\.[^.]+$/, '')
+    .replace(/[_]+/g, ' ')
+    .replace(/\s+-\s+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+async function walkPdfFiles(rootDir, realRoot, maxFiles, depth = 0, seen = new Set(), out = []) {
+  if (depth > MAX_SCAN_DEPTH || out.length >= maxFiles) return out;
+  const entries = await readdir(rootDir, { withFileTypes: true }).catch(() => []);
+  entries.sort((a, b) => a.name.localeCompare(b.name));
+  for (const ent of entries) {
+    if (out.length >= maxFiles) break;
+    if (ent.name.startsWith('.') || ent.name === 'node_modules') continue;
+    const full = join(rootDir, ent.name);
+    if (ent.isSymbolicLink()) continue;
+    if (ent.isDirectory()) {
+      const realSub = await realpath(full).catch(() => null);
+      if (!realSub || !realSub.startsWith(realRoot + sep) || seen.has(realSub)) continue;
+      seen.add(realSub);
+      await walkPdfFiles(full, realRoot, maxFiles, depth + 1, seen, out);
+    } else if (ent.isFile() && extname(ent.name).toLowerCase() === '.pdf') {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+export function createLocalLibrary({ getConfig, stateRoot }) {
+  const indexPath = join(stateRoot, 'local-library-index.json');
+  const cacheDir = join(stateRoot, 'local-library-cache');
+  let memoryIndex = null;
+  let lastOutOfRootCount = 0;
+
+  function settings() {
+    const cfg = typeof getConfig === 'function' ? getConfig() : getConfig;
+    const raw = cfg?.retrieval?.local_library ?? {};
+    const dirs = (Array.isArray(raw.dirs) ? raw.dirs : []).map(p => expandHome(p)).filter(Boolean);
+    const attachmentRoots = (Array.isArray(raw.attachment_roots) ? raw.attachment_roots : []).map(p => expandHome(p)).filter(Boolean);
+    const zoteroBib = raw.zotero_bib ? expandHome(raw.zotero_bib) : '';
+    const maxFiles = Number.isSafeInteger(raw.max_files) ? Math.min(2000, Math.max(1, raw.max_files)) : 200;
+    return { enabled: raw.enabled !== false, dirs, attachmentRoots, zoteroBib, maxFiles };
+  }
+
+  function isConfigured() {
+    const s = settings();
+    return s.enabled && (s.dirs.length > 0 || Boolean(s.zoteroBib));
+  }
+
+  function stats() {
+    const s = settings();
+    return {
+      enabled: s.enabled,
+      configured: isConfigured(),
+      indexed_docs: memoryIndex?.docs?.length ?? 0,
+      ...(lastOutOfRootCount > 0 ? { out_of_root_skipped: lastOutOfRootCount } : {}),
+    };
+  }
+
+  async function readArtifactCache(fileSha) {
+    if (!fileSha) return null;
+    const p = join(cacheDir, `${fileSha}.json`);
+    const raw = await readFile(p, 'utf8').catch(() => null);
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed?.version !== CACHE_SCHEMA_VERSION || !Array.isArray(parsed?.pages)) return null;
+      return parsed;
+    } catch { return null; }
+  }
+
+  async function syncIndex(signal) {
+    const s = settings();
+    lastOutOfRootCount = 0;
+    if (!s.enabled || (!s.dirs.length && !s.zoteroBib)) return [];
+    if (!memoryIndex) {
+      const disk = await readFile(indexPath, 'utf8').catch(() => null);
+      if (disk) {
+        try { memoryIndex = JSON.parse(disk); } catch { memoryIndex = null; }
+      }
+    }
+    const prevByPath = new Map((memoryIndex?.docs ?? []).map(d => [d.path, d]));
+    const { allowedRoots, realBibPath, realBibDir } = await buildAllowedRoots(s);
+    const bibByReal = new Map();
+    let bibSig = '';
+    if (realBibPath) {
+      const bst = await stat(realBibPath).catch(() => null);
+      if (bst?.isFile()) {
+        bibSig = `${bst.size}:${bst.mtimeMs}`;
+        const bibText = await readFile(realBibPath, 'utf8').catch(() => '');
+        const parsedBib = parseZoteroBib(bibText, realBibDir || dirname(realBibPath));
+        for (const [p, meta] of parsedBib.byPath.entries()) {
+          bibByReal.set(p, meta);
+          const rp = await realpath(p).catch(() => '');
+          if (rp) bibByReal.set(rp, meta);
+        }
+      }
+    }
+
+    const candidateFiles = [];
+    for (const dir of s.dirs) {
+      if (signal?.aborted) break;
+      const realRoot = await realpath(dir).catch(() => null);
+      if (!realRoot) continue;
+      const rst = await stat(realRoot).catch(() => null);
+      if (!rst?.isDirectory()) continue;
+      await walkPdfFiles(realRoot, realRoot, s.maxFiles - candidateFiles.length, 0, new Set([realRoot]), candidateFiles);
+    }
+
+    const seenReal = new Set();
+    const nextDocs = [];
+    let dirty = !memoryIndex || memoryIndex.bibSig !== bibSig;
+
+    const addFile = async (candPath, fromBib = false) => {
+      if (nextDocs.length >= s.maxFiles || signal?.aborted) return;
+      const info = await resolveSafeFile(candPath, allowedRoots);
+      if (!info) {
+        if (fromBib) lastOutOfRootCount += 1;
+        return;
+      }
+      if (seenReal.has(info.real)) return;
+      seenReal.add(info.real);
+      const prev = prevByPath.get(info.real);
+      let fileSha = prev && prev.size === info.size && prev.mtimeMs === info.mtimeMs ? prev.sha256 : null;
+      if (!fileSha) {
+        dirty = true;
+        const bytes = await readFile(info.real);
+        fileSha = sha256(bytes);
+      }
+      const bibMeta = bibByReal.get(info.real) ?? bibByReal.get(candPath) ?? null;
+      const cachedParse = prev?.sha256 === fileSha && prev?.extracted ? prev.extracted : null;
+      const docId = `loc_${fileSha.slice(0, 16)}`;
+      nextDocs.push({
+        source_id: docId,
+        doc_id: docId,
+        path: info.real,
+        size: info.size,
+        mtimeMs: info.mtimeMs,
+        sha256: fileSha,
+        title: bibMeta?.title || cachedParse?.title || titleFromFilename(info.real),
+        authors: bibMeta?.authors?.length ? bibMeta.authors : (cachedParse?.authors ?? []),
+        year: bibMeta?.year ?? cachedParse?.year ?? null,
+        venue: bibMeta?.venue || cachedParse?.venue || null,
+        doi: bibMeta?.doi || cachedParse?.doi || null,
+        abstract: bibMeta?.abstract || '',
+        extracted: cachedParse,
+      });
+    };
+
+    for (const f of candidateFiles) await addFile(f, false);
+    for (const bibPdf of bibByReal.keys()) await addFile(bibPdf, true);
+
+    if (dirty || nextDocs.length !== (memoryIndex?.docs?.length ?? 0)) {
+      memoryIndex = { version: 1, bibSig, updated_at: new Date().toISOString(), docs: nextDocs };
+      await mkdir(stateRoot, { recursive: true, mode: 0o700 });
+      await writeFile(indexPath, JSON.stringify(memoryIndex), { encoding: 'utf8', mode: 0o600 });
+    }
+    return nextDocs;
+  }
+
+  function scoreDoc(doc, query, wantDoi, exactTitle, cachedText = '') {
+    const qNorm = normalizeTitle(query);
+    const titleNorm = normalizeTitle(doc.title);
+    if (wantDoi && doc.doi === wantDoi) return { score: 2.0, matched_fields: ['doi'] };
+    if (exactTitle) {
+      return titleNorm && qNorm && titleNorm === qNorm
+        ? { score: 1.8, matched_fields: ['title_exact'] }
+        : { score: 0, matched_fields: [] };
+    }
+    const qToks = queryTokens(query);
+    if (!qToks.length) return { score: 0, matched_fields: [] };
+    const matched = new Set();
+    let hits = 0;
+    const titleWords = new Set(queryTokens(doc.title));
+    const authorWords = new Set((doc.authors ?? []).flatMap(a => surnameTokens(a)));
+    const absWords = new Set(queryTokens(`${doc.abstract} ${doc.venue || ''} ${normalizeLocalBasename(doc.path)} ${cachedText.slice(0, 8000)}`));
+    for (const t of qToks) {
+      if (titleWords.has(t)) { hits += 2; matched.add('title'); }
+      else if (authorWords.has(t)) { hits += 1.5; matched.add('authors'); }
+      else if (absWords.has(t)) { hits += 1; matched.add('text'); }
+    }
+    if (titleNorm && qNorm && titleNorm === qNorm) { hits += 4; matched.add('title_exact'); }
+    const score = Math.min(1, hits / Math.max(2, qToks.length * 1.6));
+    return { score, matched_fields: [...matched] };
+  }
+
+  async function toCandidate(doc, score, matchedFields) {
+    const cached = await readArtifactCache(doc.sha256);
+    const artifact = cached ? {
+      full_text: cached.full_text,
+      sha256: cached.artifact_sha256,
+    } : null;
+    return {
+      document: {
+        source_id: doc.source_id,
+        doc_id: doc.doc_id,
+        path: doc.path,
+        file: { sha256: doc.sha256 },
+        metadata: {
+          title: doc.title,
+          authors: doc.authors,
+          year: doc.year,
+          venue: doc.venue,
+          doi: doc.doi,
+          abstract: doc.abstract,
+        },
+        ...(artifact ? { parse: { state: 'parsed', parser: cached.parser, artifact } } : {}),
+      },
+      score,
+      matched_fields: matchedFields,
+    };
+  }
+
+  async function search({ query, limit = 10, doi = null, exactTitle = false, signal } = {}) {
+    const docs = await syncIndex(signal);
+    if (!docs.length) return { status: 'empty', candidates: [], indexed_count: 0 };
+    const wantDoi = normalizeDoi(doi ?? query);
+    const scored = [];
+    for (const doc of docs) {
+      const cached = await readArtifactCache(doc.sha256);
+      const { score, matched_fields } = scoreDoc(doc, query, wantDoi, exactTitle, cached?.full_text || '');
+      if (score >= 0.2 || matched_fields.includes('doi') || matched_fields.includes('title_exact')) {
+        scored.push({ doc, score, matched_fields });
+      }
+    }
+    scored.sort((a, b) => b.score - a.score);
+    const candidates = [];
+    for (const item of scored.slice(0, limit)) {
+      candidates.push(await toCandidate(item.doc, Number(item.score.toFixed(3)), item.matched_fields));
+    }
+    return { status: candidates.length ? 'completed' : 'empty', candidates, indexed_count: docs.length, ...(lastOutOfRootCount > 0 ? { out_of_root_skipped: lastOutOfRootCount } : {}) };
+  }
+
+  async function findByDoi(doi, { signal } = {}) {
+    const want = normalizeDoi(doi);
+    if (!want) return null;
+    const docs = await syncIndex(signal);
+    return docs.find(d => d.doi === want) ?? null;
+  }
+
+  function buildPassages(parsed, req) {
+    const pages = Array.isArray(parsed.pages) && parsed.pages.length
+      ? parsed.pages
+      : [{ page: 1, start: 0, end: parsed.full_text.length, text: parsed.full_text }];
+    const maxChars = req.max_chars ?? 6000;
+    const ctxChars = req.context_chars ?? 200;
+    const pageForOffset = off => pages.find(p => off >= p.start && off < p.end)?.page ?? 1;
+
+    if (req.quote) {
+      const idx = parsed.full_text.indexOf(req.quote);
+      if (idx < 0) return { passages: [], status: 'quote_not_found', next: null };
+      const end = idx + req.quote.length;
+      const pdfPage = pageForOffset(idx);
+      return {
+        status: 'ready',
+        next: null,
+        passages: [{
+          passage_id: `loc:${pdfPage}:${idx}:${end}`,
+          section: `Page ${pdfPage}`,
+          text: req.quote.slice(0, maxChars),
+          start: idx,
+          end: Math.min(end, idx + maxChars),
+          offset_unit: 'utf16',
+          pdf_page: pdfPage,
+          pdf_page_end: pageForOffset(Math.max(idx, end - 1)),
+          context_before: parsed.full_text.slice(Math.max(0, idx - ctxChars), idx),
+          context_after: parsed.full_text.slice(end, end + ctxChars),
+        }],
+      };
+    }
+
+    if (Number.isSafeInteger(req.offset)) {
+      if (req.offset < 0 || req.offset >= parsed.full_text.length) return { passages: [], status: 'offset_out_of_range', next: null };
+      const slice = parsed.full_text.slice(req.offset, req.offset + maxChars);
+      const end = req.offset + slice.length;
+      const pdfPage = pageForOffset(req.offset);
+      return {
+        status: 'ready',
+        next: end < parsed.full_text.length ? { offset: end, max_chars: maxChars, reason: 'more_text' } : null,
+        passages: [{
+          passage_id: `loc:${pdfPage}:${req.offset}:${end}`,
+          section: `Page ${pdfPage}`,
+          text: slice,
+          start: req.offset,
+          end,
+          offset_unit: 'utf16',
+          pdf_page: pdfPage,
+          pdf_page_end: pageForOffset(Math.max(req.offset, end - 1)),
+          context_before: parsed.full_text.slice(Math.max(0, req.offset - ctxChars), req.offset),
+          context_after: parsed.full_text.slice(end, end + ctxChars),
+        }],
+      };
+    }
+
+    if (Array.isArray(req.pages) && req.pages.length) {
+      const picked = [];
+      let used = 0;
+      for (const pNum of req.pages) {
+        const pg = pages.find(p => p.page === pNum);
+        if (!pg) continue;
+        const allow = Math.min(pg.text.length, maxChars - used);
+        if (allow <= 0) break;
+        picked.push({
+          passage_id: `loc:${pg.page}:${pg.start}:${pg.start + allow}`,
+          section: `Page ${pg.page}`,
+          text: pg.text.slice(0, allow),
+          start: pg.start,
+          end: pg.start + allow,
+          offset_unit: 'utf16',
+          pdf_page: pg.page,
+          pdf_page_end: pg.page,
+          context_before: '',
+          context_after: '',
+          truncated: allow < pg.text.length,
+        });
+        used += allow;
+      }
+      return { status: picked.length ? 'ready' : 'page_unavailable', passages: picked, next: null };
+    }
+
+    const qTerms = queryTokens(req.query);
+    const qualTerms = queryTokens(req.qualifier_query);
+    if (qTerms.length || qualTerms.length) {
+      const blocks = (parsed.blocks?.length ? parsed.blocks : pages).filter(b => typeof b.text === 'string' && b.text.trim());
+      const ranked = blocks.map(b => {
+        const words = new Set(queryTokens(b.text));
+        let fScore = 0;
+        let qScore = 0;
+        for (const t of qTerms) if (words.has(t)) fScore++;
+        for (const t of qualTerms) if (words.has(t)) qScore++;
+        const roles = [];
+        if (fScore > 0) roles.push('finding');
+        if (qScore > 0) roles.push('qualifier');
+        if ((fScore > 0 || qScore > 0) && hasSampleCounts(b.text)) roles.push('design_context');
+        return { b, score: fScore * 2 + qScore * 2.2, roles };
+      }).filter(r => r.score > 0).sort((a, b) => b.score - a.score);
+
+      const passages = [];
+      let used = 0;
+      for (const { b, roles } of ranked) {
+        if (passages.length >= 6 || used >= maxChars) break;
+        const txt = b.text.slice(0, maxChars - used);
+        const pdfPage = b.page ?? pageForOffset(b.start);
+        passages.push({
+          passage_id: `loc:${pdfPage}:${b.start}:${b.start + txt.length}`,
+          section: `Page ${pdfPage}`,
+          text: txt,
+          start: b.start,
+          end: b.start + txt.length,
+          offset_unit: 'utf16',
+          pdf_page: pdfPage,
+          pdf_page_end: pdfPage,
+          search_roles: roles,
+          context_before: parsed.full_text.slice(Math.max(0, b.start - ctxChars), b.start),
+          context_after: parsed.full_text.slice(b.start + txt.length, b.start + txt.length + ctxChars),
+        });
+        used += txt.length;
+      }
+      if (passages.length) return { status: 'ready', passages, next: null };
+    }
+
+    const slice = parsed.full_text.slice(0, maxChars);
+    return {
+      status: 'ready',
+      next: slice.length < parsed.full_text.length ? { offset: slice.length, max_chars: maxChars, reason: 'more_text' } : null,
+      passages: [{
+        passage_id: `loc:1:0:${slice.length}`,
+        section: 'Page 1',
+        text: slice,
+        start: 0,
+        end: slice.length,
+        offset_unit: 'utf16',
+        pdf_page: 1,
+        pdf_page_end: pageForOffset(Math.max(0, slice.length - 1)),
+        context_before: '',
+        context_after: parsed.full_text.slice(slice.length, slice.length + ctxChars),
+      }],
+    };
+  }
+
+  async function read(req = {}) {
+    const docs = await syncIndex(req.signal);
+    if (!docs.length) return { ok: false, status: 'not_indexed', passages: [], candidates: [] };
+    let target = null;
+    if (req.doc_id) target = docs.find(d => d.doc_id === req.doc_id || d.source_id === req.doc_id) ?? null;
+    else if (req.path) {
+      const wanted = expandHome(req.path);
+      const realWanted = await realpath(wanted).catch(() => wanted);
+      const { allowedRoots: rRoots } = await buildAllowedRoots(settings());
+      const allowedMatches = docs.filter(d => d.path === realWanted || rRoots.some(r => d.path === join(r, String(req.path).replace(/\\/g, '/'))));
+      target = allowedMatches.length === 1 ? allowedMatches[0] : null;
+      if (!target && !allowedMatches.length) {
+        const directSafe = await resolveSafeFile(wanted, rRoots);
+        if (!directSafe && lastOutOfRootCount > 0) {
+          return {
+            ok: false, status: 'not_found', passages: [], candidates: [],
+            degradations: [{ capability: 'retrieval.local_library', reason_code: 'local_path_outside_allowed_roots', impact: 'Requested file is outside allowed retrieval.local_library.dirs / attachment_roots; add its parent directory explicitly', retryable: false }],
+          };
+        }
+      }
+    } else if (req.doi) {
+      const wantDoi = normalizeDoi(req.doi);
+      target = docs.find(d => d.doi === wantDoi) ?? null;
+    } else if (req.query) {
+      const sr = await search({ query: req.query, limit: 5, signal: req.signal });
+      if (!sr.candidates.length) return { ok: false, status: 'not_found', passages: [], candidates: [] };
+      const top = sr.candidates;
+      if (top.length > 1 && top[0].score < 1.5 && top[1].score >= top[0].score * 0.8) {
+        return { ok: false, status: 'needs_selection', candidates: top, passages: [] };
+      }
+      target = docs.find(d => d.doc_id === top[0].document.doc_id) ?? null;
+    }
+    if (!target) return { ok: false, status: 'not_found', passages: [], candidates: [] };
+
+    const s = settings();
+    const { allowedRoots } = await buildAllowedRoots(s);
+    const verified = await resolveSafeFile(target.path, allowedRoots);
+    if (!verified) return { ok: false, status: 'not_found', passages: [], candidates: [] };
+
+    let cached = await readArtifactCache(target.sha256);
+    let cacheHit = Boolean(cached);
+    if (!cached) {
+      const bytes = await readFile(verified.real);
+      const { parsePdfBytes } = await loadPdfParser();
+      const extracted = await parsePdfBytes(bytes, { signal: req.signal });
+      const artifact_sha256 = sha256(canonicalJson({ full_text: extracted.full_text, pages: extracted.pages }));
+      cached = {
+        version: CACHE_SCHEMA_VERSION,
+        source_sha256: target.sha256,
+        artifact_sha256,
+        parser: extracted.parser,
+        page_count: extracted.page_count,
+        full_text: extracted.full_text,
+        pages: extracted.pages.map(p => ({ page: p.pdf_page ?? p.page, pdf_page: p.pdf_page ?? p.page, start: p.start, end: p.end, text: p.text ?? extracted.full_text.slice(p.start, p.end) })),
+        blocks: (extracted.blocks ?? []).map(b => ({ page: b.page, start: b.start, text: b.text })),
+      };
+      await mkdir(cacheDir, { recursive: true, mode: 0o700 });
+      await writeFile(join(cacheDir, `${target.sha256}.json`), JSON.stringify(cached), { encoding: 'utf8', mode: 0o600 });
+    }
+
+    const doiInText = target.doi || normalizeDoi(/\b10\.\d{4,9}\/[^\s<>"']+/i.exec(cached.full_text.slice(0, 6000))?.[0] || '');
+    const built = buildPassages(cached, req);
+    return {
+      ok: built.status === 'ready',
+      status: built.status,
+      source: {
+        source_id: target.source_id,
+        doc_id: target.doc_id,
+        title: target.title,
+        authors: target.authors,
+        year: target.year,
+        venue: target.venue,
+        doi: doiInText || null,
+        ...(doiInText ? { document_url: `https://doi.org/${doiInText}`, url: `https://doi.org/${doiInText}` } : {}),
+        local_path: target.path,
+        origin: 'local_project',
+        extraction: 'pdf',
+        source_sha256: target.sha256,
+        artifact_sha256: cached.artifact_sha256,
+        page_count: cached.page_count,
+        parser: cached.parser,
+        read_scope: 'full_text',
+      },
+      passages: built.passages,
+      anchors: [],
+      next: built.next,
+      artifact: { full_text: cached.full_text, pages: cached.pages, sha256: cached.artifact_sha256 },
+      cache: {
+        hit: cacheHit,
+        source_verified_by: 'sha256',
+        parser: cached.parser,
+        artifact_sha256: cached.artifact_sha256,
+        source_sha256: target.sha256,
+      },
+    };
+  }
+
+  return { isConfigured, stats, search, findByDoi, read };
+}

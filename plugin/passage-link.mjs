@@ -315,7 +315,12 @@ export function pdfPageCards(card, artifact, terms = [], offset) {
 }
 
 export function passageUrl(source, card) {
-  if (!source?.document_url || (!card.quote && card.layout !== 'region')) return null;
+  if (!card.quote && card.layout !== 'region') return null;
+  if (source?.origin === 'local_project' && !source?.document_url) {
+    if (!source?.doc_id || !source?.source_sha256 || !Number.isSafeInteger(card.page) || card.page < 1) return null;
+    return `bear-local://${encodeURIComponent(String(source.doc_id))}#page=${card.page}`;
+  }
+  if (!source?.document_url) return null;
   const url = new URL(source.document_url);
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return null;
   if (source.extraction === 'pdf') {

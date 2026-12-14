@@ -235,7 +235,6 @@ function localHit(candidate, index) {
     canonical_url: canonicalUrl,
     source_id: sourceId,
     doc_id: document.doc_id ?? null,
-    local_path: document.path ?? null,
     source_sha256: document.file?.sha256 ?? null,
     origin: 'local_project',
     // fulltext if parsed artifact present, otherwise abstract or metadata_only
@@ -518,15 +517,33 @@ export async function runSearch({ args = {}, plan = {}, federatedSearch, routing
   const degradations = [...(plan.degradations ?? [])];
   const localHits = [];
   const localDiagnostics = [];
+  const decorateHits = raw => raw.map(hit => {
+    const view = presentHit(hit);
+    return {
+      ...hit,
+      doi: hit.doi ?? view.doi,
+      url: hit.url ?? view.url,
+      ...(view.first_author && !hit.first_author ? { first_author: view.first_author } : {}),
+      read_with: hit.read_with !== undefined ? hit.read_with : view.read_with,
+      study_signals: hit.study_signals ?? view.study_signals,
+    };
+  });
+  if ((scope === 'local' || scope === 'hybrid') && typeof localSearch === 'function') {
+    const localRes = await localSearch({ query: args.query, limit: args.limit ?? 10, doi: requestedDoi, exactTitle: Boolean(args.exact_title), signal });
+    for (const [idx, cand] of (localRes?.candidates ?? []).entries()) localHits.push(localHit(cand, idx));
+    localDiagnostics.push({ provider: 'local_corpus', status: localRes?.status ?? 'ok', query: args.query, hit_count: localHits.length, relevant_count: localHits.length, successful: true, indexed_count: localRes?.indexed_count ?? 0 });
+  }
   if (scope === 'local') {
-    return terminalOutput({
-      queryPlan,
-      status: 'rejected',
-      scope: 'local',
-      reasonCode: 'local_corpus_deferred',
-      impact: 'Local project corpus search is deferred in this lightweight release; use external search or pass a DOI/URL to bear_read',
-      degradations,
-    });
+    if (typeof localSearch !== 'function') {
+      return terminalOutput({ queryPlan, status: 'rejected', scope: 'local', reasonCode: 'local_library_unconfigured', impact: 'No local PDF directory or Zotero BibTeX file is configured', degradations });
+    }
+    const results = decorateHits(localHits);
+    const citableHits = results.filter(h => h.citable === true).length;
+    const localAssess = mergeAssessmentWithLocal({ status: results.length ? 'insufficient' : 'insufficient', query_plan: queryPlan, source_results: [], counts: zeroCounts(), sufficiency: { sufficient: false, reasons: [] }, degradations }, results, localDiagnostics);
+    const localPayload = { scope: 'local', local_hits: localHits, results, query_plan: queryPlan, diagnostics: localDiagnostics, retrieval_assessment: localAssess, degradations };
+    const set = skipPersist ? { id: 'ephemeral', sha256: sha256(canonicalJson(results)), count: results.length } : await saveEvidenceSet(stateRoot, { records: [toToolRecord(localPayload, callId)], query: args.query, ownerId, owner_id });
+    const st = results.length ? 'completed' : 'empty';
+    return { ok: true, status: st, transport_status: st, query: args.query, effective_mode: queryPlan.mode, scope: 'local', local_hits: localHits, total_hits: results.length, citable_hits: citableHits, results, providers_queried: ['local_corpus'], evidence_set: { id: set.id, sha256: set.sha256, count: set.count }, diagnostics: localDiagnostics, retrieval_assessment: localAssess, degradations };
   }
   const skippedDiagnostics = [];
   if (!Array.isArray(plan.providers) || plan.providers.length === 0) {
@@ -687,17 +704,7 @@ export async function runSearch({ args = {}, plan = {}, federatedSearch, routing
     retryable: false,
   }))], skippedDiagnostics);
   const combined = mergeLocalFirst(localHits, merged.normalized_results);
-  const results = combined.results.map(hit => {
-    const view = presentHit(hit);
-    return {
-      ...hit,
-      doi: hit.doi ?? view.doi,
-      url: hit.url ?? view.url,
-      ...(view.first_author && !hit.first_author ? { first_author: view.first_author } : {}),
-      read_with: hit.read_with !== undefined ? hit.read_with : view.read_with,
-      study_signals: hit.study_signals ?? view.study_signals,
-    };
-  });
+  const results = decorateHits(combined.results);
   const uniqueLocalHits = results.filter(hit => hit.provider === 'local_corpus');
   const duplicateExternalHits = combined.duplicates.filter(hit => hit.provider !== 'local_corpus');
   const hybridAssessment = mergeAssessmentWithLocal(merged.assessment, uniqueLocalHits, localDiagnostics, duplicateExternalHits);
@@ -748,7 +755,7 @@ export async function runSearch({ args = {}, plan = {}, federatedSearch, routing
     total_hits: results.length,
     citable_hits: results.filter(hit => hit.citable === true).length,
     results,
-    providers_queried: [...new Set(payload.providers_queried ?? providers)],
+    providers_queried: [...new Set([...(localDiagnostics.length ? ['local_corpus'] : []), ...(payload.providers_queried ?? providers)])],
     evidence_set: { id: set.id, sha256: set.sha256, count: set.count },
     diagnostics,
     retrieval_assessment: hybridAssessment,

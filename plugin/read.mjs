@@ -492,6 +492,7 @@ function cardsFromPassages({ passages, anchors, provided, source, sourceFlags, s
       doi: source?.doi ?? null,
       url: source?.url ?? null,
       local_path: source?.local_path ?? null,
+      origin: source?.origin ?? null,
       read_scope: scope,
       extraction: ['pdf', 'html'].includes(supplied.extraction) ? supplied.extraction : source?.extraction ?? 'unknown',
       quote: cardQuote,

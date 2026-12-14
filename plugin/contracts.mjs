@@ -83,14 +83,14 @@ const RETRIEVAL_ASSESSMENT_SCHEMA = obj({
 export const bear_search = {
   name: 'bear_search',
   description:
-    'Search peer-reviewed literature, clinical trials, and preprints with verified DOIs/PMIDs and structured study signals. '
-    + 'Uses open scholarly indexes first (PubMed, Europe PMC, OpenAlex, Crossref, arXiv, bioRxiv/medRxiv); when Bohrium CLI (bohr-cli) (recommended) or Exa/Parallel credentials are configured, falls back on missing evidence or runs directly when use_advanced=true or evidence_gap is set. '
-    + 'Set exact_title=true when looking up a specific paper title. Use read_with with bear_read to inspect full text when abstracts lack a decisive subgroup or number.',
+    'Search peer-reviewed literature, clinical trials, preprints, and configured local PDF/Zotero libraries with verified DOIs/PMIDs and structured study signals. '
+    + 'Uses local library + open scholarly indexes (PubMed, Europe PMC, OpenAlex, Crossref, arXiv, bioRxiv/medRxiv); when Bohrium CLI (bohr-cli) (recommended) or Exa/Parallel credentials are configured, falls back on missing evidence or runs directly when use_advanced=true or evidence_gap is set. '
+    + 'Set scope=local for offline local PDF/Zotero search only. Set exact_title=true when looking up a specific paper title. Use read_with with bear_read to inspect full text when abstracts lack a decisive subgroup or number.',
   parameters: obj({
     query: str('检索式，1 到 1200 字符'),
     mode: oneOfEnum(SEARCH_MODES, '学科路由；省略时自动判定'),
     depth: oneOfEnum(SEARCH_DEPTHS, 'quick 快速确认；standard 默认；deep 扩展变体并按缺口补源'),
-    scope: oneOfEnum(SEARCH_SCOPES, 'external 外部学术源（默认）；hybrid 外部优先；local 暂未启用'),
+    scope: oneOfEnum(SEARCH_SCOPES, 'external 外部学术源；hybrid 本地库 + 外部优先（配置本地库后默认）；local 仅查本地 PDF / Zotero 文献库'),
     limit: int('返回条数，1 到 25，默认 10', { default: 10 }),
     use_advanced: bool('可选。已配置玻尔 AccessKey（推荐，启用玻尔 CLI）或 Exa/Parallel 密钥时，设为 true 可直接调用进阶智能论文检索（适合中文/跨学科复杂问题、找反证或草稿查漏）。默认 false 走开放源优先。'),
     evidence_gap: str('可选。上一轮开放检索后仍缺哪类决定性证据（如独立复验、阴性对照或现场数据）；填写后可触发进阶检索补查。'),
@@ -113,7 +113,7 @@ export const bear_search = {
       paid_repeat_skipped: arr(str('渠道'), '跳过重复计费的渠道'),
       title_candidates: arr(obj({}, { additionalProperties: true }), '近似题名候选'),
       reused_dois: arr(str('DOI'), '会话内复用的 DOI'),
-      local_hits: arr(obj({}, { additionalProperties: true }), '本地命中（当前为空）'),
+      local_hits: arr(obj({}, { additionalProperties: true }), '本地 PDF / Zotero 文献库命中列表'),
       scope: oneOfEnum(SEARCH_SCOPES, '实际检索范围'),
       providers_queried: arr(str('检索源名'), '已查询的检索源'),
       evidence_set: EVIDENCE_SET_SCHEMA,
@@ -130,11 +130,11 @@ export const bear_search = {
 export const bear_read = {
   name: 'bear_read',
   description:
-    'Read bounded passages from an open-access paper (PubMed Central, Europe PMC, arXiv, or open DOI/PDF) and return locatable evidence cards. '
-    + 'Pass doi or url together with query to locate key findings, and add qualifier_query to surface competing subgroups, controls, or conditions before citing or revising a draft.',
+    'Read bounded passages from an open-access paper (PubMed Central, Europe PMC, arXiv, or open DOI/PDF) or a configured local PDF / Zotero library file and return locatable evidence cards. '
+    + 'Pass doc_id, path, doi, or url together with query to locate key findings, and add qualifier_query to surface competing subgroups, controls, or conditions before citing or revising a draft.',
   parameters: obj({
-    doc_id: str('可选文档 ID（与 doi/url 二选一）'),
-    path: str('可选项目相对路径'),
+    doc_id: str('可选本地文献 ID（由 bear_search local_hits 返回，与 path/doi/url 互斥）'),
+    path: str('可选本地 PDF 绝对路径或相对根目录路径（须位于已配置文献目录内）'),
     query: str('与 doi 或 url 同传时在指定论文内检索关键原句（请使用论文语言）'),
     qualifier_query: str('核对拟引用句或数字时，另填可能改变结论的亚组、对照基线或限定条件'),
     doi: str('论文 DOI；已有对应链接时可只传 url'),

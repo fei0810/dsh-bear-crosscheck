@@ -2,7 +2,6 @@ import { createS2Fetch, searchS2 } from './s2-search.mjs';
 import { getBohrCircuitState, resetBohrState, searchBohr } from './bohr-search.mjs';
 import { reusablePaper } from './session-papers.mjs';
 import { matchesRequestedWork } from './corpus-query.mjs';
-import { DatabaseSync } from 'node:sqlite';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -1075,7 +1074,9 @@ function cleanAnchorDoiToken(raw) {
   return s;
 }
 
-function queryAnchorsSqliteSync(resolvedDbPath, rawQuery, mappedDiscipline, boundedLimit) {
+async function queryAnchorsSqliteSync(resolvedDbPath, rawQuery, mappedDiscipline, boundedLimit) {
+  let DatabaseSync;
+  try { ({ DatabaseSync } = await import('node:sqlite')); } catch { return []; }
   const cleanQ = rawQuery.trim();
   const limit = Math.max(1, Math.min(25, Number(boundedLimit) || 6));
   const expandedEn = [];
@@ -1199,7 +1200,7 @@ export async function searchMethodologyAnchors(query, {
 
   let rawRows = [];
   try {
-    rawRows = queryAnchorsSqliteSync(resolvedDbPath, query.trim().slice(0, 600), mappedDiscipline, limit);
+    rawRows = await queryAnchorsSqliteSync(resolvedDbPath, query.trim().slice(0, 600), mappedDiscipline, limit);
   } catch {
     rawRows = [];
   }
@@ -2727,6 +2728,7 @@ async function adapterBohrPaid(query, ctx) {
     baseUrl: bohr.baseUrl,
     transport: bohr.transport,
     bohrBinary: bohr.bohrBinary,
+    trustedHostOnly: Boolean(bohr.trustedHostOnly),
     stateRoot: ctx.stateRoot,
     runScope: ctx.runScope,
     limit: Math.min(25, Math.max(8, Number(ctx.limit) || 12)),
@@ -2749,6 +2751,7 @@ async function adapterBohrPaid(query, ctx) {
     provider: 'bohr_paid',
     status: res.status,
     ...(res.reason_code ? { reason_code: res.reason_code } : {}),
+    ...(res.error_detail ? { error_detail: String(res.error_detail).slice(0, 300) } : {}),
     ...(res.http_status ? { http_status: res.http_status } : {}),
     ...(res.task_id ? { task_id: String(res.task_id).slice(0, 80) } : {}),
     url: res.url,
@@ -3372,6 +3375,7 @@ export function assessRetrieval({ queryPlan, results = [], diagnostics = [], pro
       ...(Number.isSafeInteger(diagnostic.retry_after_ms) ? { retry_after_ms: diagnostic.retry_after_ms } : {}),
       ...(diagnostic.reason_code ? { reason_code: safeReasonCode(diagnostic.reason_code) } : {}),
       ...(diagnostic.error_code ? { error_code: safeReasonCode(diagnostic.error_code) } : {}),
+      ...(typeof diagnostic.error_detail === 'string' && diagnostic.error_detail ? { error_detail: diagnostic.error_detail.slice(0, 300) } : {}),
       ...(typeof diagnostic.task_id === 'string' && diagnostic.task_id ? { task_id: diagnostic.task_id.slice(0, 80) } : {}),
     };
   });
@@ -4162,6 +4166,7 @@ export async function federatedSearch(params = {}, options = {}) {
         ...(Number.isSafeInteger(value.retry_after_ms) ? { retry_after_ms: value.retry_after_ms } : {}),
         ...(value.reason_code ? { reason_code: safeReasonCode(value.reason_code) } : {}),
         ...(value.error_code ? { error_code: safeReasonCode(value.error_code) } : {}),
+        ...(typeof value.error_detail === 'string' && value.error_detail ? { error_detail: value.error_detail.slice(0, 300) } : {}),
         ...(typeof value.task_id === 'string' && value.task_id ? { task_id: value.task_id.slice(0, 80) } : {}),
         ...(task.fallback ? { fallback: true } : {}),
       });
