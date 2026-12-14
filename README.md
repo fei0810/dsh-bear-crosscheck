@@ -1,4 +1,4 @@
-# 有据可查 · Bear CrossCheck (`v3.5.4`)
+# 有据可查 · Bear CrossCheck (`v3.6.0`)
 
 面向科研写作与日常文献查证的开源插件。支持作为标准 MCP Server 接入 Claude Code、Codex、Cursor 等客户端，也可作为原生插件安装在 DeepSeek Harness 桌面端。
 
@@ -8,13 +8,13 @@
 
 - **`bear_search`（文献检索）**：检索 PubMed、Europe PMC、OpenAlex、Crossref、arXiv 与 bioRxiv / medRxiv 等学术数据库，核验 DOI / PMID，关联预印本与正式发表版，并标记研究类型与证据层级。
 - **`bear_read`（原文定位）**：按需读取 PubMed Central、Europe PMC、arXiv 及开放获取 PDF 的具体段落与表格说明，核查关键数值、样本分组与限定条件。
-- **`bear_review`（逐句核对）**：对论文初稿或 AI 生成段落做逐句核查（可保留 / 建议改写 / 待核实），在 DeepSeek Harness 桌面端生成可对照原文、可一键采纳复制的核对卡。
+- **`bear_review`（逐句核对与批量验引）**：对论文初稿或 AI 生成段落做逐句核查（可保留 / 建议改写 / 待核实），附带同主题漏引/反方线索提示（需深度多轮攻防时可衔接 `bear-counter` / `bear-review`）；支持 `audit_mode="batch_citations"` 批量检查 `.md`/`.tex`/`.bib` 中的 DOI、预印本正式发表版与作者年份并导出修正 BibTeX。
 - **`skills/bear-crosscheck/SKILL.md`（科研问答与核验规范）**：可直接放入 `.agents/skills/` 的配套工作流说明，约束引用边界与输出规范。
 
 ## 检索源说明
 
 - **公开学术库默认免密钥可用**：开箱即可检索 PubMed、Europe PMC、OpenAlex、Crossref、arXiv、bioRxiv / medRxiv 等 14 个公开数据源，无需预先配置密钥。
-- **推荐接入玻尔 CLI（`bohr-cli`）**：填入玻尔 AccessKey（`BEAR_BOHRIUM_ACCESS_KEY`）即可启用玻尔 CLI 论文检索（优先抵扣平台免费额度与光子），对中文科研提问、跨学科检索与反例排查效果更好。
+- **推荐接入玻尔 CLI（`bohr-cli`）**：填入玻尔 AccessKey（`BEAR_BOHRIUM_ACCESS_KEY`）即可启用玻尔 CLI 论文检索（默认 `mode: "auto"`，日常提问走轻量档位、深度检索或存在证据缺口自动升均衡档，优先抵扣平台免费额度与光子），对中文科研提问、跨学科检索与反例排查效果更好。
 - **开放兼容其他检索源**：支持按需配置 Exa、Parallel（带单次会话消费上限保护），以及 OpenAlex、NCBI PubMed、Semantic Scholar 的免费提速密钥。
 
 ## 安装与使用（普通用户直接通过 npm 安装，无需下载源码）
@@ -82,7 +82,7 @@ codex mcp add bear-crosscheck -- npx -y dsh-bear-crosscheck
 
 ```sh
 # 离线安装本地打包产物到 DeepSeek Harness 桌面端
-dsh plugin --profile desktop add "$PWD/dsh-bear-crosscheck-3.5.4.tgz"
+dsh plugin --profile desktop add "$PWD/dsh-bear-crosscheck-3.6.0.tgz"
 
 # 在源码目录输出 MCP 配置示例
 node bin/bear-crosscheck-mcp.mjs --print-config

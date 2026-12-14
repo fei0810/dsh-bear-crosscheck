@@ -10,7 +10,7 @@
 import { TOOL_CONTRACTS } from '../plugin/contracts.mjs';
 import { QA_GUIDANCE, presentRead, summarizeSearch } from '../plugin/qa-presentation.mjs';
 
-export const MCP_VERSION = '3.5.4';
+export const MCP_VERSION = '3.6.0';
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2025-03-26', '2024-11-05']);
 
 const TOOL_ANNOTATIONS = Object.freeze({
@@ -33,7 +33,7 @@ const TOOL_ANNOTATIONS = Object.freeze({
     readOnlyHint: true,
     destructiveHint: false,
     idempotentHint: true,
-    openWorldHint: false,
+    openWorldHint: true,
   },
 });
 
@@ -217,12 +217,14 @@ export function createMcpServer({
             raw = await runtime.read(args, { ownerId, signal: ac.signal });
             rendered = presentRead(raw);
           } else {
-            raw = runtime.review(args, { ownerId, sessionMessages: null });
+            raw = await runtime.review(args, { ownerId, sessionMessages: null, signal: ac.signal });
             rendered = raw;
           }
-          const isError = Boolean(raw?.ok === false && raw?.error);
+          const isError = Boolean(raw?.ok === false && (raw?.error || raw?.status === 'cancelled'));
+          const pretty = JSON.stringify(rendered, null, 2);
+          const text = Buffer.byteLength(pretty) <= 7400 ? pretty : JSON.stringify(rendered);
           send(jsonRpcResult(id, {
-            content: [{ type: 'text', text: JSON.stringify(rendered, null, 2) }],
+            content: [{ type: 'text', text }],
             isError,
           }));
         } finally {

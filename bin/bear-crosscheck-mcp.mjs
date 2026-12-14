@@ -71,7 +71,7 @@ if (args.includes('--help') || args.includes('-h')) {
     '',
     'Optional environment variables:',
     '  BEAR_BOHRIUM_ACCESS_KEY   Bohrium AccessKey for bohr-cli paper search (recommended)',
-    '  BEAR_BOHR_MODE            ultra_low | low | mid (default) | high',
+    '  BEAR_BOHR_MODE            auto (default) | ultra_low | low | mid | high',
     '  BEAR_BOHR_POLICY          gap_or_deep (default) | primary',
     '  BEAR_EXA_API_KEYS         Optional Exa API key(s) (requires BEAR_PAID_BUDGET_CNY > 0)',
     '  BEAR_PARALLEL_API_KEYS    Optional Parallel API key(s) (requires BEAR_PAID_BUDGET_CNY > 0)',

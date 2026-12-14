@@ -2717,6 +2717,7 @@ async function adapterBohrPaid(query, ctx) {
   const res = await searchBohr(query, {
     apiKey,
     depth: ctx.depth,
+    evidenceGap: Boolean(ctx.evidenceGap),
     mode: bohr.mode,
     preference: bohr.preference,
     paymentSource: bohr.paymentSource,
@@ -2819,7 +2820,10 @@ export async function enrichOpenAccessLinks(doisOrHits, {
   timeoutMs = 7000,
   openalexApiKey = process.env.OPENALEX_API_KEYS?.trim() || process.env.OPENALEX_API_KEY?.trim() || '',
   s2ApiKey = process.env.S2_API_KEYS?.trim() || process.env.S2_API_KEY?.trim() || '',
+  allowedProviders = null,
 } = {}) {
+  const allowSet = Array.isArray(allowedProviders) ? new Set(allowedProviders) : null;
+  const canUse = p => !allowSet || allowSet.has(p);
   if (!Array.isArray(doisOrHits) || !doisOrHits.length) {
     return { ok: true, status: 'empty', enriched_count: 0, links_by_doi: {}, results: [], diagnostics: [] };
   }
@@ -2844,7 +2848,7 @@ export async function enrichOpenAccessLinks(doisOrHits, {
   };
 
   // Tier 1: Paid OpenAlex batch DOI lookup (harvests locations + ids.pmcid/arxiv first when authorized)
-  if (openalexApiKey && uniqueDois.length && !signal?.aborted) {
+  if (openalexApiKey && canUse('openalex') && uniqueDois.length && !signal?.aborted) {
     try {
       const oaHits = await lookupOpenAlexDois(uniqueDois, { openalexApiKey, signal, request, timeoutMs });
       for (const h of oaHits) {
@@ -2859,7 +2863,9 @@ export async function enrichOpenAccessLinks(doisOrHits, {
 
   // Tier 2: Polite-email Unpaywall for DOIs still lacking a direct PDF link
   const unpaywallEmail = politeContactEmail();
-  const doisNeedingUnpaywall = uniqueDois.filter(d => !(linksByDoi[d] ?? []).some(u => u.format === 'pdf'));
+  const doisNeedingUnpaywall = (!allowSet || allowSet.has('unpaywall'))
+    ? uniqueDois.filter(d => !(linksByDoi[d] ?? []).some(u => u.format === 'pdf'))
+    : [];
   for (let i = 0; unpaywallEmail && i < doisNeedingUnpaywall.length && !signal?.aborted; i += 4) {
     const batch = doisNeedingUnpaywall.slice(i, i + 4);
     const settled = await Promise.allSettled(batch.map(async doi => {
@@ -2893,7 +2899,7 @@ export async function enrichOpenAccessLinks(doisOrHits, {
 
   // Tier 3: Free keyless NCBI PMC ID Converter batch fallback for DOIs still lacking OA links
   const doisWithoutOa = uniqueDois.filter(d => !(linksByDoi[d] ?? []).length);
-  if (doisWithoutOa.length > 0 && !signal?.aborted) {
+  if ((canUse('ncbi_eutils') || canUse('pubmed')) && doisWithoutOa.length > 0 && !signal?.aborted) {
     try {
       const idConvUrl = new URL('https://pmc.ncbi.nlm.nih.gov/tools/idconv/api/v1/articles/');
       idConvUrl.search = new URLSearchParams({
@@ -2924,7 +2930,7 @@ export async function enrichOpenAccessLinks(doisOrHits, {
 
   // Tier 3b: S2 batch DOI lookup for DOIs still lacking OA links
   const doisNeedingS2Oa = uniqueDois.filter(d => !(linksByDoi[d] ?? []).length);
-  if (s2ApiKey && doisNeedingS2Oa.length > 0 && !signal?.aborted) {
+  if (s2ApiKey && canUse('s2_lookup') && doisNeedingS2Oa.length > 0 && !signal?.aborted) {
     try {
       const s2Hits = await lookupSemanticScholarDois(doisNeedingS2Oa, {
         s2ApiKey,
@@ -2949,10 +2955,16 @@ export async function enrichOpenAccessLinks(doisOrHits, {
       const extra = norm.identifiers.doi ? (linksByDoi[norm.identifiers.doi] ?? []) : [];
       if (!extra.length) return norm;
       enrichedCount += 1;
+      const matchedOaSources = extra.map(u => {
+        const s = String(u?.source || '');
+        if (s === 'ncbi_idconv') return 'ncbi_eutils';
+        if (s === 's2') return 's2_lookup';
+        return s;
+      }).filter(Boolean);
       return normalizeCanonicalHit({
         ...norm,
         fulltext_urls: [...norm.fulltext_urls, ...extra],
-        sources_matched: [...norm.sources_matched, 'unpaywall'],
+        sources_matched: [...new Set([...norm.sources_matched, ...matchedOaSources])],
       }, idx + 1);
     });
     return sanitizeOutputPayload({
@@ -4009,6 +4021,7 @@ export async function federatedSearch(params = {}, options = {}) {
     exactTitle, preprintServer,
     mode: effectiveMode,
     depth,
+    evidenceGap: Boolean(options.evidenceGap?.trim?.() || params?.evidence_gap?.trim?.()),
     from,
     to,
     limit: Math.min(8, boundedLimit),
@@ -4291,13 +4304,15 @@ export async function federatedSearch(params = {}, options = {}) {
   ])].filter(p => p && !knownVerifiedPmids.has(p));
 
   if ((candidateDoisToVerify.length > 0 || candidatePmidsToVerify.length > 0) && !effectiveSignal?.aborted) {
+    const allowedUpgradeProviders = Array.isArray(explicitProviders) ? new Set(explicitProviders) : null;
+    const canUpgradeWith = p => !allowedUpgradeProviders || allowedUpgradeProviders.has(p);
     const upgradeTasks = [];
     const batchDois = candidateDoisToVerify.slice(0, 16);
     if (batchDois.length > 0) {
-      upgradeTasks.push({ provider: 'crossref', promise: lookupCrossrefDois(batchDois, ctx) });
-      upgradeTasks.push({ provider: 'openalex', promise: lookupOpenAlexDois(batchDois, ctx) });
+      if (canUpgradeWith('crossref')) upgradeTasks.push({ provider: 'crossref', promise: lookupCrossrefDois(batchDois, ctx) });
+      if (canUpgradeWith('openalex')) upgradeTasks.push({ provider: 'openalex', promise: lookupOpenAlexDois(batchDois, ctx) });
     }
-    if (candidatePmidsToVerify.length > 0) {
+    if (candidatePmidsToVerify.length > 0 && (canUpgradeWith('pubmed') || canUpgradeWith('ncbi_eutils'))) {
       upgradeTasks.push({
         provider: 'ncbi_eutils',
         promise: adapterNcbiEutils(cleanQuery, { ...ctx, pmids: candidatePmidsToVerify.slice(0, 8) }).then(r => r.hits),
@@ -4333,7 +4348,7 @@ export async function federatedSearch(params = {}, options = {}) {
       }
     }
     const missingAbstractDois = batchDois.filter(d => !resolvedWithAbstractDois.has(d));
-    if (missingAbstractDois.length > 0 && !effectiveSignal?.aborted) {
+    if (missingAbstractDois.length > 0 && canUpgradeWith('europe_pmc') && !effectiveSignal?.aborted) {
       const epmcFallback = await lookupEuropePmcDois(missingAbstractDois, ctx).catch(error => {
         providerDiagnostics.push({ provider: 'europe_pmc', status: 'rejected_promise', reason_code: 'provider_lookup_rejected', error_code: safeReasonCode(error?.code, 'provider_lookup_rejected'), query: cleanQuery, hit_count: 0 });
         return [];
@@ -4342,7 +4357,7 @@ export async function federatedSearch(params = {}, options = {}) {
       collectedHits.push(...epmcFallback);
     }
     const remainingForS2 = batchDois.filter(d => !resolvedWithAbstractDois.has(d) || !resolvedWithOaDois.has(d));
-    if (remainingForS2.length > 0 && ctx.s2ApiKey && !effectiveSignal?.aborted) {
+    if (remainingForS2.length > 0 && ctx.s2ApiKey && canUpgradeWith('s2_lookup') && !effectiveSignal?.aborted) {
       const s2Fallback = await lookupSemanticScholarDois(remainingForS2, ctx).catch(error => {
         providerDiagnostics.push({ provider: 's2_lookup', status: 'rejected_promise', reason_code: 'provider_lookup_rejected', error_code: safeReasonCode(error?.code, 'provider_lookup_rejected'), query: cleanQuery, hit_count: 0 });
         return [];
@@ -4358,7 +4373,8 @@ export async function federatedSearch(params = {}, options = {}) {
     /(?:sciencedirect\.com\/science\/article\/pii\/|mdpi\.com\/\d{4}-\d{3}[\dX]\/|ieeexplore\.ieee\.org\/document\/|link\.springer\.com\/|onlinelibrary\.wiley\.com\/|pubs\.acs\.org\/|pubs\.rsc\.org\/|nature\.com\/articles\/)/i.test(h.canonical_url ?? '')
   ).slice(0, 4);
 
-  if (hasOpenAlexKey && doiLessPublisherHits.length > 0 && !effectiveSignal?.aborted) {
+  const allowOpenAlexTitleUpgrade = !Array.isArray(explicitProviders) || explicitProviders.includes('openalex');
+  if (hasOpenAlexKey && allowOpenAlexTitleUpgrade && doiLessPublisherHits.length > 0 && !effectiveSignal?.aborted) {
     const titleUpgrades = await Promise.allSettled(doiLessPublisherHits.map(async h => {
       const cleanTitle = h.title
         .replace(/\s*(?:[-|–—]\s*(?:ScienceDirect|SpringerLink|MDPI|IEEE Xplore|ACS Publications|Wiley Online Library|RSC Publishing|Nature)).*$/i, '')
@@ -4462,7 +4478,14 @@ export async function federatedSearch(params = {}, options = {}) {
   // 5. Optional Tier1/Tier2/Tier3 OA full-text link enrichment on top DOI hits
   if (enrichOa && mergedHits.some(h => h.identifiers.doi) && !signal?.aborted) {
     const oaSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(6500)]) : AbortSignal.timeout(6500);
-    const enriched = await enrichOpenAccessLinks(mergedHits, { signal: oaSignal, request, timeoutMs: 6500, openalexApiKey, s2ApiKey: ctx.s2ApiKey });
+    const enriched = await enrichOpenAccessLinks(mergedHits, {
+      signal: oaSignal,
+      request,
+      timeoutMs: 6500,
+      openalexApiKey,
+      s2ApiKey: ctx.s2ApiKey,
+      allowedProviders: explicitProviders,
+    });
     if (Array.isArray(enriched.results)) {
       mergedHits = enriched.results;
     }

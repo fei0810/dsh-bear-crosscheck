@@ -262,23 +262,30 @@ function identityOf(hit) {
   return { doi, title };
 }
 
-/** Local records lead; external duplicates are removed by DOI then exact normalized title. */
+/** Local records lead; external duplicates are removed by DOI, or by normalized title when either side lacks a DOI. */
 function mergeLocalFirst(localHits, externalHits) {
   const seenDoi = new Set();
   const seenTitles = new Set();
+  const seenLocalNoDoiTitles = new Set();
   const local = [];
   const external = [];
   const duplicates = [];
   for (const hit of localHits) {
     const { doi, title } = identityOf(hit);
-    if ((doi && seenDoi.has(doi)) || (title && seenTitles.has(title))) { duplicates.push(hit); continue; }
+    if ((doi && seenDoi.has(doi)) || (!doi && title && seenTitles.has(title))) { duplicates.push(hit); continue; }
     if (doi) seenDoi.add(doi);
-    if (title) seenTitles.add(title);
+    if (title) {
+      seenTitles.add(title);
+      if (!doi) seenLocalNoDoiTitles.add(title);
+    }
     local.push(hit);
   }
   for (const hit of externalHits) {
     const { doi, title } = identityOf(hit);
-    if ((doi && seenDoi.has(doi)) || (title && seenTitles.has(title))) { duplicates.push(hit); continue; }
+    if ((doi && seenDoi.has(doi)) || (doi && title && seenLocalNoDoiTitles.has(title)) || (!doi && title && seenTitles.has(title))) {
+      duplicates.push(hit);
+      continue;
+    }
     if (doi) seenDoi.add(doi);
     if (title) seenTitles.add(title);
     external.push(hit);
@@ -480,7 +487,7 @@ function withMergedDegradations(assessed, extraDegradations, extraDiagnostics = 
 }
 
 /** 执行一次检索；completed 只表示传输完成，充分性只读 retrieval_assessment.status。 */
-export async function runSearch({ args = {}, plan = {}, federatedSearch, routing, stateRoot, signal, callId = `bs-${randomUUID().slice(0, 8)}`, paidRuntime = null, ownerId, owner_id, localSearch, paperSession }) {
+export async function runSearch({ args = {}, plan = {}, federatedSearch, routing, stateRoot, signal, callId = `bs-${randomUUID().slice(0, 8)}`, paidRuntime = null, ownerId, owner_id, localSearch, paperSession, skipPersist = false }) {
   const requestedDoi = normalizeDoi(args.query);
   const scope = args.scope ?? 'external';
   const depth = args.depth ?? plan.depth ?? 'standard';
@@ -707,20 +714,24 @@ export async function runSearch({ args = {}, plan = {}, federatedSearch, routing
     degradations: allDegradations,
   };
   let set;
-  try {
-    const record = toToolRecord(storedPayload, callId);
-    set = await saveEvidenceSet(stateRoot, { records: [record], query: args.query, ownerId, owner_id });
-  } catch (error) {
-    const diagnostic = { provider: 'retrieval', status: 'evidence_persist_failed', reason_code: 'evidence_persist_failed', query: args.query, hit_count: results.length, relevant_count: results.length, successful: false };
-    return terminalOutput({
-      queryPlan: merged.assessment.query_plan,
-      status: 'failed',
-      reasonCode: 'evidence_persist_failed',
-      impact: 'Retrieval completed but its immutable evidence set could not be saved',
-      degradations: merged.degradations,
-      diagnostics: [...merged.diagnostics, diagnostic],
-      retryable: true,
-    });
+  if (skipPersist) {
+    set = { id: 'ephemeral', sha256: sha256(canonicalJson(results)), count: results.length };
+  } else {
+    try {
+      const record = toToolRecord(storedPayload, callId);
+      set = await saveEvidenceSet(stateRoot, { records: [record], query: args.query, ownerId, owner_id });
+    } catch (error) {
+      const diagnostic = { provider: 'retrieval', status: 'evidence_persist_failed', reason_code: 'evidence_persist_failed', query: args.query, hit_count: results.length, relevant_count: results.length, successful: false };
+      return terminalOutput({
+        queryPlan: merged.assessment.query_plan,
+        status: 'failed',
+        reasonCode: 'evidence_persist_failed',
+        impact: 'Retrieval completed but its immutable evidence set could not be saved',
+        degradations: merged.degradations,
+        diagnostics: [...merged.diagnostics, diagnostic],
+        retryable: true,
+      });
+    }
   }
   const status = transportStatus === 'completed' ? (payload.status === 'empty' ? 'empty' : 'completed') : transportStatus;
   return {

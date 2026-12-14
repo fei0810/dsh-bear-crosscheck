@@ -36,6 +36,10 @@ window.__ModuleLoader__.load({
       .bear-papers li small{display:block}.bear-papers p{font-size:13px}
       .bear-review textarea{min-height:72px}.bear-review .pending{color:var(--dsw-alias-state-warn-label,#835611)}
       body[data-ds-dark-theme] .bear-review .pending{color:var(--dsw-alias-state-warn-secondary,#f7ad31)}
+      .bear-clues{border-top:1px dashed var(--dsw-alias-border-l2,#dce4df);margin-top:12px;padding-top:10px}
+      .bear-clues ul{margin:6px 0 0;padding-left:18px}.bear-clues li{margin:4px 0}
+      .bear-badge{display:inline-block;font-size:11px;padding:1px 6px;border-radius:4px;margin-right:6px;border:1px solid var(--dsw-alias-border-l3,#b5cbc2)}
+      .bear-stack{display:flex;flex-direction:column;gap:10px}
       .bear-review :focus-visible,.bear-cfg :focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#17694d);outline-offset:2px}
       .bear-cfg{box-sizing:border-box;background:var(--dsw-alias-bg-module-platform,rgba(127,127,127,.10));color:var(--dsw-alias-label-primary,inherit);border:1px solid var(--dsw-alias-border-l3,rgba(127,127,127,.28));border-radius:10px;padding:16px;font:13px/1.6 system-ui,sans-serif;margin:8px 0}
       .bear-cfg *{box-sizing:border-box}.bear-cfg h4{margin:0 0 8px;font-size:14px;font-weight:600}
@@ -75,12 +79,17 @@ window.__ModuleLoader__.load({
       return s;
     }
     function place(ref) {
-      const paper = new URL(ref.url);
-      const rawLoc = ref.section || (!ref.page && paper.hash.slice(1));
-      const location = [ref.page && '第 ' + ref.page + ' 页', formatSectionLabel(rawLoc)].filter(Boolean).join(' · ');
-      return [ref.scope === 'abstract_only' && '仅摘要', paper.hostname, location].filter(Boolean).join(' · ');
+      try {
+        const paper = new URL(ref.url);
+        const rawLoc = ref.section || (!ref.page && paper.hash.slice(1));
+        const location = [ref.page && '第 ' + ref.page + ' 页', formatSectionLabel(rawLoc)].filter(Boolean).join(' · ');
+        return [ref.scope === 'abstract_only' && '仅摘要', paper.hostname, location].filter(Boolean).join(' · ');
+      } catch {
+        return [ref.scope === 'abstract_only' && '仅摘要', ref.page && '第 ' + ref.page + ' 页', formatSectionLabel(ref.section)].filter(Boolean).join(' · ');
+      }
     }
-    const citation = ref => '[' + place(ref) + '](<' + ref.url + '>)';
+    const escMdLabel = s => String(s || '').replace(/[\[\]\r\n\\`*_<>]/g, ' ').trim();
+    const citation = ref => '[' + escMdLabel(place(ref)) + '](<' + (safeHttpsUrl(ref.url) || ref.url) + '>)';
     function Evidence({ review, row, index, select }) {
       const item = review.items[row], ref = item?.evidence[index];
       if (!ref) return h('p', null, '暂未定位到对应的原文段落。');
@@ -118,8 +127,59 @@ window.__ModuleLoader__.load({
           verdict[item.decision] + (item.reason ? '。' + item.reason : ''), '当前稿句：' + sentence,
           ...item.evidence.map(ref => (ref.layout === 'region' ? '需对照原页核实。' : '> ' + ref.quote) + '\n\n' + citation(ref)), '');
       }
+      if (Array.isArray(review.related_clues) && review.related_clues.length) {
+        const clueTag = { seminal: '基石文献', counter: '反方线索', replication: '独立复验' };
+        notes.push('### 可能遗漏的关键文献 / 反方线索',
+          ...review.related_clues.map(c => {
+            const safeUrl = safeHttpsUrl(c.url);
+            const titleText = escMdLabel(c.title);
+            const link = safeUrl ? `[${titleText || safeUrl}](<${safeUrl}>)` : titleText;
+            return `- [${clueTag[c.kind] || '相关线索'}] ${link}${c.year ? '（' + c.year + '）' : ''}${c.note ? '：' + escMdLabel(c.note) : ''}`;
+          }), '');
+        if (review.deep_review_handoff) {
+          notes.push('提示：如需开展多轮 5 维反证压力测试或正反双侧裁决，可进一步配合 ' + review.deep_review_handoff + ' 深入核查。', '');
+        }
+      }
       const paragraph = (text + review.draft.slice(cursor)).trim();
       return { paragraph, record: '# 有据可查 · 核对记录\n\n' + paragraph + '\n\n' + notes.join('\n\n') };
+    }
+    const auditStatusLabel = {
+      verified: '已核验',
+      fabricated_doi: '疑似编造 DOI',
+      author_year_mismatch: '作者或年份不符',
+      title_mismatch: '题名不符',
+      preprint_superseded: '已有正式期刊版',
+      unverified: '待核实',
+    };
+    const safeHttpsUrl = raw => {
+      try {
+        const u = new URL(String(raw || ''));
+        return u.protocol === 'https:' && !u.username && !u.password ? u.href : '';
+      } catch { return ''; }
+    };
+    function batchAuditMarkdown(audit) {
+      const s = audit.summary || {};
+      const warnParts = [
+        audit.status === 'partial' && '部分条目因总超时未完成',
+        s.truncated_entries > 0 && `输入共 ${s.detected_total ?? (s.total + s.truncated_entries)} 条，本次仅核对前 ${s.total ?? 0} 条（${s.truncated_entries} 条超出上限未审）`,
+        s.unprocessed > 0 && `${s.unprocessed} 条未处理`,
+        s.omitted_for_size > 0 && `${s.omitted_for_size} 条因体积上限未展开明细`,
+      ].filter(Boolean);
+      const lines = [
+        '# 有据可查 · 参考文献批量核对记录',
+        `总计 ${s.total ?? audit.items?.length ?? 0} 条：已核验 ${s.verified ?? 0}，发现问题 ${s.issues ?? 0}（编造 DOI ${s.fabricated_doi ?? 0}，作者/年份/题名不符 ${s.mismatch ?? 0}，预印本已正式发表 ${s.preprint_superseded ?? 0}，待核实 ${s.unverified ?? 0}）。`,
+        ...(warnParts.length ? [`注意：${warnParts.join('；')}。`] : []),
+      ];
+      for (const [i, item] of (audit.items || []).entries()) {
+        const url = safeHttpsUrl(item.canonical?.url);
+        lines.push(`### [${i + 1}] ${escMdLabel(item.key)} · ${auditStatusLabel[item.status] || item.status}`,
+          escMdLabel(item.reason || ''),
+          url ? `核验链接：[${escMdLabel(item.canonical?.title || url)}](<${url}>)` : '');
+      }
+      if (audit.corrected_bibtex) {
+        lines.push('### 修正后的 BibTeX', '```bibtex\n' + audit.corrected_bibtex.replace(/```/g, '\\`\\`\\`') + '\n```');
+      }
+      return lines.filter(Boolean).join('\n\n');
     }
     async function save(record, reviewId) {
       const name = '有据可查-' + reviewId + '.md';
@@ -180,25 +240,75 @@ window.__ModuleLoader__.load({
         h('div', { className: 'actions' },
           review.items.length > 1 && btn('复制已核段落', () => copy(output.paragraph), { disabled: accepted !== review.items.length }),
           btn('保存核对记录', () => act(() => save(output.record, review.id)))),
+        Array.isArray(review.related_clues) && review.related_clues.length > 0 && h('section', { className: 'bear-clues', 'aria-label': '可能遗漏的关键文献与反方线索' },
+          h('strong', null, '可能遗漏的关键文献 / 反方线索'),
+          h('ul', null, review.related_clues.map((clue, idx) => {
+            const href = safeHttpsUrl(clue.url);
+            const tag = ({ seminal: '基石文献', counter: '反方线索', replication: '独立复验' })[clue.kind] || '相关线索';
+            return h('li', { key: clue.url + idx },
+              h('span', { className: 'bear-badge' }, tag),
+              href ? h('a', { href, target: '_blank', rel: 'noopener noreferrer' }, displayTitle(clue.title || href)) : displayTitle(clue.title || ''),
+              clue.year && h('small', null, '（' + clue.year + (clue.venue ? ' · ' + clue.venue : '') + '）'),
+              clue.note && h('small', null, clue.note));
+          })),
+          review.deep_review_handoff && h('small', { className: 'pending' }, '提示：已检出反方线索，如需 5 维多轮压力测试与威胁矩阵报告，可用 bear-counter / bear-review 技能进一步深挖。')),
+        h('small', { role: 'status' }, message));
+    }
+    function BatchAuditCard({ audit }) {
+      const [message, setMessage] = useState('');
+      const s = audit.summary || {};
+      const copyText = async (text, msg) => {
+        try { await navigator.clipboard.writeText(text); setMessage(msg); }
+        catch (err) { setMessage('复制失败：' + err.message); }
+      };
+      const saveBatch = async () => {
+        try { setMessage(await save(batchAuditMarkdown(audit), 'batch-' + audit.id)); }
+        catch (err) { setMessage(err.name === 'AbortError' ? '已取消保存' : '操作未完成：' + err.message); }
+      };
+      const warnParts = [
+        audit.status === 'partial' && '超时部分返回',
+        s.truncated_entries > 0 && `截断前 25 条（共 ${s.detected_total ?? (s.total + s.truncated_entries)} 条，${s.truncated_entries} 条未审）`,
+        s.unprocessed > 0 && `${s.unprocessed} 条未处理`,
+        s.omitted_for_size > 0 && `${s.omitted_for_size} 条折叠`,
+      ].filter(Boolean);
+      return h('article', { className: 'bear-review', 'aria-label': '参考文献批量核对' }, h('style', null, css),
+        h('h3', null, '参考文献批量核对（' + (audit.source_format || 'auto') + '）'),
+        h('small', null, `共 ${s.total ?? 0} 条 · 已核验 ${s.verified ?? 0} · 问题 ${s.issues ?? 0}` + (warnParts.length ? ` · ${warnParts.join(' · ')}` : '')),
+        (audit.items || []).map((item, i) => {
+          const href = safeHttpsUrl(item.canonical?.url);
+          return h('section', { key: item.key + i, className: 'sentence' },
+            h('span', { className: 'bear-badge' }, auditStatusLabel[item.status] || item.status),
+            h('strong', null, item.key),
+            item.reason && h('p', null, item.reason),
+            (href || item.corrected_bibtex) && h('div', { className: 'actions' },
+              href && h('a', { href, target: '_blank', rel: 'noopener noreferrer' }, displayTitle(item.canonical?.title || '查看官方记录')),
+              item.corrected_bibtex && btn('复制单条 BibTeX', () => copyText(item.corrected_bibtex, '已复制 BibTeX'))));
+        }),
+        h('div', { className: 'actions' },
+          audit.corrected_bibtex && btn('复制全部修正 BibTeX', () => copyText(audit.corrected_bibtex, '已复制全部 BibTeX')),
+          btn('保存批量核对记录', saveBatch)),
         h('small', { role: 'status' }, message));
     }
     // DSH normalizes direct calls and nested PTC calls into the same chat
     // tree. Trust the tool named on the result, never JSON from a wrapper.
     const turnKey = 'crosscheck-review';
     function turnEvidence(turn) {
-      let previous = [], value = { papers: [], review: null };
+      let previous = [], value = { papers: [], review: null, reviews: [] };
       return snapshot => {
         const roots = snapshot.locations.getTurn(turn).map(key => snapshot.nodes.get(key))
           .filter(node => node?.kind === 'tool-call').map(node => node.data.root);
         if (roots.length === previous.length && roots.every((root, index) => root === previous[index])) return value;
         previous = roots;
         const papers = new Map();
-        let review = null;
+        const reviewsByDraft = new Map();
         function visit(block) {
           if (block?.kind === 'tool-result' && !block.isError && ['bear_search', 'bear_review'].includes(block.name)) {
             let payload;
             try { payload = JSON.parse(block.content.find(part => part.type === 'text').text); } catch { /* no usable result */ }
-            if (block.name === 'bear_review' && payload?.ok && payload.format === 'crosscheck.review.v1') review = payload;
+            if (block.name === 'bear_review' && payload?.ok && (payload.format === 'crosscheck.review.v1' || payload.format === 'crosscheck.batch_audit.v1')) {
+              const groupKey = payload.format + ':' + (payload.draft_key || payload.draft || payload.id || reviewsByDraft.size);
+              reviewsByDraft.set(groupKey, payload);
+            }
             if (block.name === 'bear_search' && Array.isArray(payload?.results)) {
               for (const hit of payload.results) {
                 if (!hit?.title || hit.citable === false || SUPP_TITLE_RE.test(hit.title.trim())) continue;
@@ -214,8 +324,9 @@ window.__ModuleLoader__.load({
           for (const child of block?.subCalls ?? []) visit(child);
         }
         roots.forEach(visit);
+        const reviews = [...reviewsByDraft.values()];
         const rankPaper = p => (p.scope === 'metadata_only' && !p.venue ? 2 : p.studyType === 'protocol' ? 1 : (p.scope === 'abstract' || p.scope === 'fulltext') ? 0 : 1);
-        value = { papers: [...papers.values()].sort((a, b) => rankPaper(a) - rankPaper(b)).slice(0, 12), review };
+        value = { papers: [...papers.values()].sort((a, b) => rankPaper(a) - rankPaper(b)).slice(0, 12), review: reviews[reviews.length - 1] ?? null, reviews };
         return value;
       };
     }
@@ -279,7 +390,7 @@ window.__ModuleLoader__.load({
       const sm = r.bohr || {};
       const tier = draft.tier ?? r.tier ?? 'keyless';
       const depth = draft.depth ?? r.depth ?? 'standard';
-      const smMode = draft.mode ?? sm.mode ?? 'mid';
+      const smMode = draft.mode ?? sm.mode ?? 'auto';
       const smPolicy = draft.policy ?? sm.policy ?? 'gap_or_deep';
       const smPref = draft.preference ?? sm.preference ?? 'auto';
       const smPay = draft.payment_source ?? sm.payment_source ?? 'auto';
@@ -362,9 +473,10 @@ window.__ModuleLoader__.load({
         secretRow('BEAR_BOHRIUM_ACCESS_KEY', '玻尔 AccessKey（推荐，填入后自动开启进阶检索）', '粘贴玻尔 AccessKey；留空则保留当前已存密钥'),
         h('div', { className: 'grid' },
           selectField('玻尔 CLI 检索规格', smMode, v => setField('mode', v), [
+            ['auto', '自动（推荐：日常轻量、深度升均衡）'],
             ['ultra_low', '极速（最快，省额度）'],
             ['low', '轻量（较快）'],
-            ['mid', '均衡（推荐）'],
+            ['mid', '均衡'],
             ['high', '深度（覆盖最广，耗时较长）'],
           ]),
           selectField('玻尔 CLI 调用时机', smPolicy, v => setField('policy', v), [
@@ -401,8 +513,28 @@ window.__ModuleLoader__.load({
     }
     function Tail({ turn, open, sessionId, useChat }) {
       const select = React.useMemo(() => turnEvidence(turn.turn), [turn.turn]);
-      const { review, papers } = useChat(select);
-      if (review) return h(Sheet, { key: review.id, review, open, sessionId });
+      const { reviews, review, papers } = useChat(select);
+      const [exportMsg, setExportMsg] = useState('');
+      const list = Array.isArray(reviews) && reviews.length ? reviews : (review ? [review] : []);
+      if (list.length) {
+        const exportAll = async () => {
+          const joined = list.map(r => {
+            if (r.format === 'crosscheck.batch_audit.v1') return batchAuditMarkdown(r);
+            let stored = {};
+            try { stored = JSON.parse(sessionStorage.getItem('bear-review/' + sessionId + '/' + r.id)) || {}; } catch {}
+            return reviewMarkdown(r, stored).record;
+          }).join('\n\n---\n\n');
+          try { setExportMsg(await save(joined, 'turn-' + list[0].id)); }
+          catch (err) { setExportMsg(err?.name === 'AbortError' ? '已取消保存' : '导出失败：' + (err?.message || String(err))); }
+        };
+        return h('div', { className: 'bear-stack' },
+          list.map(item => item.format === 'crosscheck.batch_audit.v1'
+            ? h(BatchAuditCard, { key: item.id, audit: item })
+            : h(Sheet, { key: item.id, review: item, open, sessionId })),
+          list.length > 1 && h('div', { className: 'actions' },
+            btn('导出本轮全部核对记录（' + list.length + ' 组）', exportAll),
+            exportMsg && h('small', { role: 'status' }, exportMsg)));
+      }
       return papers?.length ? h(Papers, { papers }) : null;
     }
     return { inject: ['slots', 'sidebarRightTabs', 'sidebarRight'], apply(ctx) {

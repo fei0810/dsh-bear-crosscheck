@@ -72,9 +72,12 @@ export function apply(ctx, rawConfig) {
     signal: exec.signal,
   }), presentRead);
 
-  register(TOOL_CONTRACTS.bear_review, (args, exec) => runtime.review(args, {
+  register(TOOL_CONTRACTS.bear_review, async (args, exec) => runtime.review(args, {
     ownerId: exec.agent?.id ?? 'default',
+    callId: String(exec.callId ?? ''),
+    agent: exec.agent,
     sessionMessages: exec.agent?.session?.deriveMessages?.() ?? [],
+    signal: exec.signal,
   }));
 }
 

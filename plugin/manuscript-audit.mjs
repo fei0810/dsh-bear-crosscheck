@@ -1,0 +1,798 @@
+/**
+ * @fileoverview 整篇草稿（Markdown / LaTeX / BibTeX）引用批量真伪核验与 BibTeX 修复。
+ *
+ * 零宿主依赖、零新增第三方包；严禁将未发表正文送往外部检索，
+ * 严禁把无命中等价于编造 DOI，并严格限制返回字节以适配 DSH / MCP 载荷上限。
+ */
+import { createHash } from 'node:crypto';
+
+const ARXIV_RE = /(?:arXiv:\s*|https?:\/\/arxiv\.org\/(?:abs|pdf)\/)(\d{4}\.\d{4,5})(?:v\d+)?/ig;
+const PMID_RE = /\bPMID\s*[:#]?\s*(\d{5,10})\b/ig;
+const YEAR_RE = /\b((?:19|20)\d{2})\b/;
+const SYNTHETIC_DOI_RE = /^10\.0\d{3}\//;
+const VALID_DOI_RE = /^10\.\d{4,9}\/\S+$/i;
+const PREPRINT_DOI_RE = /^(?:10\.1101\/|10\.48550\/arxiv\.)/i;
+const PREPRINT_VENUE_RE = /\b(?:arxiv|biorxiv|medrxiv)\b/i;
+const MAX_BATCH_ENTRIES = 25;
+
+const digest = v => createHash('sha256').update(JSON.stringify(v)).digest('hex').slice(0, 16);
+const cleanText = s => String(s ?? '').replace(/\s+/g, ' ').trim();
+const stripOuterBraces = s => cleanText(s).replace(/^[{}]+|[{}]+$/g, '');
+
+export const stripArxivVersion = raw => String(raw ?? '').trim().replace(/v\d+$/i, '').toLowerCase();
+
+function balancePair(str, openCh, closeCh) {
+  let s = str;
+  while (s.endsWith(closeCh)) {
+    let opens = 0;
+    let closes = 0;
+    for (const ch of s) {
+      if (ch === openCh) opens++;
+      else if (ch === closeCh) closes++;
+    }
+    if (closes > opens) s = s.slice(0, -1).replace(/[`"'.。,;:\]]+$/, '');
+    else break;
+  }
+  return s;
+}
+
+function trimBalancedDoi(raw) {
+  let s = cleanText(raw)
+    .replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, '')
+    .replace(/^doi:\s*/i, '')
+    .replace(/^[`"'<(\[]+/, '')
+    .replace(/[\\{\u3000-\u303f\uff00-\uffef\u4e00-\u9fff].*$/, '')
+    .replace(/[`"'.。,;:\]]+$/, '');
+  s = balancePair(s, '(', ')');
+  s = balancePair(s, '<', '>');
+  return s;
+}
+
+function extractDoisFromText(text) {
+  const out = [];
+  const seen = new Set();
+  const push = raw => {
+    const doi = trimBalancedDoi(raw);
+    if (!doi || !/^10\./.test(doi) || seen.has(doi.toLowerCase())) return;
+    seen.add(doi.toLowerCase());
+    out.push(doi);
+  };
+  const stopCls = `\\s\`"'\\]}\\\\{\\u3000-\\u303f\\uff00-\\uffef\\u4e00-\\u9fff`;
+  for (const m of String(text ?? '').matchAll(new RegExp(`(?:https?:\\/\\/(?:dx\\.)?doi\\.org\\/|doi:\\s*)(10\\.[^${stopCls}]+)`, 'gi'))) push(m[1]);
+  for (const m of String(text ?? '').matchAll(new RegExp(`\\b(10\\.\\d{4,9}\\/[^${stopCls}]+)`, 'gi'))) push(m[1]);
+  return out;
+}
+
+function normWord(w) {
+  return String(w ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '');
+}
+
+export function surnameTokens(raw) {
+  const cleaned = cleanText(String(raw ?? '').replace(/[{}]/g, ''));
+  if (!cleaned) return [];
+  const parts = cleaned.split(/\s+and\s+|;/i).map(s => s.trim()).filter(Boolean);
+  const out = new Set();
+  for (const rawPart of parts) {
+    const part = rawPart.replace(/\s*,?\s*\bet\.?\s*al\.?\s*$/i, '').replace(/[.,]+$/, '').trim();
+    if (!part || /^(?:et\.?\s*al\.?|others)$/i.test(part)) continue;
+    if (part.includes(',')) {
+      const firstSeg = part.split(',')[0].trim();
+      for (const tok of firstSeg.split(/\s+/)) {
+        const s = normWord(tok);
+        if (s.length >= 2) out.add(s);
+      }
+      continue;
+    }
+    const words = part.replace(/[.,]+$/, '').split(/\s+/).filter(Boolean);
+    if (!words.length) continue;
+    const last = normWord(words[words.length - 1]);
+    if (last.length >= 2) out.add(last);
+  }
+  return [...out];
+}
+
+export function titleTokens(title) {
+  const words = cleanText(String(title ?? '').replace(/[{}]/g, ''))
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .match(/[a-z0-9]{2,}|[\u3400-\u9fff]{1,}/g) ?? [];
+  const stop = new Set(['the', 'and', 'for', 'with', 'from', 'that', 'this', 'into', 'using', 'based', 'study']);
+  return words.filter(w => !stop.has(w));
+}
+
+export function titleOverlap(claimed, actual) {
+  const a = titleTokens(claimed);
+  const b = new Set(titleTokens(actual));
+  if (!a.length || !b.size) return 1;
+  const hit = a.filter(w => b.has(w)).length;
+  return hit / Math.min(a.length, b.size);
+}
+
+function stripLatexComments(input) {
+  const src = String(input ?? '');
+  let out = '';
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (ch === '\\') {
+      out += src.slice(i, i + 2);
+      i++;
+      continue;
+    }
+    if (ch === '%') {
+      const before = out.slice(out.lastIndexOf('\n') + 1);
+      if (/https?:\/\/[^\s{}\\"'<>]*$/.test(before) && /^[0-9a-f]{2}/i.test(src.slice(i + 1, i + 3))) {
+        out += ch;
+        continue;
+      }
+      while (i + 1 < src.length && src[i + 1] !== '\n' && src[i + 1] !== '\r') i++;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+const LATEX_FORMAT_RE = /\\(?:(?:[a-z]*cite[a-z]*|bibitem|footnote|documentclass|usepackage)\b|begin\{(?:document|thebibliography)\})/m;
+
+export function detectManuscriptFormat(text, hint = 'auto') {
+  if (hint && hint !== 'auto' && ['markdown', 'latex', 'bibtex'].includes(hint)) return hint;
+  const raw = String(text ?? '');
+  const cleaned = stripLatexComments(raw);
+  if (/^\s*@[a-zA-Z]+\s*\{\s*[^,\s{}]+,/m.test(cleaned)) return 'bibtex';
+  if (LATEX_FORMAT_RE.test(cleaned)) return 'latex';
+  if (/@[a-zA-Z]+\s*\{\s*[^,\s{}]+,/m.test(cleaned)) return 'bibtex';
+  if (LATEX_FORMAT_RE.test(raw)) return 'latex';
+  return 'markdown';
+}
+
+function readBalanced(src, start) {
+  const open = src[start];
+  const close = open === '{' ? '}' : '"';
+  let depth = open === '{' ? 1 : 0;
+  let i = start + 1;
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === '\\') { i += 2; continue; }
+    if (open === '{') {
+      if (ch === '{') depth++;
+      else if (ch === '}') {
+        depth--;
+        if (depth === 0) return { value: src.slice(start + 1, i), end: i + 1 };
+      }
+    } else if (ch === close) {
+      return { value: src.slice(start + 1, i), end: i + 1 };
+    }
+    i++;
+  }
+  return { value: src.slice(start + 1), end: src.length };
+}
+
+function scanBibtexEntryEnd(text, bodyStart) {
+  let depth = 1;
+  let inQuote = false;
+  let i = bodyStart;
+  while (i < text.length && depth > 0) {
+    const ch = text[i];
+    if (ch === '\\') { i += 2; continue; }
+    if (ch === '"' && depth === 1) inQuote = !inQuote;
+    else if (!inQuote) {
+      if (ch === '{') depth++;
+      else if (ch === '}') depth--;
+    }
+    i++;
+  }
+  return i;
+}
+
+function parseBibtexEntries(text) {
+  const entries = [];
+  let totalDetected = 0;
+  const headRe = /@([a-zA-Z]+)\s*\{\s*([^,\s{}]+)\s*,/g;
+  let m;
+  while ((m = headRe.exec(text))) {
+    const entryType = m[1].toLowerCase();
+    const key = m[2].trim();
+    if (['comment', 'preamble', 'string'].includes(entryType)) continue;
+    const blockStart = m.index + m[0].length;
+    const pos = scanBibtexEntryEnd(text, blockStart);
+    headRe.lastIndex = pos;
+    totalDetected++;
+    if (entries.length >= MAX_BATCH_ENTRIES) continue;
+
+    const body = text.slice(blockStart, Math.max(blockStart, pos - 1));
+    const fields = {};
+    let idx = 0;
+    while (idx < body.length) {
+      while (idx < body.length && /[\s,]/.test(body[idx])) idx++;
+      const fm = /^([a-zA-Z0-9_-]+)\s*=\s*/.exec(body.slice(idx));
+      if (!fm) { idx++; continue; }
+      const fname = fm[1].toLowerCase();
+      idx += fm[0].length;
+      let val = '';
+      if (body[idx] === '{' || body[idx] === '"') {
+        const res = readBalanced(body, idx);
+        val = res.value;
+        idx = res.end;
+      } else {
+        const bare = /^[^,\r\n}]+/.exec(body.slice(idx));
+        val = bare ? bare[0] : '';
+        idx += val.length;
+      }
+      fields[fname] = cleanText(val);
+    }
+    const doi = fields.doi ? trimBalancedDoi(fields.doi) : '';
+    const arxivAll = [...String(fields.eprint || fields.url || '').matchAll(ARXIV_RE)];
+    const arxiv = arxivAll[0]?.[1]
+      || (/arxiv/i.test(fields.archiveprefix || '') && fields.eprint ? stripArxivVersion(fields.eprint) : '');
+    const pmid = fields.pmid ? cleanText(fields.pmid).replace(/\D+/g, '') : ([...String(fields.note || '').matchAll(PMID_RE)][0]?.[1] || '');
+    const yearMatch = YEAR_RE.exec(fields.year || '');
+    entries.push({
+      key,
+      raw: cleanText(text.slice(m.index, pos)).slice(0, 280),
+      format: 'bibtex',
+      entryType,
+      title: fields.title || '',
+      author: fields.author || '',
+      year: yearMatch ? Number(yearMatch[1]) : null,
+      doi,
+      arxiv: stripArxivVersion(arxiv),
+      pmid,
+      venue: fields.journal || fields.booktitle || '',
+      extraFields: {
+        ...(fields.pages ? { pages: fields.pages } : {}),
+        ...(fields.volume ? { volume: fields.volume } : {}),
+        ...(fields.number ? { number: fields.number } : {}),
+        ...(fields.publisher ? { publisher: fields.publisher } : {}),
+      },
+    });
+  }
+  return { entries, totalDetected };
+}
+
+function extractExplicitAuthor(line) {
+  const stripped = cleanText(line)
+    .replace(/^\\bibitem(?:\[[^\]]*\])?\{[^}]+\}\s*/, '')
+    .replace(/^(?:\[\d+\]|\d+[.)]\s+|[-*]\s+)/, '');
+  const m = /^([A-Z][A-Za-z'-]{1,24}(?:\s+(?:[A-Z]\.?|[a-z]{1,3})){0,2}(?:\s+et\.?\s*al\.?|,\s*[A-Z]\.?(?:\s*[A-Z]\.?)*|\s+and\s+[A-Z][A-Za-z'-]+))\s*[.,(]/.exec(stripped);
+  return m ? cleanText(m[1]).slice(0, 80) : '';
+}
+
+function extractInlineHints(line, { allowInferredTitle = false } = {}) {
+  const dois = extractDoisFromText(line);
+  const arxivs = [...String(line ?? '').matchAll(ARXIV_RE)].map(m => stripArxivVersion(m[1])).filter(Boolean);
+  const pmids = [...String(line ?? '').matchAll(PMID_RE)].map(m => m[1]).filter(Boolean);
+  const yearMatch = YEAR_RE.exec(line);
+  const year = yearMatch ? Number(yearMatch[1]) : null;
+  const author = extractExplicitAuthor(line);
+  const quoted = /["“「《]([^"”」》]{10,220})["”」》]/.exec(line)?.[1] || '';
+  let title = quoted;
+  if (!title && allowInferredTitle && (dois.length || arxivs.length || pmids.length || (author && year))) {
+    const segs = cleanText(line)
+      .replace(/^\\bibitem(?:\[[^\]]*\])?\{[^}]+\}\s*/, '')
+      .replace(/^(?:\[\d+\]|\d+[.)]\s+|[-*]\s+)/, '')
+      .split(/\.\s+(?=[A-Z])/)
+      .map(s => s.replace(/https?:\/\/\S+|doi:\s*\S+/gi, '').trim())
+      .filter(s => s.length >= 16 && !/^\d{4}\b/.test(s));
+    title = segs.find(s => !/^[A-Z][a-z-]+\s*(?:,|et al|and)\b/.test(s)) || segs[1] || '';
+  }
+  return { dois, arxivs, pmids, year, author, title: cleanText(title).slice(0, 220) };
+}
+
+export function parseManuscriptCitations(text, format = 'auto', { withMeta = false } = {}) {
+  const src = String(text ?? '');
+  const detected = detectManuscriptFormat(src, format);
+  if (detected === 'bibtex') {
+    const { entries, totalDetected } = parseBibtexEntries(src);
+    return withMeta ? { entries, totalDetected, format: detected } : entries;
+  }
+
+  const entries = [];
+  const seen = new Set();
+  let totalDetected = 0;
+  const pushUnique = item => {
+    const dedup = item.doi?.toLowerCase()
+      || (item.arxiv ? `arxiv:${item.arxiv}` : '')
+      || (item.pmid ? `pmid:${item.pmid}` : '')
+      || (item.unresolvedCiteKey ? `citekey:${item.key}` : '')
+      || (item.unresolvedNoId ? `noid:${item.key}:${item.raw}` : '')
+      || item.key
+      || item.raw;
+    if (!dedup || seen.has(dedup)) return;
+    seen.add(dedup);
+    totalDetected++;
+    if (entries.length < MAX_BATCH_ENTRIES) entries.push(item);
+  };
+
+function stripLatexPrivateCmds(input, { collectCites = null } = {}) {
+  const src = stripLatexComments(input);
+  const cmdRe = /\\([a-z]*cite[a-z]*|footnote)\b/gi;
+  let out = '';
+  let last = 0;
+  let m;
+  while ((m = cmdRe.exec(src))) {
+    if (m.index < last) continue;
+    let pos = m.index + m[0].length;
+    while (pos < src.length && /[\s*]/.test(src[pos])) pos++;
+    while (pos < src.length && src[pos] === '[') {
+      let j = pos + 1;
+      while (j < src.length && src[j] !== ']') { j += src[j] === '\\' ? 2 : 1; }
+      if (j >= src.length) break;
+      pos = j + 1;
+      while (pos < src.length && /\s/.test(src[pos])) pos++;
+    }
+    if (src[pos] !== '{') continue;
+    const balanced = readBalanced(src, pos);
+    out += `${src.slice(last, m.index)} `;
+    if (collectCites && /cite/i.test(m[1])) collectCites.push(balanced.value);
+    last = balanced.end;
+    cmdRe.lastIndex = Math.max(cmdRe.lastIndex, last);
+  }
+  out += src.slice(last);
+  return out;
+}
+
+  if (detected === 'latex') {
+    const texSrc = stripLatexComments(src);
+    const definedKeys = new Set();
+    const bibItemRe = /\\bibitem(?:\[[^\]]*\])?\{([^}]+)\}([\s\S]*?)(?=\\bibitem|\\end\{thebibliography\}|$)/g;
+    for (const m of texSrc.matchAll(bibItemRe)) {
+      const key = m[1].trim();
+      definedKeys.add(key);
+      const raw = cleanText(stripLatexPrivateCmds(m[2]));
+      const hints = extractInlineHints(raw, { allowInferredTitle: true });
+      const ids = [
+        ...hints.dois.map(d => ({ doi: d, arxiv: '', pmid: '' })),
+        ...hints.arxivs.map(a => ({ doi: '', arxiv: a, pmid: '' })),
+        ...hints.pmids.map(p => ({ doi: '', arxiv: '', pmid: p })),
+      ];
+      if (ids.length) {
+        for (const [i, idObj] of ids.entries()) {
+          pushUnique({ key: i === 0 ? key : `${key}_${i + 1}`, raw: raw.slice(0, 280), format: 'latex', entryType: 'article', venue: '', year: hints.year, author: hints.author, title: hints.title, ...idObj });
+        }
+      } else {
+        pushUnique({ key, raw: raw.slice(0, 280), format: 'latex', entryType: 'article', venue: '', doi: '', arxiv: '', pmid: '', year: hints.year, author: hints.author, title: hints.title });
+      }
+    }
+    const strippedForInline = stripLatexPrivateCmds(texSrc.replace(bibItemRe, ' '));
+    const inlineHints = extractInlineHints(strippedForInline, { allowInferredTitle: false });
+    let texInlineIdx = 0;
+    for (const d of inlineHints.dois) pushUnique({ key: `tex_${++texInlineIdx}`, raw: d, format: 'latex', entryType: 'article', venue: '', doi: d, arxiv: '', pmid: '', year: null, author: '', title: '' });
+    for (const a of inlineHints.arxivs) pushUnique({ key: `tex_${++texInlineIdx}`, raw: `arXiv:${a}`, format: 'latex', entryType: 'article', venue: '', doi: '', arxiv: a, pmid: '', year: null, author: '', title: '' });
+    for (const p of inlineHints.pmids) pushUnique({ key: `tex_${++texInlineIdx}`, raw: `PMID:${p}`, format: 'latex', entryType: 'article', venue: '', doi: '', arxiv: '', pmid: p, year: null, author: '', title: '' });
+
+    const citeGroups = [];
+    stripLatexPrivateCmds(texSrc, { collectCites: citeGroups });
+    for (const group of citeGroups) {
+      for (const key of group.split(',').map(s => s.trim()).filter(Boolean)) {
+        if (definedKeys.has(key)) continue;
+        pushUnique({ key, raw: `\\cite{${key}}`, format: 'latex', entryType: 'article', doi: '', arxiv: '', pmid: '', year: null, author: '', title: '', venue: '', unresolvedCiteKey: true });
+      }
+    }
+    return withMeta ? { entries, totalDetected, format: detected } : entries;
+  }
+
+  const lines = src.split(/\r?\n+/).map(l => cleanText(l)).filter(Boolean);
+  for (const [idx, line] of lines.entries()) {
+    const isRefLine = /^(?:\[\d+\]|\d+[.)]\s+)/.test(line);
+    const hints = extractInlineHints(line, { allowInferredTitle: isRefLine });
+    const base = { format: 'markdown', entryType: 'article', venue: '', year: hints.year, author: hints.author, title: hints.title };
+    const hasExplicitId = hints.dois.length || hints.arxivs.length || hints.pmids.length;
+    if (hasExplicitId) {
+      let multi = 0;
+      for (const d of hints.dois) pushUnique({ ...base, key: `ref_${idx + 1}${++multi > 1 ? `_${multi}` : ''}`, raw: line.slice(0, 280), doi: d, arxiv: '', pmid: '' });
+      for (const a of hints.arxivs) pushUnique({ ...base, key: `ref_${idx + 1}${++multi > 1 ? `_${multi}` : ''}`, raw: line.slice(0, 280), doi: '', arxiv: a, pmid: '' });
+      for (const p of hints.pmids) pushUnique({ ...base, key: `ref_${idx + 1}${++multi > 1 ? `_${multi}` : ''}`, raw: line.slice(0, 280), doi: '', arxiv: '', pmid: p });
+    } else if (isRefLine && hints.author && hints.year) {
+      // 隐私红线：纯 Markdown 中无 DOI/arXiv/PMID 的行，只做本地待核实占位，绝不把正文作为题名外发外部检索。
+      pushUnique({ ...base, title: '', key: `ref_${idx + 1}`, raw: line.slice(0, 120), doi: '', arxiv: '', pmid: '', unresolvedNoId: true });
+    }
+  }
+  return withMeta ? { entries, totalDetected, format: detected } : entries;
+}
+
+function escapeBibVal(v) {
+  const s = cleanText(v);
+  let bal = 0;
+  for (const ch of s) {
+    if (ch === '{') bal++;
+    else if (ch === '}') { bal--; if (bal < 0) return s.replace(/[{}]/g, ''); }
+  }
+  return bal === 0 ? s : s.replace(/[{}]/g, '');
+}
+
+export function formatBibtexEntry(entry, canonical = null, usedKeys = null) {
+  const src = canonical ?? entry ?? {};
+  const preserveFallback = canonical && canonical.preprint_upgraded ? false : true;
+  const authors = Array.isArray(src.authors) ? src.authors.join(' and ') : cleanText(src.author || (preserveFallback ? entry?.author : '') || '');
+  const year = src.year ?? (preserveFallback ? entry?.year : null) ?? '';
+  const rawTitle = (canonical && entry?.title && !/[{}]/.test(canonical.title))
+    ? (titleOverlap(entry.title, canonical.title) >= 0.9 ? entry.title : canonical.title)
+    : (src.title || entry?.title || '');
+  const title = escapeBibVal(rawTitle);
+  const venue = escapeBibVal(src.venue || src.journal || (preserveFallback ? entry?.venue : '') || '');
+  const doi = trimBalancedDoi(src.published_doi || src.doi || entry?.doi || '');
+  const firstAuthor = surnameTokens(authors)[0] || 'ref';
+  let key = (entry?.key && !/^(?:ref|tex)_\d+(?:_\d+)?$/.test(entry.key) ? entry.key : `${firstAuthor}${year || ''}`).replace(/[^a-zA-Z0-9_:-]/g, '') || 'ref';
+  if (usedKeys) {
+    let uniq = key;
+    let seq = 1;
+    while (usedKeys.has(uniq)) uniq = `${key}_${++seq}`;
+    usedKeys.add(uniq);
+    key = uniq;
+  }
+  const type = canonical?.published_doi || canonical?.publication_status === 'peer_reviewed'
+    ? 'article'
+    : (entry?.entryType || 'article');
+  const lines = [`@${type}{${key},`];
+  if (title) lines.push(`  title = {${title}},`);
+  if (authors) lines.push(`  author = {${escapeBibVal(authors)}},`);
+  if (venue) lines.push(`  ${type === 'inproceedings' ? 'booktitle' : 'journal'} = {${venue}},`);
+  if (year) lines.push(`  year = {${year}},`);
+  if (entry?.extraFields?.volume) lines.push(`  volume = {${escapeBibVal(entry.extraFields.volume)}},`);
+  if (entry?.extraFields?.number) lines.push(`  number = {${escapeBibVal(entry.extraFields.number)}},`);
+  if (entry?.extraFields?.pages) lines.push(`  pages = {${escapeBibVal(entry.extraFields.pages)}},`);
+  if (entry?.extraFields?.publisher) lines.push(`  publisher = {${escapeBibVal(entry.extraFields.publisher)}},`);
+  if (doi) lines.push(`  doi = {${doi}},`);
+  if (!doi && entry?.arxiv) lines.push(`  eprint = {${entry.arxiv}},`, '  archivePrefix = {arXiv},');
+  lines.push('}');
+  return lines.join('\n');
+}
+
+function inferPublishedVersion(entry, hit) {
+  const hitDoi = trimBalancedDoi(hit.doi ?? hit.identifiers?.doi ?? '');
+  const hitDoiLower = hitDoi.toLowerCase();
+  const explicitPubDoi = trimBalancedDoi(hit.published_doi || '');
+  const relVersions = Array.isArray(hit.structured_fields?.related_versions) ? hit.structured_fields.related_versions : [];
+  const relPub = relVersions.find(v => /is-preprint-of/i.test(String(v?.kind || '')) && v?.doi && !PREPRINT_DOI_RE.test(v.doi));
+  const publishedDoi = explicitPubDoi || trimBalancedDoi(relPub?.doi || '');
+  const isPeerReviewed = hit.publication_status === 'peer_reviewed'
+    || Boolean(publishedDoi)
+    || (hit.structured_fields?.is_preprint !== true && Boolean(hitDoi) && !PREPRINT_DOI_RE.test(hitDoiLower) && Boolean(hit.venue) && !PREPRINT_VENUE_RE.test(String(hit.venue)));
+  const finalPubDoi = publishedDoi || (isPeerReviewed && hitDoi && !PREPRINT_DOI_RE.test(hitDoiLower) ? hitDoi : '');
+  const venueFromRel = Boolean(relPub?.doi) && !explicitPubDoi && (PREPRINT_VENUE_RE.test(String(hit.venue || '')) || PREPRINT_DOI_RE.test(hitDoiLower) || hit.structured_fields?.is_preprint === true);
+  return { isPeerReviewed, publishedDoi: finalPubDoi, clearPreprintMeta: venueFromRel };
+}
+
+function hitMatchesEntry(entry, hit, pubInfo) {
+  const wantDoi = trimBalancedDoi(entry.doi || '').toLowerCase();
+  const hitDoi = trimBalancedDoi(hit.doi ?? hit.identifiers?.doi ?? '').toLowerCase();
+  const wantArxiv = stripArxivVersion(entry.arxiv);
+  const hitArxiv = stripArxivVersion(hit.identifiers?.arxiv);
+  const relVersions = Array.isArray(hit.structured_fields?.related_versions) ? hit.structured_fields.related_versions : [];
+  const claimedSurnames = surnameTokens(entry.author);
+  const actualSurnames = new Set((hit.authors ?? []).flatMap(a => surnameTokens(a)));
+  const authorOk = claimedSurnames.length === 0 || actualSurnames.size === 0 || claimedSurnames.some(s => actualSurnames.has(s));
+
+  if (wantDoi) {
+    const linkedPreprint = String(hit.preprint_doi || '').toLowerCase() === wantDoi
+      || (PREPRINT_DOI_RE.test(wantDoi) && relVersions.some(v => /^has-preprint$/i.test(String(v?.kind || '').trim()) && trimBalancedDoi(v?.doi || '').toLowerCase() === wantDoi));
+    if (hitDoi !== wantDoi && !linkedPreprint) return false;
+  }
+  if (wantArxiv) {
+    const linkedArxiv = !wantDoi && pubInfo.isPeerReviewed && pubInfo.publishedDoi
+      && relVersions.some(v => /^has-preprint$/i.test(String(v?.kind || '').trim()) && stripArxivVersion(v?.arxiv || v?.id || '') === wantArxiv);
+    if (hitArxiv !== wantArxiv && !linkedArxiv) return false;
+  }
+  if (entry.pmid) {
+    const hitPmid = String(hit.identifiers?.pmid || '').trim();
+    if (hitPmid) {
+      if (hitPmid !== String(entry.pmid)) return false;
+    } else if (!wantDoi && !wantArxiv) {
+      return false;
+    }
+  }
+
+  if (!wantDoi && !wantArxiv && !entry.pmid) {
+    if (claimedSurnames.length > 0 && actualSurnames.size > 0 && !authorOk) return false;
+    if (entry.title && hit.title && titleTokens(entry.title).length >= 3 && titleOverlap(entry.title, hit.title) < 0.55) return false;
+  }
+  return true;
+}
+
+function classifyAuditEntry(entry, lookupResult) {
+  if (entry.unresolvedCiteKey) {
+    return {
+      status: 'unverified',
+      reason: `文内引用键 ${entry.key} 缺少对应的 \\bibitem 或 BibTeX 定义，未向外部发送正文检索。`,
+      canonical: null,
+    };
+  }
+  if (entry.unresolvedNoId) {
+    return {
+      status: 'unverified',
+      reason: '缺少 DOI / arXiv / PMID，为保护未发表正文未向外部检索，请补充标识符或使用 BibTeX。',
+      canonical: null,
+    };
+  }
+  const badSyntaxDoi = Boolean(entry.doi) && (!VALID_DOI_RE.test(entry.doi) || SYNTHETIC_DOI_RE.test(entry.doi));
+  if (badSyntaxDoi) {
+    return { status: 'fabricated_doi', reason: `DOI 格式非法或为占位合成 DOI：${entry.doi}`, canonical: null };
+  }
+  if (lookupResult?.transportError) {
+    return { status: 'unverified', reason: '检索服务暂时不可用，未能核验此条引用。', canonical: null };
+  }
+  const rawHit = lookupResult?.hit ?? null;
+  const pubInfo = rawHit ? inferPublishedVersion(entry, rawHit) : { isPeerReviewed: false, publishedDoi: '', clearPreprintMeta: false };
+  const hit = rawHit && hitMatchesEntry(entry, rawHit, pubInfo) ? rawHit : null;
+  if (!hit) {
+    if (entry.doi && lookupResult?.authoritativeMiss) {
+      return { status: 'fabricated_doi', reason: `DOI 登记句柄库确认不存在：${entry.doi}`, canonical: null };
+    }
+    return {
+      status: 'unverified',
+      reason: entry.doi
+        ? `未在已启用来源查到 DOI ${entry.doi}，尚未确认不存在，请人工打开官方链接复核。`
+        : '公开学术库暂未检索到精确匹配记录，请补充 DOI 或核对题名作者。',
+      canonical: null,
+    };
+  }
+
+  const entryDoiLower = trimBalancedDoi(entry.doi || '').toLowerCase();
+  const isEntryPreprint = Boolean(entry.arxiv) || PREPRINT_DOI_RE.test(entryDoiLower);
+  if (isEntryPreprint && pubInfo.isPeerReviewed && pubInfo.publishedDoi && pubInfo.publishedDoi.toLowerCase() !== entryDoiLower) {
+    const cleanHit = {
+      ...hit,
+      doi: pubInfo.publishedDoi,
+      published_doi: pubInfo.publishedDoi,
+      publication_status: 'peer_reviewed',
+      preprint_upgraded: true,
+      ...(pubInfo.clearPreprintMeta ? { venue: '', year: null } : {}),
+    };
+    return {
+      status: 'preprint_superseded',
+      reason: `该预印本已有正式同行评审发表版（DOI: ${pubInfo.publishedDoi}${cleanHit.venue ? ` · ${cleanHit.venue}` : ''}${cleanHit.year ? ` · ${cleanHit.year}` : ''}）。`,
+      canonical: cleanHit,
+    };
+  }
+
+  if (entry.title && hit.title && titleTokens(entry.title).length >= 4 && titleOverlap(entry.title, hit.title) < 0.35) {
+    return {
+      status: 'title_mismatch',
+      reason: `检索命中论文题名与稿件不一致：实际为「${cleanText(stripOuterBraces(hit.title)).slice(0, 90)}」。`,
+      canonical: hit,
+    };
+  }
+
+  const claimedSurnames = surnameTokens(entry.author);
+  const actualSurnames = new Set((hit.authors ?? []).flatMap(a => surnameTokens(a)));
+  const authorMismatch = claimedSurnames.length > 0 && actualSurnames.size > 0 && !claimedSurnames.some(s => actualSurnames.has(s));
+  const yearMismatch = Boolean(entry.year && hit.year && Math.abs(entry.year - hit.year) > 1);
+  if (authorMismatch || yearMismatch) {
+    const parts = [];
+    if (authorMismatch) parts.push(`提及作者与原论文（${(hit.authors ?? []).slice(0, 3).join(', ') || '未知'}）不符`);
+    if (yearMismatch) parts.push(`年份标为 ${entry.year}，实为 ${hit.year}`);
+    return { status: 'author_year_mismatch', reason: parts.join('；') + '。', canonical: hit };
+  }
+
+  const checked = [
+    entry.doi ? 'DOI' : entry.arxiv ? 'arXiv' : entry.pmid ? 'PMID' : null,
+    entry.title ? '题名' : null,
+    claimedSurnames.length ? '作者' : null,
+    entry.year ? '年份' : null,
+  ].filter(Boolean);
+  return {
+    status: 'verified',
+    reason: checked.length ? `已核验字段（${checked.join('、')}）与官方记录一致。` : '已在公开学术库核验到对应文献。',
+    canonical: hit,
+  };
+}
+
+const safeCanonicalUrl = raw => {
+  try {
+    const u = new URL(String(raw ?? ''));
+    return ['https:', 'http:'].includes(u.protocol) && !u.username && !u.password ? u.href : '';
+  } catch { return ''; }
+};
+
+function joinBibEntriesWithinLimit(bibList, maxChars = 1800) {
+  const kept = [];
+  let len = 0;
+  for (const bib of bibList) {
+    const add = (kept.length ? 2 : 0) + bib.length;
+    if (len + add > maxChars) break;
+    kept.push(bib);
+    len += add;
+  }
+  return kept.join('\n\n');
+}
+
+function finalizeBatchAuditSize(audit, maxBytes = 7400) {
+  const fits = () => Buffer.byteLength(JSON.stringify(audit)) <= maxBytes;
+  if (fits()) return audit;
+  for (const item of audit.items) delete item.raw;
+  if (fits()) return audit;
+  for (const item of audit.items) delete item.corrected_bibtex;
+  if (fits()) return audit;
+  for (const item of audit.items) {
+    if (item.claimed) delete item.claimed;
+    if (item.canonical?.authors) item.canonical.authors = item.canonical.authors.slice(0, 1);
+    if (item.reason?.length > 90) item.reason = `${item.reason.slice(0, 87)}…`;
+  }
+  if (fits()) return audit;
+  const issueBibs = audit.items
+    .filter(i => i.status !== 'verified' && i.canonical?.doi)
+    .map(i => formatBibtexEntry({ key: i.key, entryType: 'article' }, i.canonical));
+  audit.corrected_bibtex = joinBibEntriesWithinLimit(issueBibs, 1800);
+  if (fits()) return audit;
+  for (const item of audit.items) {
+    if (item.status === 'verified') {
+      item.reason = '已核验';
+      if (item.canonical) {
+        item.canonical = {
+          ...(item.canonical.doi ? { doi: item.canonical.doi } : {}),
+          ...(item.canonical.url ? { url: item.canonical.url } : {}),
+        };
+      }
+    } else {
+      if (item.canonical?.venue) item.canonical.venue = item.canonical.venue.slice(0, 40);
+      if (item.canonical?.title) item.canonical.title = item.canonical.title.slice(0, 80);
+    }
+  }
+  if (fits()) return audit;
+  audit.corrected_bibtex = '';
+  if (fits()) return audit;
+  for (const item of audit.items) {
+    if (item.reason?.length > 36) item.reason = `${item.reason.slice(0, 33)}…`;
+    if (item.canonical) {
+      item.canonical = {
+        ...(item.canonical.doi ? { doi: item.canonical.doi } : {}),
+        ...(item.canonical.url ? { url: item.canonical.url } : {}),
+      };
+    }
+  }
+  if (fits()) return audit;
+  let omitted = 0;
+  while (audit.items.length > 0 && !fits()) {
+    audit.items.pop();
+    omitted++;
+    audit.summary.omitted_for_size = omitted;
+  }
+  if (omitted > 0 && !fits()) {
+    audit.corrected_bibtex = '';
+    if (!fits()) delete audit.summary.omitted_for_size;
+  }
+  return audit;
+}
+
+function raceWithSignal(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(new Error('audit_budget_aborted'));
+  let onAbort;
+  const abortPromise = new Promise((_, reject) => {
+    onAbort = () => reject(new Error('audit_budget_aborted'));
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  return Promise.race([promise, abortPromise]).finally(() => {
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+  });
+}
+
+export async function auditManuscriptCitations({ draft, sourceFormat = 'auto', lookupPaper, signal, timeoutMs = 45000, concurrency = 3 } = {}) {
+  if (typeof draft !== 'string' || !draft.trim() || draft.length > 24000) {
+    return { ok: false, error: 'Provide the draft, bibliography, or .bib content (up to 24,000 chars) for batch citation audit.' };
+  }
+  if (signal?.aborted) {
+    return { ok: false, status: 'cancelled', error: 'Citation audit cancelled before starting.' };
+  }
+  const { entries: parsed, totalDetected, format: detectedFormat } = parseManuscriptCitations(draft, sourceFormat, { withMeta: true });
+  if (!parsed.length) {
+    return { ok: false, error: 'No citations, DOIs, arXiv IDs, PMIDs, or BibTeX entries were detected in the supplied text.' };
+  }
+
+  const results = new Array(parsed.length);
+  const effectiveTimeout = Math.max(500, timeoutMs);
+  const deadline = Date.now() + effectiveTimeout;
+  const budgetCtrl = new AbortController();
+  const budgetTimer = setTimeout(() => budgetCtrl.abort(), effectiveTimeout);
+  const combinedSignal = signal ? AbortSignal.any([signal, budgetCtrl.signal]) : budgetCtrl.signal;
+  let cursor = 0;
+  let aborted = false;
+  let timedOut = false;
+
+  const worker = async () => {
+    while (cursor < parsed.length) {
+      if (signal?.aborted) { aborted = true; return; }
+      if (budgetCtrl.signal.aborted || Date.now() >= deadline) { timedOut = true; return; }
+      const idx = cursor++;
+      const entry = parsed[idx];
+      const badSyntaxDoi = Boolean(entry.doi) && (!VALID_DOI_RE.test(entry.doi) || SYNTHETIC_DOI_RE.test(entry.doi));
+      const skipNetwork = entry.unresolvedCiteKey || entry.unresolvedNoId || badSyntaxDoi || typeof lookupPaper !== 'function';
+      const lookupRes = skipNetwork
+        ? { hit: null }
+        : await raceWithSignal(lookupPaper(entry, { signal: combinedSignal }), combinedSignal).catch(err => ({ hit: null, transportError: err?.message || 'lookup_failed' }));
+      if (signal?.aborted) { aborted = true; return; }
+      if (budgetCtrl.signal.aborted || Date.now() >= deadline) { timedOut = true; return; }
+      results[idx] = { entry, verdict: classifyAuditEntry(entry, lookupRes) };
+    }
+  };
+
+  try {
+    const workers = Array.from({ length: Math.min(Math.max(1, concurrency), parsed.length) }, () => worker());
+    await Promise.all(workers);
+  } finally {
+    clearTimeout(budgetTimer);
+  }
+
+  const usedKeys = new Set();
+  const items = [];
+  const correctedEntries = [];
+  for (const row of results) {
+    if (!row) continue;
+    const { entry, verdict } = row;
+    const canonical = verdict.canonical;
+    const correctedBibtex = canonical ? formatBibtexEntry(entry, canonical, usedKeys) : '';
+    if (correctedBibtex) correctedEntries.push(correctedBibtex);
+    const resolvedDoi = trimBalancedDoi(canonical?.published_doi || canonical?.doi || '');
+    const resolvedUrl = (resolvedDoi && VALID_DOI_RE.test(resolvedDoi))
+      ? `https://doi.org/${resolvedDoi}`
+      : safeCanonicalUrl(canonical?.url || canonical?.canonical_url || '');
+    items.push({
+      key: entry.key,
+      raw: entry.raw,
+      claimed: { title: entry.title, author: entry.author, year: entry.year, doi: entry.doi, arxiv: entry.arxiv, pmid: entry.pmid },
+      status: verdict.status,
+      reason: verdict.reason,
+      canonical: canonical ? {
+        title: cleanText(stripOuterBraces(canonical.title)).slice(0, 160),
+        authors: (canonical.authors ?? []).slice(0, 3),
+        year: canonical.year ?? null,
+        venue: cleanText(canonical.venue).slice(0, 100),
+        doi: resolvedDoi || null,
+        url: resolvedUrl || null,
+        publication_status: canonical.publication_status ?? null,
+      } : null,
+      ...(correctedBibtex ? { corrected_bibtex: correctedBibtex } : {}),
+    });
+  }
+
+  const count = status => items.filter(i => i.status === status).length;
+  const preprintSuperseded = count('preprint_superseded');
+  const fabricatedDoi = count('fabricated_doi');
+  const mismatch = count('author_year_mismatch') + count('title_mismatch');
+  const unverified = count('unverified');
+  const verified = count('verified');
+  const summary = {
+    total: items.length,
+    detected_total: totalDetected,
+    truncated_entries: Math.max(0, totalDetected - parsed.length),
+    unprocessed: parsed.length - items.length,
+    verified,
+    issues: preprintSuperseded + fabricatedDoi + mismatch + unverified,
+    preprint_superseded: preprintSuperseded,
+    fabricated_doi: fabricatedDoi,
+    mismatch,
+    unverified,
+  };
+
+  if (aborted || signal?.aborted) {
+    return finalizeBatchAuditSize({
+      ok: false,
+      status: 'cancelled',
+      error: 'Citation audit cancelled.',
+      format: 'crosscheck.batch_audit.v1',
+      draft_key: digest(draft),
+      id: digest([draft, items.map(i => [i.key, i.status])]),
+      source_format: detectedFormat,
+      summary,
+      items,
+      corrected_bibtex: correctedEntries.join('\n\n'),
+    });
+  }
+
+  return finalizeBatchAuditSize({
+    ok: true,
+    status: timedOut ? 'partial' : 'completed',
+    format: 'crosscheck.batch_audit.v1',
+    draft_key: digest(draft),
+    id: digest([draft, items.map(i => [i.key, i.status, i.canonical?.doi])]),
+    source_format: detectedFormat,
+    summary,
+    items,
+    corrected_bibtex: correctedEntries.join('\n\n'),
+  });
+}

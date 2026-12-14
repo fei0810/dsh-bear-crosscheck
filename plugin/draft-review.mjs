@@ -102,7 +102,214 @@ function sourceForSentence(key, cards) {
   return matches.size === 1 ? matches.values().next().value : matches.size ? null : locateManualRegion(key,cards);
 }
 
-function manuscriptReview(args, cards) {
+const VALID_DOI_RE = /^10\.\d{4,9}\/\S+$/i;
+const normDoi = raw => {
+  let s = String(raw ?? '').trim().replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, '').replace(/^doi:\s*/i, '').replace(/[.,;:\]]+$/, '').toLowerCase();
+  while (s.endsWith(')')) {
+    const opens = (s.match(/\(/g) || []).length;
+    const closes = (s.match(/\)/g) || []).length;
+    if (closes > opens) s = s.slice(0, -1).replace(/[.,;:\]]+$/, '');
+    else break;
+  }
+  return VALID_DOI_RE.test(s) && !/^10\.0\d{3}\//.test(s) ? s : '';
+};
+const escapeRe = s => String(s ?? '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const foldDiacritics = s => String(s ?? '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '');
+const topicTerms = text => new Set(
+  foldDiacritics(text).toLowerCase()
+    .match(/[a-z0-9]{2,}|[\u3400-\u9fff]{2,}/g)
+    ?.filter(w => {
+      if (['that', 'this', 'with', 'from', 'study', 'using', 'were', 'have', 'which', 'vs', 'and', 'the', 'for', 'into', 'between'].includes(w)) return false;
+      if (/^[a-z0-9]{2,3}$/.test(w)) {
+        const rawUpper = new RegExp(`\\b${escapeRe(w.toUpperCase())}\\b`);
+        return rawUpper.test(String(text ?? ''));
+      }
+      return w.length >= 4 || /[\u3400-\u9fff]{2,}/.test(w);
+    }) ?? [],
+);
+
+function safeHttps(raw) {
+  try {
+    const u = new URL(String(raw ?? ''));
+    return u.protocol === 'https:' && !u.username && !u.password ? u.href : '';
+  } catch { return ''; }
+}
+
+function paperUrlFor(hit) {
+  const doi = normDoi(hit?.doi ?? hit?.identifiers?.doi);
+  if (doi) return `https://doi.org/${doi}`;
+  return safeHttps(hit?.url || hit?.canonical_url || '');
+}
+
+function extractFirstAuthorSurname(authorStr) {
+  const raw = String(authorStr ?? '').trim();
+  if (!raw) return '';
+  if (raw.includes(',')) return raw.split(',')[0].trim().split(/\s+/).pop()?.toLowerCase() || '';
+  return raw.split(/\s+/).pop()?.toLowerCase() || '';
+}
+
+export function buildPatchPreview(draft, items) {
+  let revised = '';
+  let cursor = 0;
+  let changed = 0;
+  for (const item of items) {
+    const start = Number.isInteger(item.at) ? item.at : draft.indexOf(item.original, cursor);
+    if (start < cursor) continue;
+    revised += draft.slice(cursor, start);
+    cursor = start + item.original.length;
+    const nextSentence = item.decision === 'revise' && item.revision ? item.revision : item.original;
+    if (nextSentence !== item.original) changed++;
+    revised += nextSentence;
+  }
+  revised += draft.slice(cursor);
+  let unifiedDiff = '';
+  if (changed > 0 && revised !== draft) {
+    const oldEndsNl = draft.endsWith('\n');
+    const newEndsNl = revised.endsWith('\n');
+    const oldLines = (oldEndsNl ? draft.slice(0, -1) : draft).split('\n');
+    const newLines = (newEndsNl ? revised.slice(0, -1) : revised).split('\n');
+    const diffRows = [
+      '--- a/draft.txt',
+      '+++ b/draft.txt',
+      `@@ -1,${oldLines.length} +1,${newLines.length} @@`,
+      ...oldLines.map(l => `-${l}`),
+      ...(!oldEndsNl ? ['\\ No newline at end of file'] : []),
+      ...newLines.map(l => `+${l}`),
+      ...(!newEndsNl ? ['\\ No newline at end of file'] : []),
+    ];
+    const body = diffRows.join('\n') + '\n';
+    if (body.length <= 1400) unifiedDiff = body;
+  }
+  return {
+    revised_paragraph: revised,
+    unified_diff: unifiedDiff,
+    changed_sentences: changed,
+    total_sentences: items.length,
+  };
+}
+
+export function resolveRelatedClues(draft, rawClues, sessionHits = []) {
+  const draftStr = String(draft ?? '');
+  const citedLower = draftStr.toLowerCase();
+  const draftTerms = topicTerms(draftStr);
+  const byKey = new Map();
+  for (const hit of sessionHits) {
+    if (!hit?.title) continue;
+    const url = paperUrlFor(hit);
+    if (!url) continue;
+    const doi = normDoi(hit.doi ?? hit.identifiers?.doi);
+    if (doi) {
+      byKey.set(doi, hit);
+      byKey.set(`https://doi.org/${doi}`, hit);
+    }
+    byKey.set(url.toLowerCase(), hit);
+    const extraUrl = safeHttps(hit.url || hit.canonical_url);
+    if (extraUrl) byKey.set(extraUrl.toLowerCase(), hit);
+    if (hit.identifiers?.pmid) byKey.set(`https://pubmed.ncbi.nlm.nih.gov/${hit.identifiers.pmid}/`, hit);
+  }
+  const alreadyInDraft = hit => {
+    const doi = normDoi(hit.doi ?? hit.identifiers?.doi);
+    if (doi && citedLower.includes(doi)) return true;
+    const url = paperUrlFor(hit).toLowerCase();
+    if (url && citedLower.includes(url)) return true;
+    const firstSurname = foldDiacritics(extractFirstAuthorSurname(hit.authors?.[0]));
+    const year = hit.year ? String(hit.year) : '';
+    const foldedDraft = foldDiacritics(draftStr);
+    return Boolean(
+      firstSurname && firstSurname.length >= 2 && year
+      && new RegExp(`(?:^|[^\\p{L}\\p{N}])${escapeRe(firstSurname)}(?=$|[^\\p{L}\\p{N}])`, 'iu').test(foldedDraft)
+      && new RegExp(`(?:^|[^\\p{N}])${escapeRe(year)}(?=$|[^\\p{N}])`, 'u').test(foldedDraft),
+    );
+  };
+
+  const out = [];
+  const seenUrls = new Set();
+  if (Array.isArray(rawClues) && rawClues.length) {
+    for (const raw of rawClues) {
+      if (out.length >= 3) break;
+      const rawRef = String(raw?.doi_or_url || '').trim().toLowerCase();
+      const hit = byKey.get(normDoi(rawRef)) || byKey.get(rawRef);
+      if (!hit || alreadyInDraft(hit)) continue;
+      const url = paperUrlFor(hit);
+      if (!url || seenUrls.has(url)) continue;
+      seenUrls.add(url);
+      out.push({
+        kind: ['seminal', 'counter', 'replication'].includes(raw.kind) ? raw.kind : 'seminal',
+        title: String(hit.title).slice(0, 140),
+        year: hit.year ?? null,
+        venue: String(hit.venue || '').slice(0, 80),
+        doi: normDoi(hit.doi ?? hit.identifiers?.doi) || null,
+        url,
+        note: bounded(raw.note, 180) ? normalized(raw.note) : '',
+      });
+    }
+    return out;
+  }
+
+  const counterRe = /\b(?:fail(?:ed|s)? to replicate|replication failure|null result|contradict(?:s|ed|ory)?|inconsistent with|no significant (?:effect|association|difference)|confound(?:ed|ing|er)|overestimat(?:e|ed|es)|unsuitable (?:as|for)|poor loading control|signal saturation)\b/i;
+  const ranked = [];
+  for (const hit of sessionHits) {
+    if (!hit?.title || alreadyInDraft(hit)) continue;
+    const url = paperUrlFor(hit);
+    if (!url || seenUrls.has(url)) continue;
+    const hitTerms = topicTerms(`${hit.title} ${hit.summary ?? ''}`);
+    let overlap = 0;
+    for (const t of draftTerms) if (hitTerms.has(t)) overlap++;
+    if (draftTerms.size === 0 || overlap === 0) continue;
+
+    const sig = hit.study_signals ?? {};
+    const txt = `${hit.title} ${hit.summary ?? ''}`;
+    let kind = null;
+    let note = '';
+    if (counterRe.test(txt)) {
+      kind = 'counter';
+      note = '本轮检索命中同主题反向结果或限制条件，核稿前建议确认适用边界。';
+    } else if (sig.study_type === 'replication') {
+      kind = 'replication';
+      note = '本轮检索命中的独立复验研究，可补充对照依据。';
+    } else if (sig.study_type === 'meta_analysis' || sig.study_type === 'systematic_review') {
+      kind = 'seminal';
+      note = '本轮检索命中的系统综述 / Meta 分析，可作为高等级背景文献补充。';
+    }
+    if (!kind) continue;
+    seenUrls.add(url);
+    ranked.push({
+      score: (kind === 'counter' ? 3 : kind === 'replication' ? 2 : 1) + Math.min(overlap, 3) * 0.1,
+      item: {
+        kind,
+        title: String(hit.title).slice(0, 140),
+        year: hit.year ?? null,
+        venue: String(hit.venue || '').slice(0, 80),
+        doi: normDoi(hit.doi ?? hit.identifiers?.doi) || null,
+        url,
+        note,
+      },
+    });
+  }
+  return ranked.sort((a, b) => b.score - a.score).slice(0, 2).map(r => r.item);
+}
+
+function finalizeReviewSize(review, errorMsg) {
+  if (Buffer.byteLength(JSON.stringify(review)) <= 7500) return review;
+  if (review.patch_preview?.unified_diff) {
+    review.patch_preview = { ...review.patch_preview, unified_diff: '' };
+    if (Buffer.byteLength(JSON.stringify(review)) <= 7500) return review;
+  }
+  if (review.patch_preview) {
+    delete review.patch_preview;
+    if (Buffer.byteLength(JSON.stringify(review)) <= 7500) return review;
+  }
+  for (const row of review.items) for (const ref of row.evidence) { ref.before = ''; ref.after = ''; }
+  if (Buffer.byteLength(JSON.stringify(review)) <= 7500) return review;
+  if (review.related_clues || review.deep_review_handoff) {
+    delete review.related_clues;
+    delete review.deep_review_handoff;
+    if (Buffer.byteLength(JSON.stringify(review)) <= 7500) return review;
+  }
+  return { ok: false, error: errorMsg };
+}
+
+function manuscriptReview(args, cards, sessionHits = []) {
   const { draft, sentences } = args;
   if (!bounded(draft, 4200) || !Array.isArray(sentences) || !sentences.length || sentences.length > 8)
     return { ok: false, error: 'Supply the original draft and one to eight sentences.' };
@@ -134,12 +341,21 @@ function manuscriptReview(args, cards) {
     items.push({ original, at, revision, decision, reason, evidence });
   }
   if (draft.slice(cursor).trim()) return { ok: false, error: 'Include every original sentence.' };
-  const review = { ok: true, format: 'crosscheck.review.v1', draft, items, done: args.done === true, id: digest([draft, items]) };
-  if (Buffer.byteLength(JSON.stringify(review)) > 7500) {
-    for (const row of items) for (const ref of row.evidence) { ref.before = ''; ref.after = ''; }
-    if (Buffer.byteLength(JSON.stringify(review)) > 7500) return { ok: false, error: 'Split the paragraph or select shorter decisive passages.' };
-  }
-  return review;
+  const relatedClues = resolveRelatedClues(draft, args.related_clues, sessionHits);
+  const hasCounter = relatedClues.some(c => c.kind === 'counter');
+  const patchPreview = buildPatchPreview(draft, items);
+  const review = {
+    ok: true,
+    format: 'crosscheck.review.v1',
+    draft,
+    items,
+    done: args.done === true,
+    patch_preview: patchPreview,
+    ...(relatedClues.length ? { related_clues: relatedClues } : {}),
+    ...(hasCounter ? { deep_review_handoff: 'bear-counter / bear-review' } : {}),
+    id: digest([draft, items, relatedClues, args.done === true]),
+  };
+  return finalizeReviewSize(review, 'Split the paragraph or select shorter decisive passages.');
 }
 
 // Only the host can decide whether two reported quantities describe the same
@@ -336,11 +552,11 @@ export function createReviewLedger() {
     return { ...result, evidence_cards: marked, ...(comparisons.length ? { numeric_comparisons: comparisons } : {}) };
   }
 
-  function finish(owner, args) {
-    if (args?.sentences !== undefined) return manuscriptReview(args, owners.get(owner));
+  function finish(owner, args, sessionHits = []) {
+    if (args?.sentences !== undefined) return manuscriptReview(args, owners.get(owner), sessionHits);
     const reject = error => ({ ok: false, error });
     if (!bounded(args?.draft, 4200) || !Array.isArray(args.items) || !args.items.length || args.items.length > 8)
-      return reject('Provide the original draft and one to eight sentence checks; divide longer drafts into paragraphs.');
+      return reject('Provide draft with sentences (sentence mode) or set audit_mode="batch_citations" for .md/.tex/.bib citation checking.');
     const rows = [];
     let cursor = 0;
     for (const raw of args.items) {
@@ -436,9 +652,19 @@ export function createReviewLedger() {
       rows.push({ original: item.original, at, decision, reason, revision, evidence: refs });
     }
     if (args.draft.slice(cursor).trim()) return reject('The end of the draft has no decision. Include an unverified item if needed.');
-    const review = { ok: true, format: 'crosscheck.review.v1', id: digest([args.draft, rows]), draft: args.draft, items: rows };
-    if (Buffer.byteLength(JSON.stringify(review)) > 7500) return reject('Review exceeds the host display limit. Split the paragraph or use shorter exact quotations.');
-    return review;
+    const relatedClues = resolveRelatedClues(args.draft, args.related_clues, sessionHits);
+    const hasCounter = relatedClues.some(c => c.kind === 'counter');
+    const review = {
+      ok: true,
+      format: 'crosscheck.review.v1',
+      id: digest([args.draft, rows, relatedClues, args.done === true]),
+      draft: args.draft,
+      items: rows,
+      patch_preview: buildPatchPreview(args.draft, rows),
+      ...(relatedClues.length ? { related_clues: relatedClues } : {}),
+      ...(hasCounter ? { deep_review_handoff: 'bear-counter / bear-review' } : {}),
+    };
+    return finalizeReviewSize(review, 'Review exceeds the host display limit. Split the paragraph or use shorter exact quotations.');
   }
   return { remember, finish };
 }

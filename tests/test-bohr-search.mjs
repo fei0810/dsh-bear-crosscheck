@@ -4,6 +4,7 @@ import http from 'node:http';
 import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { federatedSearch } from '../src/search/federated-search.mjs';
 import {
   fetchBohrQuota,
   resetBohrState,
@@ -123,7 +124,7 @@ test('[Bohr] 超时后同查询复用 task_id 免费续查（不发第二次 POS
         res.end(JSON.stringify({ code: 0, data: { task_id: 'resume-42', status: 'pending' } }));
       } else {
         getCount += 1;
-        if (getCount <= 2) {
+        if (getCount <= 3) {
           res.end(JSON.stringify({ code: 0, data: { task_id: 'resume-42', status: 'pending' } }));
         } else {
           res.end(JSON.stringify({
@@ -303,5 +304,146 @@ test('[Bohr 3.4.4] 真实条目格式（and 作者/selectScore/arxivId/去水印
     assert.equal(reqTimeout.task_id, 'real-schema-2');
   } finally {
     srv.close();
+  }
+});
+
+test('[Bohr 3.5.5] mode=auto 按 depth 与 evidenceGap 自适应切换 low / mid', async () => {
+  resetBohrState();
+  const seenModes = [];
+  let seq = 0;
+  const srv = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', c => { body += c; });
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      if (req.method === 'POST' && req.url === '/openapi/v4/paper_search') {
+        seq += 1;
+        seenModes.push(JSON.parse(body).mode);
+        res.end(JSON.stringify({ code: 0, data: { task_id: `auto-mode-${seq}`, status: 'pending' } }));
+        return;
+      }
+      if (req.method === 'GET') {
+        res.end(JSON.stringify({ code: 0, data: { status: 'done', items: [] } }));
+        return;
+      }
+      res.writeHead(404);
+      res.end('{}');
+    });
+  });
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${srv.address().port}`;
+  try {
+    await searchBohr('auto mode standard baseline query', {
+      apiKey: 'ak-auto-test',
+      baseUrl,
+      mode: 'auto',
+      depth: 'standard',
+      pollIntervalMs: 30,
+      pollTimeoutMs: 3000,
+    });
+    await searchBohr('auto mode quick baseline query', {
+      apiKey: 'ak-auto-test',
+      baseUrl,
+      mode: 'auto',
+      depth: 'quick',
+      pollIntervalMs: 30,
+      pollTimeoutMs: 3000,
+    });
+    await searchBohr('auto mode deep query', {
+      apiKey: 'ak-auto-test',
+      baseUrl,
+      mode: 'auto',
+      depth: 'deep',
+      pollIntervalMs: 30,
+      pollTimeoutMs: 3000,
+    });
+    await searchBohr('auto mode gap query', {
+      apiKey: 'ak-auto-test',
+      baseUrl,
+      mode: 'auto',
+      depth: 'standard',
+      evidenceGap: true,
+      pollIntervalMs: 30,
+      pollTimeoutMs: 3000,
+    });
+    assert.deepEqual(seenModes, ['low', 'low', 'mid', 'mid']);
+  } finally {
+    srv.close();
+  }
+});
+
+test('[Bohr 3.6.0] federatedSearch 端到端透传 evidenceGap 使 mode=auto 自动升为 mid', async () => {
+  resetBohrState();
+  const seenModes = [];
+  let seq = 0;
+  const reqCapture = async (url, init = {}) => {
+    const u = String(url);
+    const method = String(init.method || 'GET').toUpperCase();
+    if (u.startsWith('http://127.0.0.1:') && u.includes('/openapi/v4/paper_search')) {
+      if (method === 'POST') {
+        seenModes.push(JSON.parse(init.body).mode);
+        seq += 1;
+        return new Response(JSON.stringify({ code: 0, data: { task_id: `fed-gap-${seq}`, status: 'pending' } }), { status: 200 });
+      }
+      return new Response(JSON.stringify({
+        code: 0,
+        data: { status: 'done', items: [{ title: 'Negative Control Study', doi: '10.1038/neg-ctrl', year: 2024, abstract: 'A'.repeat(120) }] },
+      }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ results: [], message: { items: [] } }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  const out = await federatedSearch({
+    query: 'GAPDH negative control Western blot',
+    mode: 'biomed',
+    depth: 'standard',
+    limit: 6,
+  }, {
+    providers: ['bohr_paid'],
+    bohrApiKey: 'ak-fed-gap',
+    bohr: { mode: 'auto', policy: 'primary', baseUrl: 'http://127.0.0.1:1', pollIntervalMs: 10, pollTimeoutMs: 2000 },
+    evidenceGap: 'missing negative control study',
+    request: reqCapture,
+  });
+  assert.equal(out.results.length, 1);
+  assert.deepEqual(seenModes, ['mid']);
+});
+
+test('[Bohr 3.6.0] 并发 maxSearchesPerRun=1 原子占坑且 pendingTask 按 runScope+AK 隔离', async () => {
+  resetBohrState();
+  let postCount = 0;
+  const req = async (url, init = {}) => {
+    const method = String(init.method || 'GET').toUpperCase();
+    if (method === 'POST') {
+      postCount += 1;
+      await new Promise(r => setTimeout(r, 25));
+      return new Response(JSON.stringify({ code: 0, data: { task_id: `conc-${postCount}`, status: 'pending' } }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ code: 0, data: { status: 'done', items: [] } }), { status: 200 });
+  };
+  const [a, b, c] = await Promise.all([
+    searchBohr('concurrent cap query 1', { apiKey: 'ak-owner-a', runScope: 'owner-a', maxSearchesPerRun: 1, baseUrl: 'http://127.0.0.1:1', pollIntervalMs: 10, pollTimeoutMs: 500, request: req }),
+    searchBohr('concurrent cap query 2', { apiKey: 'ak-owner-a', runScope: 'owner-a', maxSearchesPerRun: 1, baseUrl: 'http://127.0.0.1:1', pollIntervalMs: 10, pollTimeoutMs: 500, request: req }),
+    searchBohr('concurrent cap query 3', { apiKey: 'ak-owner-a', runScope: 'owner-a', maxSearchesPerRun: 1, baseUrl: 'http://127.0.0.1:1', pollIntervalMs: 10, pollTimeoutMs: 500, request: req }),
+  ]);
+  assert.equal(postCount, 1, '3 concurrent Bohr POSTs with maxSearchesPerRun=1 must only submit 1 POST');
+  assert.equal([a, b, c].filter(r => r.status === 'bohr_call_limit_reached').length, 2);
+
+  // Pending task created by owner-a must NOT be resumed by owner-b
+  resetBohrState();
+  const stateDir = await mkdtemp(join(tmpdir(), 'sm-scope-iso-'));
+  let ownerPosts = 0;
+  try {
+    const slowReq = async (_url, init = {}) => {
+      if (String(init.method || 'GET').toUpperCase() === 'POST') {
+        ownerPosts += 1;
+        return new Response(JSON.stringify({ code: 0, data: { task_id: `iso-${ownerPosts}`, status: 'pending' } }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ code: 0, data: { status: 'pending' } }), { status: 200 });
+    };
+    await searchBohr('shared topic isolation', { apiKey: 'ak-1', runScope: 'owner-1', stateRoot: stateDir, baseUrl: 'http://127.0.0.1:1', pollIntervalMs: 30, pollTimeoutMs: 80, request: slowReq });
+    await searchBohr('shared topic isolation', { apiKey: 'ak-2', runScope: 'owner-2', stateRoot: stateDir, baseUrl: 'http://127.0.0.1:1', pollIntervalMs: 30, pollTimeoutMs: 80, request: slowReq });
+    assert.equal(ownerPosts, 2, 'owner-2 must submit its own task instead of resuming owner-1 task');
+  } finally {
+    await rm(stateDir, { recursive: true, force: true });
   }
 });

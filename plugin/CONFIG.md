@@ -12,7 +12,7 @@
 | `retrieval.credentials.exa` | `null`（回落 `BEAR_EXA_API_KEYS`） | 可选 Exa 密钥引用名 |
 | `retrieval.credentials.parallel` | `null`（回落 `BEAR_PARALLEL_API_KEYS`） | 可选 Parallel 密钥引用名 |
 | `retrieval.paid.budget_cny` | `0` | 仅约束 `exa_paid` 与 `parallel_paid` 的单次会话消费上限（元） |
-| `retrieval.bohr.mode` | `'mid'` | `'ultra_low'` / `'low'` / `'mid'` / `'high'` |
+| `retrieval.bohr.mode` | `'auto'` | `'auto'`（日常走 `low`，`depth: deep` 或存在 `evidence_gap` 自动升 `mid`） / `'ultra_low'` / `'low'` / `'mid'` / `'high'` |
 | `retrieval.bohr.preference` | `'auto'` | `'auto'`（跟随提问语言自动选择） / `'English'` / `'Chinese'` / `'default'` |
 | `retrieval.bohr.payment_source` | `'auto'` | `'auto'`（优先抵扣免费额度与光子） / `'photon'` / `'balance'` |
 | `retrieval.bohr.policy` | `'gap_or_deep'` | `'gap_or_deep'` 公开库优先、结果不足或指定 `use_advanced` 时补充；`'primary'` 每次检索直接启用。**同一用户轮次最多 1 次自动玻尔 CLI 调用，首发 `primary` 与 `gap_or_deep` 自动回退跨批次共享该额度；显式传 `use_advanced=true` 或 `evidence_gap` 例外（仍受 `max_searches_per_run` 约束）。** |

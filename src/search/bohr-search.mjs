@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
 export const DEFAULT_BOHR_BASE_URL = 'https://open.bohrium.com';
-export const BOHR_MODES = Object.freeze(['ultra_low', 'low', 'mid', 'high']);
+export const BOHR_MODES = Object.freeze(['auto', 'ultra_low', 'low', 'mid', 'high']);
 export const BOHR_PREFERENCES = Object.freeze(['auto', 'English', 'Chinese', 'default']);
 export const BOHR_PAYMENT_SOURCES = Object.freeze(['auto', 'photon', 'balance']);
 
@@ -174,9 +174,9 @@ function resolvePreference(preference, query) {
   return /[\u3400-\u9fff]/.test(String(query ?? '')) ? 'default' : 'English';
 }
 
-function resolveMode(mode, depth) {
-  if (mode && BOHR_MODES.includes(mode)) return mode;
-  return depth === 'quick' ? 'low' : 'mid';
+function resolveMode(mode, depth, evidenceGap = false) {
+  if (mode && mode !== 'auto' && BOHR_MODES.includes(mode)) return mode;
+  return depth === 'deep' || evidenceGap ? 'mid' : 'low';
 }
 
 function boundedNumber(value, fallback, min, max) {
@@ -185,9 +185,9 @@ function boundedNumber(value, fallback, min, max) {
   return Math.max(min, Math.min(max, num));
 }
 
-function taskCacheKey({ query, mode, preference }) {
+function taskCacheKey({ query, mode, preference, runScope = 'default', apiKeyHash = '' }) {
   return createHash('sha256')
-    .update(JSON.stringify({ query: query.trim().toLowerCase(), mode, preference }))
+    .update(JSON.stringify({ query: query.trim().toLowerCase(), mode, preference, runScope, apiKeyHash }))
     .digest('hex');
 }
 
@@ -287,7 +287,7 @@ export async function fetchBohrQuota({ apiKey = '', baseUrl = DEFAULT_BOHR_BASE_
       headers: {
         accessKey: key,
         'x-request-id': randomUUID(),
-        'user-agent': 'bear-crosscheck/3.5.4',
+        'user-agent': 'bear-crosscheck/3.6.0',
       },
       request,
       signal,
@@ -400,7 +400,7 @@ export async function searchBohr(query, options = {}) {
     return { provider: 'bohr_paid', status: 'quota_exhausted', reason_code: 'bohr_quota_exhausted', url: endpoint, hits: [] };
   }
 
-  const mode = resolveMode(options.mode, options.depth);
+  const mode = resolveMode(options.mode, options.depth, Boolean(options.evidenceGap));
   const preference = resolvePreference(options.preference, cleanQuery);
   const paymentSource = BOHR_PAYMENT_SOURCES.includes(options.paymentSource) ? options.paymentSource : 'auto';
   const limit = Math.trunc(boundedNumber(options.limit, 12, 1, 50));
@@ -436,11 +436,12 @@ export async function searchBohr(query, options = {}) {
     }
   }
 
-  const key = taskCacheKey({ query: cleanQuery, mode, preference });
+  const apiKeyHash = createHash('sha256').update(apiKey).digest('hex').slice(0, 12);
+  const key = taskCacheKey({ query: cleanQuery, mode, preference, runScope, apiKeyHash });
   const headers = {
     accessKey: apiKey,
     'content-type': 'application/json; charset=utf-8',
-    'user-agent': 'bear-crosscheck/3.5.4',
+    'user-agent': 'bear-crosscheck/3.6.0',
     ...(paymentSource === 'photon' || paymentSource === 'balance' ? { 'X-Bohrium-Payment-Source': paymentSource } : {}),
   };
 
@@ -462,20 +463,24 @@ export async function searchBohr(query, options = {}) {
           hits: [],
         };
       }
+      postCountsByScope.set(runScope, used + 1);
       const submitBody = {
         query: cleanQuery,
         preference,
         mode,
         ...((mode === 'mid' || mode === 'high') ? { paper_limit: paperLimit, score } : {}),
       };
-      const remainingMs = Math.max(200, deadline - Date.now());
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        return { provider: 'bohr_paid', status: 'bohr_timeout', reason_code: 'bohr_poll_timeout', url: endpoint, hits: [] };
+      }
       const subRes = await httpJson(endpoint, {
         method: 'POST',
         headers: { ...headers, 'x-request-id': randomUUID() },
         body: submitBody,
         request,
         signal: options.signal,
-        timeoutMs: Math.min(15000, remainingMs),
+        timeoutMs: Math.max(1, Math.min(15000, remainingMs)),
         apiKey,
       });
 
@@ -491,7 +496,6 @@ export async function searchBohr(query, options = {}) {
         return { provider: 'bohr_paid', status: 'bohr_submit_failed', reason_code: subRes.envelope?.error?.code || `http_${subRes.httpStatus}`, http_status: subRes.httpStatus, url: endpoint, hits: [] };
       }
 
-      postCountsByScope.set(runScope, used + 1);
       const data = subRes.envelope.data ?? {};
       if (data.status === 'done' && Array.isArray(data.items)) {
         items = data.items;
@@ -512,17 +516,21 @@ export async function searchBohr(query, options = {}) {
       if (Date.now() >= deadline) {
         return { provider: 'bohr_paid', status: 'bohr_timeout', reason_code: 'bohr_poll_timeout', task_id: taskId, resumed, url: endpoint, hits: [] };
       }
+      const remBeforePoll = deadline - Date.now();
+      if (remBeforePoll <= 10) {
+        return { provider: 'bohr_paid', status: 'bohr_timeout', reason_code: 'bohr_poll_timeout', task_id: taskId, resumed, url: endpoint, hits: [] };
+      }
       const statusUrl = `${endpoint}/${encodeURIComponent(taskId)}`;
       const pollRes = await httpJson(statusUrl, {
         method: 'GET',
         headers: {
           accessKey: apiKey,
           'x-request-id': randomUUID(),
-          'user-agent': 'bear-crosscheck/3.5.4',
+          'user-agent': 'bear-crosscheck/3.6.0',
         },
         request,
         signal: options.signal,
-        timeoutMs: Math.max(200, Math.min(10000, deadline - Date.now())),
+        timeoutMs: Math.max(1, Math.min(10000, remBeforePoll)),
         apiKey,
       });
 
@@ -549,8 +557,11 @@ export async function searchBohr(query, options = {}) {
         await writePendingTask(stateRoot, key, null);
         return { provider: 'bohr_paid', status: 'bohr_task_failed', reason_code: 'bohr_task_failed', task_id: taskId, url: endpoint, hits: [] };
       }
+      if (Date.now() >= deadline) {
+        return { provider: 'bohr_paid', status: 'bohr_timeout', reason_code: 'bohr_poll_timeout', task_id: taskId, resumed, url: endpoint, hits: [] };
+      }
       const remaining = deadline - Date.now();
-      if (remaining <= 0) {
+      if (remaining <= Math.min(25, pollIntervalMs)) {
         return { provider: 'bohr_paid', status: 'bohr_timeout', reason_code: 'bohr_poll_timeout', task_id: taskId, resumed, url: endpoint, hits: [] };
       }
       await abortableSleep(Math.min(pollIntervalMs, remaining), options.signal);

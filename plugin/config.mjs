@@ -24,7 +24,7 @@ export const SELECTABLE_PROVIDERS = Object.freeze([
 
 export const TIERS = Object.freeze(['keyless', 'standard', 'paid']);
 export const RETRIEVAL_DEPTHS = Object.freeze(['quick', 'standard', 'deep']);
-export const BOHR_MODES = Object.freeze(['ultra_low', 'low', 'mid', 'high']);
+export const BOHR_MODES = Object.freeze(['auto', 'ultra_low', 'low', 'mid', 'high']);
 export const BOHR_PREFERENCES = Object.freeze(['auto', 'English', 'Chinese', 'default']);
 export const BOHR_PAYMENT_SOURCES = Object.freeze(['auto', 'photon', 'balance']);
 export const BOHR_POLICIES = Object.freeze(['gap_or_deep', 'primary']);
@@ -60,7 +60,7 @@ export const DEFAULT_CONFIG = Object.freeze({
       max_searches_per_run: 40,
     }),
     bohr: Object.freeze({
-      mode: 'mid',
+      mode: 'auto',
       preference: 'auto',
       payment_source: 'auto',
       policy: 'gap_or_deep',
@@ -108,8 +108,8 @@ export function buildConfigSchema(Schema) {
           .description('单次运行 Exa/Parallel 检索次数上限'),
       }).description('Exa/Parallel 预算'),
       bohr: Schema.object({
-        mode: Schema.union(BOHR_MODES.map(m => Schema.const(m))).default('mid')
-          .description('玻尔 CLI 检索规格：ultra_low / low / mid / high'),
+        mode: Schema.union(BOHR_MODES.map(m => Schema.const(m))).default('auto')
+          .description('玻尔 CLI 检索规格：auto（推荐，日常走 low、深度自动升 mid）/ ultra_low / low / mid / high'),
         preference: Schema.union(BOHR_PREFERENCES.map(p => Schema.const(p))).default('auto')
           .description('语言偏好：auto（按查询语言自动选择） / English / Chinese / default'),
         payment_source: Schema.union(BOHR_PAYMENT_SOURCES.map(p => Schema.const(p))).default('auto')

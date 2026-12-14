@@ -167,18 +167,26 @@ export const bear_read = {
 export const bear_review = {
   name: 'bear_review',
   description:
-    'Verify a user-supplied draft or AI-generated paragraph sentence-by-sentence against excerpts already read via bear_read in this session. '
-    + 'Only use when checking specific manuscript wording or claims; do not submit your own research-QA reply for review.',
+    'Verify a user-supplied draft, AI-generated paragraph, or .md/.tex/.bib bibliography against excerpts read via bear_read or canonical scholarly indexes. '
+    + 'Use sentence mode (default) for per-sentence factual verification, and audit_mode="batch_citations" for full draft or BibTeX DOI/author/year/preprint checks. '
+    + 'Only use when checking specific manuscript wording or citations; do not submit your own research-QA reply for review.',
   parameters: obj({
-    draft: str('Original draft paragraph to check. Keep original spacing and punctuation.'),
+    draft: str('Original draft paragraph, Markdown/LaTeX section, or BibTeX entries to check.'),
+    audit_mode: oneOfEnum(['sentence', 'batch_citations'], 'sentence（默认，逐句核对）或 batch_citations（整篇 .md/.tex/.bib 引用批量快检）'),
+    source_format: oneOfEnum(['auto', 'markdown', 'latex', 'bibtex'], 'batch_citations 下的输入格式，默认 auto 自动识别'),
     done: bool('Set true when this card completes the user request.'),
+    related_clues: arr(obj({
+      doi_or_url: str('Verified DOI or URL from bear_search hits in this session.'),
+      kind: oneOfEnum(['seminal', 'counter', 'replication'], '基石文献、反方线索或独立复验'),
+      note: str('One-line explanation of why this uncited paper matters for the draft.'),
+    }, { required: ['doi_or_url', 'kind', 'note'] }), 'Optional up to 3 uncited missed papers or counter-evidence clues from this session.'),
     sentences: arr(obj({
       original: str('Original sentence from draft (omit only when draft is a single sentence).'),
       text: str('Verified or revised sentence preserving required groups, baselines, and units. Leave empty if unverified.'),
       excerpts: arr(str('Exact excerpt key (e.g. <id>.1) or region_key returned by bear_read.'), 'Supporting source passages'),
       uncertainty: str('Required if a material condition is unresolved; leave text empty.'),
-    }, { required: ['text', 'excerpts'] }), 'Ordered sentence checks matching draft.'),
-  }, { required: ['draft', 'sentences'] }),
+    }, { required: ['text', 'excerpts'] }), 'Ordered sentence checks matching draft (required in sentence mode).'),
+  }, { required: ['draft'] }),
   output: { schema: obj({}, { additionalProperties: true }) },
 };
 
