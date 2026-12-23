@@ -23,6 +23,9 @@
 | `retrieval.local_library.zotero_bib` | `null` | Zotero 导出的 `.bib` 文件路径（解析元数据、DOI 与受控目录内的 PDF 附件） |
 | `retrieval.local_library.max_files` | `200` | 单次扫描本地 PDF 数量上限（1–2000） |
 | `storage.state_dir` | `null` | 默认 `~/.bear-crosscheck/state` |
+| `workflow.targeted_reread_experiment` | `false` | 高风险 `bear_read` 的受控一次性定向补读开关。正式使用前应先看配对回放结果 |
+
+`bear_read` 还接受实验专用布尔参数 `experimental_targeted_reread`。它只在当前任务被 Router 判为高风险时生效，最多增加一次定向读取。默认关闭，不能替代宿主模型的用户配置。
 
 ## 2. MCP 环境变量（`bin/bear-crosscheck-mcp.mjs`）
 

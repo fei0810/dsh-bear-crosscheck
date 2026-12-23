@@ -149,6 +149,8 @@ export function summarizeSearch(value) {
     transport_status: value.transport_status, effective_mode: value.effective_mode,
     retrieval_assessment: { status: value.retrieval_assessment?.status, missing: value.retrieval_assessment?.sufficiency?.missing },
     providers_queried: value.providers_queried, evidence_set: value.evidence_set,
+    ...(value.workflow_plan ? { workflow_plan: value.workflow_plan } : {}),
+    ...(value.workflow_gates ? { workflow_gates: value.workflow_gates } : {}),
     diagnostics: value.diagnostics?.slice(0, 16).map(({ provider, status, reason_code, task_id, error_detail }) => ({
       provider,
       status,
@@ -210,6 +212,8 @@ export function presentRead(value) {
     ok: value.ok, status,
     source: source && { title: source.title?.slice(0, 350), doi: source.doi, url: source.url,
       doc_id: source.doc_id, origin: source.origin, read_scope: source.read_scope },
+    ...(value.workflow_plan ? { workflow_plan: value.workflow_plan } : {}),
+    ...(value.workflow_gates ? { workflow_gates: value.workflow_gates } : {}),
     ...(value.wording_check ? { wording_check: value.wording_check } : {}),
     ...(value.design_coverage ? { design_coverage: value.design_coverage } : {}),
     ...(value.numeric_comparisons?.length ? { compare_before_review: value.numeric_comparisons.map(pair => ({ phrase: pair.phrase, reports: pair.reports })) } : {}),
@@ -230,7 +234,7 @@ export function presentRead(value) {
         review: 'Visual verification required. Link the region for inspection. Only for a user-supplied manuscript, use its region_key with empty text and uncertainty. Do not transcribe the formula or seek another rendering of it.' });
       continue;
     }
-    const entry = { evidence_id: card.evidence_id, open_url: card.open_url, page: card.page, section: card.section, read_scope: card.read_scope,
+    const entry = { evidence_id: card.evidence_id, evidence_key: card.evidence_key, open_url: card.open_url, page: card.page, section: card.section, read_scope: card.read_scope,
       study_signals: extractStudySignals({ ...card, title: source?.title }),
       ...(card.search_roles ? { search_roles: card.search_roles } : {}),
       char_start: card.char_start, char_end: card.char_end, quality_flags: card.quality_flags,

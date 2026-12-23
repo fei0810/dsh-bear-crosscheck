@@ -16,6 +16,10 @@ node bin/bear-crosscheck-mcp.mjs --help
 node bin/bear-crosscheck-mcp.mjs --print-config
 ```
 
+## 风险感知工作流 Router
+
+`docs/ROUTER_SHADOW.md` 记录当前 `crosscheck.router.shadow.v1` 影子模式。该模式继承 DSH 宿主模型配置，只报告任务风险、工作流建议和确定性门禁，不在插件内覆盖模型选择。运行时会在状态目录追加脱敏的 `workflow-shadow.jsonl`，用于对比计划与实际结果。
+
 ## 打包与发布前校验
 
 ```bash

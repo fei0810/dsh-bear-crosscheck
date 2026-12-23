@@ -84,6 +84,9 @@ export const DEFAULT_CONFIG = Object.freeze({
     keep_runs: 20,
     state_dir: null,
   }),
+  workflow: Object.freeze({
+    targeted_reread_experiment: false,
+  }),
 });
 
 export function buildConfigSchema(Schema) {
@@ -154,6 +157,10 @@ export function buildConfigSchema(Schema) {
       keep_runs: Schema.natural().min(1).default(20).description('保留缓存文件数'),
       state_dir: Schema.string().default(null).description('证据集合与状态目录；留空用 ~/.bear-crosscheck/state'),
     }).description('存储'),
+    workflow: Schema.object({
+      targeted_reread_experiment: Schema.boolean().default(false)
+        .description('实验开关。高风险 bear_read 自动执行至多一次同一来源定向补读，默认关闭'),
+    }).description('风险感知工作流实验'),
   });
 }
 

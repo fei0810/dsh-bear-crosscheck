@@ -1,6 +1,7 @@
 import { visualLocatorText } from './passage-link.mjs';
 import { createHash } from 'node:crypto';
 import { checkBaselineFactors, numericComparisons, reviewExcerpts } from './review-excerpts.mjs';
+import { annotateEvidenceCard, stableEvidenceKey } from './workflow-gates.mjs';
 
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 16);
 const normalized = text => text.replace(/\s+/gu, ' ').trim();
@@ -49,6 +50,7 @@ function resolveEvidence(ref, cards) {
   return {
     ...(card.layout ? { layout: card.layout, region: card.region } : {}),
     id: match[1], quote: basis.slice(at, at + needle.length), url: card.open_url,
+    evidence_key: card.evidence_key ?? stableEvidenceKey(card),
     page: card.page ?? null, section: card.section ?? null, title: card.title?.slice(0, 180) || '',
     before: basis.slice(Math.max(0, at - 90), at), after: basis.slice(at + needle.length, at + needle.length + 90),
     scope: card.read_scope,
@@ -57,7 +59,7 @@ function resolveEvidence(ref, cards) {
 }
 
 function manualReference(id, card) {
-  return { id, quote: '', layout: 'region', region: card.region, url: card.open_url, page: card.page,
+  return { id, evidence_key: card.evidence_key ?? stableEvidenceKey(card), quote: '', layout: 'region', region: card.region, url: card.open_url, page: card.page,
     title: card.title?.slice(0,180) || '', scope: card.read_scope };
 }
 
@@ -568,9 +570,10 @@ export function createReviewLedger() {
       if ((!card.open_url?.startsWith('https://') && !trustedLocal) || (!card.quote && card.layout !== 'region')) return card;
       const id = digest([card.open_url, card.char_start, card.quote, card.read_scope]);
       cards.delete(id);
-      cards.set(id, card);
+      const stable = annotateEvidenceCard({ ...card, evidence_id: id });
+      cards.set(id, stable);
       if (cards.size > 96) cards.delete(cards.keys().next().value);
-      return { ...card, evidence_id: id };
+      return stable;
     });
     const comparisons = result.wording_check ? numericComparisons(marked) : [];
     if (comparisons.length) {
@@ -696,5 +699,9 @@ export function createReviewLedger() {
     };
     return finalizeReviewSize(review, 'Review exceeds the host display limit. Split the paragraph or use shorter exact quotations.');
   }
-  return { remember, finish };
+  function getCards(owner) {
+    return [...(owners.get(owner)?.values() ?? [])];
+  }
+
+  return { remember, finish, getCards };
 }

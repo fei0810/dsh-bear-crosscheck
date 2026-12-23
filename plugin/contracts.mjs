@@ -23,6 +23,19 @@ const num = (description, extra = {}) => ({ type: 'number', ...desc(description)
 const nullable = spec => ({ oneOf: [spec, { type: 'null' }] });
 const oneOfEnum = (values, description) => ({ type: 'string', enum: [...values], ...desc(description) });
 
+const WORKFLOW_PLAN_SCHEMA = obj({}, {
+  additionalProperties: true,
+  description: '宿主模型无关的风险感知工作流影子计划',
+});
+const WORKFLOW_GATES_SCHEMA = obj({}, {
+  additionalProperties: true,
+  description: '确定性质量门禁结果。影子模式只报告，不改变工具执行',
+});
+const WORKFLOW_EXPERIMENT_SCHEMA = obj({}, {
+  additionalProperties: true,
+  description: '受控一次性定向补读实验的执行元数据',
+});
+
 export const SEARCH_MODES = Object.freeze([
   'auto', 'biomed', 'materials_chem', 'cs_physics', 'econ_policy',
   'clinical_trial', 'chemical', 'patents_standards', 'web_discovery', 'methodology',
@@ -120,6 +133,9 @@ export const bear_search = {
       diagnostics: arr(SOURCE_RESULT_SCHEMA, '逐源诊断'),
       retrieval_assessment: RETRIEVAL_ASSESSMENT_SCHEMA,
       degradations: arr(DEGRADATION_SCHEMA, '降级明细'),
+      workflow_plan: WORKFLOW_PLAN_SCHEMA,
+      workflow_gates: WORKFLOW_GATES_SCHEMA,
+      workflow_experiment: WORKFLOW_EXPERIMENT_SCHEMA,
       session_context: obj({}, { additionalProperties: true, description: '会话已积累文献与本轮进阶检索配额状态' }),
     }, {
       required: ['ok', 'status', 'transport_status', 'query', 'total_hits', 'citable_hits', 'results', 'providers_queried', 'evidence_set', 'diagnostics', 'retrieval_assessment', 'degradations'],
@@ -144,6 +160,7 @@ export const bear_read = {
     offset: int('canonical full_text 的 UTF-16 起始偏移'),
     max_chars: int('返回正文上限，默认 6000，最大 12000', { default: 6000 }),
     context_chars: int('摘录两侧上下文上限，默认 200，最大 600', { default: 200 }),
+    experimental_targeted_reread: bool('受控实验参数。设为 true 时对高风险同一来源读取自动执行至多一次定向补读，默认 false。'),
   }, { description: 'bear_read 参数' }),
   output: {
     schema: obj({
@@ -160,6 +177,9 @@ export const bear_read = {
       wording_check: obj({}, { additionalProperties: true }),
       design_coverage: obj({}, { additionalProperties: true, description: '当前返回摘录的样本量/分组覆盖诊断与定向补读提示' }),
       evidence_cards: arr(obj({}, { additionalProperties: true })),
+      workflow_plan: WORKFLOW_PLAN_SCHEMA,
+      workflow_gates: WORKFLOW_GATES_SCHEMA,
+      workflow_experiment: WORKFLOW_EXPERIMENT_SCHEMA,
     }, { required: ['ok', 'status', 'source', 'passages', 'anchors', 'candidates', 'next', 'cache', 'degradations', 'evidence_cards'] }),
   },
 };

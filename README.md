@@ -1,4 +1,4 @@
-# 有据可查 · Bear CrossCheck (`v3.7.0`)
+# 有据可查 · Bear CrossCheck (`v3.7.1`)
 
 面向科研写作与日常文献查证的开源插件。支持作为标准 MCP Server 接入 Claude Code、Codex、Cursor 等客户端，也可作为原生插件安装在 DeepSeek Harness 桌面端。
 
@@ -9,6 +9,7 @@
 - **`bear_search`（文献检索）**：检索 PubMed、Europe PMC、OpenAlex、Crossref、arXiv 与 bioRxiv / medRxiv 等学术数据库（支持配置后同时检索本地 PDF 文件夹与 Zotero `.bib` 导出库），核验 DOI / PMID，关联预印本与正式发表版，并标记研究类型与证据层级。
 - **`bear_read`（原文定位）**：按需读取 PubMed Central、Europe PMC、arXiv、开放获取 PDF 及受控本地授权目录内 PDF 的具体段落与表格说明，核查关键数值、样本分组与限定条件。
 - **`bear_review`（逐句核对与批量验引）**：对论文初稿或 AI 生成段落做逐句核查（可保留 / 建议改写 / 待核实），附带同主题漏引/反方线索提示（需深度多轮攻防时可衔接 `bear-counter` / `bear-review`）；支持 `audit_mode="batch_citations"` 批量检查 `.md`/`.tex`/`.bib` 中的 DOI、预印本正式发表版与作者年份并导出修正 BibTeX。
+- **风险感知工作流影子计划**：根据任务风险输出检索深度、证据预算、审查遍和确定性门禁结果；继承用户在 DSH 中的模型配置，不在插件内覆盖模型选择。详见 [Router 影子模式说明](docs/ROUTER_SHADOW.md)。
 - **`skills/bear-crosscheck/SKILL.md`（科研问答与核验规范）**：可直接放入 `.agents/skills/` 的配套工作流说明，约束引用边界与输出规范。
 
 ## 实机效果演示（DeepSeek Harness 桌面端）
@@ -107,7 +108,7 @@ codex mcp add bear-crosscheck -- npx -y dsh-bear-crosscheck
 
 ```sh
 # 离线安装本地打包产物到 DeepSeek Harness 桌面端
-dsh plugin --profile desktop add "$PWD/dsh-bear-crosscheck-3.7.0.tgz"
+dsh plugin --profile desktop add "$PWD/dsh-bear-crosscheck-3.7.1.tgz"
 
 # 在源码目录输出 MCP 配置示例
 node bin/bear-crosscheck-mcp.mjs --print-config
