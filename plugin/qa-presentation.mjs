@@ -7,7 +7,7 @@ export const QA_GUIDANCE = [
   'State evidence scope honestly from study_signals.evidence_tier: if a finding comes only from abstract_only, explicitly say it is based on the abstract and do not extrapolate unverified table/subgroup numbers. Before stating a decisive number, mechanism, or boundary condition, call bear_read with doi/url plus query (and qualifier_query for competing baselines or subgroups) to check the open full text once.',
   'Use bear_search first for literature questions, and inspect its top-ranked primary experimental hits (calling bear_read on read_with when an open full-text URL/DOI is provided for a directly relevant study) before pivoting to recalled review or method papers. Open scholarly indexes run first; if Bohrium CLI (bohr-cli) (recommended) or Exa/Parallel credentials are available, pass evidence_gap (naming what decisive comparison or replication is missing) or use_advanced=true for Chinese/cross-disciplinary queries, counter-evidence, or complex fact-checking.',
   'Label preprints explicitly as [Preprint] and check related_versions for peer-reviewed journal versions; never count a preprint and its published version as two independent studies. When primary studies conflict with large pre-registered replications or meta-analyses, present the divergence side by side.',
-  'When inspecting bear_read evidence_cards in code/PTC, preserve any card whose search_roles includes "design_context" or whose scope_cues is non-empty (do not drop it with fixed .slice(0, 4)), read full card.quote and card.scope_cues without short truncation, and bind each sample size to its specific analysis (never divide total N evenly or copy one table’s n onto another analysis). If design_coverage.has_sample_counts is false on a full-text paper before reporting sample sizes, run one targeted bear_read on that same DOI/URL (query = specific Table/Results metric, qualifier_query = Methods/group allocation).',
+  'When inspecting bear_read evidence_cards, preserve any card whose search_roles includes "design_context" or whose study_signals.scope_cues is non-empty (do not drop it with fixed .slice(0, 4)), inspect full card.quote or numbered card.excerpts (keys like <id>.1) plus card.study_signals.scope_cues and compare_before_review, and bind each sample size to its specific analysis (never divide total N evenly or copy one table’s n onto another analysis). If design_coverage.has_sample_counts is false on a full-text paper before reporting sample sizes, run one targeted bear_read on that same DOI/URL (query = specific Table/Results metric, qualifier_query = Methods/group allocation).',
   'Once 1–2 search batches surface core comparative DOIs (or session_context.known_citable_dois >= 6), reuse known DOIs via bear_read instead of running 6+ exploratory searches; format multi-study comparisons in chat as structured bullet points or compact narrow tables (at most 3 short columns) so right-hand cells do not clip in narrow viewports.',
   'When the user supplies a draft or AI-generated passage to check, verify each claim with bear_search + bear_read (using qualifier_query to catch subgroup/baseline mismatches and missing key papers), then call bear_review once with the original draft, verified/revised sentences, and exact excerpt keys. For >8-sentence sections, split into chunks sharing the same section_id with chunk_index and chunk_total (or pass file_path without sentences first to get the chunk plan). For unresolved conditions leave text empty with uncertainty; set done=true for standalone draft checks. For bibliographies or full drafts (.bib/.tex/.md or Word/Vancouver/APA/GB/T 7714 plain-text reference lists without DOIs, passing source_format="references" for pure reference lists), call bear_review with audit_mode="batch_citations" (prefer file_path for local workspace files, optionally setting audit_all=true and report_path to save a deterministic Markdown report + .corrected.bib), and when summary.next_offset is returned (>25 citations), call bear_review again with offset=summary.next_offset until all entries are audited.',
 ].join(' ');
@@ -148,7 +148,7 @@ export function presentHit(hit) {
   };
 }
 
-export function summarizeSearch(value) {
+export function summarizeSearch(value, { maxBytes = 7400 } = {}) {
   const notableDiagnostics = (value.diagnostics ?? []).slice(0, 16)
     .filter(d => d && (
       d.successful === false
@@ -197,23 +197,23 @@ export function summarizeSearch(value) {
     const paper = { ...citation };
     if (abstract) paper.summary = abstract;
     summary.results.push(paper);
-    if (Buffer.byteLength(JSON.stringify(summary)) > 7400) {
+    if (Buffer.byteLength(JSON.stringify(summary)) > maxBytes) {
       summary.results.pop();
       break;
     }
     summary.omitted_hits--;
   }
-  if (Buffer.byteLength(JSON.stringify(summary)) > 7400 && summary.title_candidates?.length) {
-    while (summary.title_candidates.length > 0 && Buffer.byteLength(JSON.stringify(summary)) > 7400) {
+  if (Buffer.byteLength(JSON.stringify(summary)) > maxBytes && summary.title_candidates?.length) {
+    while (summary.title_candidates.length > 0 && Buffer.byteLength(JSON.stringify(summary)) > maxBytes) {
       summary.title_candidates.pop();
     }
     if (!summary.title_candidates.length) delete summary.title_candidates;
   }
-  while (summary.results.length > 0 && Buffer.byteLength(JSON.stringify(summary)) > 7400) {
+  while (summary.results.length > 0 && Buffer.byteLength(JSON.stringify(summary)) > maxBytes) {
     summary.results.pop();
     summary.omitted_hits++;
   }
-  if (Buffer.byteLength(JSON.stringify(summary)) > 7400 && Array.isArray(summary.diagnostics)) {
+  if (Buffer.byteLength(JSON.stringify(summary)) > maxBytes && Array.isArray(summary.diagnostics)) {
     for (const d of summary.diagnostics) delete d.error_detail;
   }
   return summary;
@@ -225,7 +225,7 @@ function hasFinding(hit) {
 
 // Passage bodies, anchors and evidence cards overlap. Give the model one copy
 // of each excerpt, while the structured tool value retains the full contract.
-export function presentRead(value) {
+export function presentRead(value, { maxBytes = 7400 } = {}) {
   const { source, evidence_cards = [], next, degradations, status } = value;
   const view = {
     ok: value.ok, status,
@@ -259,7 +259,7 @@ export function presentRead(value) {
       quote: card.quote, context: { before: card.context?.before?.slice(-150), after: card.context?.after?.slice(0, 150) } };
     view.evidence_cards.push(entry);
     // Keep a representative excerpt from each card inside the host event's 8 KiB display window.
-    const budget = Math.max(128, Math.floor(4800 / evidence_cards.length));
+    const budget = Math.max(128, Math.floor((maxBytes * 0.65) / evidence_cards.length));
     if (Buffer.byteLength(entry.quote) > budget) {
       const prefix = Buffer.from(entry.quote).subarray(0, budget).toString('utf8').replace(/\uFFFD$/, '');
       entry.quote = prefix;
@@ -286,10 +286,10 @@ export function presentRead(value) {
       }
     }
   }
-  if (Buffer.byteLength(JSON.stringify(view)) > 7400) {
+  if (Buffer.byteLength(JSON.stringify(view)) > maxBytes) {
     for (const card of view.evidence_cards) delete card.context;
   }
-  if (view.evidence_cards.some(card => card.excerpts) && Buffer.byteLength(JSON.stringify(view)) > 7400) {
+  if (view.evidence_cards.some(card => card.excerpts) && Buffer.byteLength(JSON.stringify(view)) > maxBytes) {
     for (const card of view.evidence_cards) {
       delete card.quality_flags;
       delete card.tail_quote;
@@ -299,7 +299,7 @@ export function presentRead(value) {
     // Keep the event parseable within the host byte limit. Drop whole
     // excerpts, never a partial evidence key or half a JSON object.
     const compared = new Set(value.numeric_comparisons?.flatMap(pair => pair.reports.map(r => r.id)));
-    while (Buffer.byteLength(JSON.stringify(view)) > 7400) {
+    while (Buffer.byteLength(JSON.stringify(view)) > maxBytes) {
       const candidates = view.evidence_cards.filter(c => c.excerpts && Object.keys(c.excerpts).length > 1 && Object.keys(c.excerpts).some(k => !compared.has(k)))
         .sort((a, b) => Object.keys(b.excerpts).length - Object.keys(a.excerpts).length);
       if (!candidates.length) break;
@@ -313,8 +313,25 @@ export function presentRead(value) {
   return view;
 }
 
-export function presentReview(value) {
+const EVICT_TIERS = [
+  new Set(['verified']),
+  new Set(['unverified']),
+  new Set(['preprint_superseded', 'author_year_mismatch', 'title_mismatch']),
+  new Set(['claim_mismatch']),
+];
+
+function dropLowPriorityPresentedItem(items) {
+  for (const tier of EVICT_TIERS) {
+    for (let i = items.length - 1; i >= 0; i--) {
+      if (tier.has(items[i]?.status)) { items.splice(i, 1); return; }
+    }
+  }
+  items.pop();
+}
+
+export function presentReview(value, { maxBytes = 7400 } = {}) {
   if (!value || typeof value !== 'object') return value;
+  const maxChars = Math.round(maxBytes * 1.074);
   const {
     workflow_plan: _wp,
     workflow_gates: _wg,
@@ -328,17 +345,20 @@ export function presentReview(value) {
     out.evidence_set = esRest;
   }
   if (out.format !== 'crosscheck.review.v1') {
-    if (out.format === 'crosscheck.batch_audit.v1' && Number.isInteger(out.summary?.next_offset) && out.summary.truncated_entries > 0) {
-      out.next_batch_hint = `Call bear_review({ audit_mode: "batch_citations", source_format: "${out.source_format || 'auto'}", offset: ${out.summary.next_offset}${out.source_file ? `, file_path: "${out.source_file}"` : ', draft'} }) to verify the remaining ${out.summary.truncated_entries} citations.`;
+    if (out.format === 'crosscheck.batch_audit.v1' && Number.isInteger(out.summary?.next_offset)) {
+      const rem = Math.max(0, (out.summary.detected_total ?? 0) - out.summary.next_offset);
+      if (rem > 0) {
+        out.next_batch_hint = `Call bear_review({ audit_mode: "batch_citations", source_format: "${out.source_format || 'auto'}", offset: ${out.summary.next_offset}${out.source_file ? `, file_path: "${out.source_file}"` : ', draft'} }) to verify the remaining ${rem} citations.`;
+      }
     }
     const s = JSON.stringify(out);
-    if (Buffer.byteLength(s) <= 7400 && s.length < 8000) return out;
+    if (Buffer.byteLength(s) <= maxBytes && s.length < maxChars + 50) return out;
     if (out.format === 'crosscheck.batch_audit.v1' && Array.isArray(out.items)) {
       out.items = out.items.map(it => ({ ...it }));
-      if (Buffer.byteLength(JSON.stringify(out)) > 7400 && out.completed_references) delete out.completed_references;
-      if (Buffer.byteLength(JSON.stringify(out)) > 7400 && out.corrected_bibtex) out.corrected_bibtex = '';
-      while (out.items.length > 0 && (Buffer.byteLength(JSON.stringify(out)) > 7400 || JSON.stringify(out).length >= 7950)) {
-        out.items.pop();
+      if (Buffer.byteLength(JSON.stringify(out)) > maxBytes && out.completed_references) delete out.completed_references;
+      if (Buffer.byteLength(JSON.stringify(out)) > maxBytes && out.corrected_bibtex) out.corrected_bibtex = '';
+      while (out.items.length > 0 && (Buffer.byteLength(JSON.stringify(out)) > maxBytes || JSON.stringify(out).length >= maxChars)) {
+        dropLowPriorityPresentedItem(out.items);
         if (out.summary && typeof out.summary === 'object') {
           out.summary = { ...out.summary, omitted_for_size: (out.summary.omitted_for_size ?? 0) + 1 };
         }
@@ -351,9 +371,9 @@ export function presentReview(value) {
   }
   const fitsBytes = () => {
     const s = JSON.stringify(out);
-    return Buffer.byteLength(s) <= 7400 && s.length < 7950;
+    return Buffer.byteLength(s) <= maxBytes && s.length < maxChars;
   };
-  const fitsChars = () => JSON.stringify(out).length < 7950;
+  const fitsChars = () => JSON.stringify(out).length < maxChars;
   if (fitsBytes()) return out;
   if (Array.isArray(out.items)) {
     out.items = out.items.map(row => ({

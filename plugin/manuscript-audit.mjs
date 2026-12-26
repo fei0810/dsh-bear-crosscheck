@@ -6,6 +6,7 @@
  */
 import { createHash } from 'node:crypto';
 import { normalizeDoi } from '../src/search/corpus-query.mjs';
+import { formatNonDestructiveBibtex } from './bibtex-patcher.mjs';
 import { detectCitationClaimMismatch, extractInTextCitationContexts } from './citation-context.mjs';
 import { selectCitationsNeedingAbstract } from './citation-abstract-enrich.mjs';
 import { finalizeBatchAuditSize } from './markdown-report.mjs';
@@ -174,7 +175,7 @@ function scanBibtexEntryEnd(text, bodyStart) {
   return i;
 }
 
-function parseBibtexEntries(text, safeOffset = 0) {
+function parseBibtexEntries(text, safeOffset = 0, maxEntries = MAX_BATCH_ENTRIES) {
   const entries = [];
   let totalDetected = 0;
   const headRe = /@([a-zA-Z]+)\s*\{\s*([^,\s{}]+)\s*,/g;
@@ -187,16 +188,19 @@ function parseBibtexEntries(text, safeOffset = 0) {
     const pos = scanBibtexEntryEnd(text, blockStart);
     headRe.lastIndex = pos;
     totalDetected++;
-    if (totalDetected <= safeOffset || entries.length >= MAX_BATCH_ENTRIES) continue;
+    if (totalDetected <= safeOffset || entries.length >= maxEntries) continue;
 
+    const rawBlock = text.slice(m.index, pos);
     const body = text.slice(blockStart, Math.max(blockStart, pos - 1));
     const fields = {};
+    const extraFields = {};
     let idx = 0;
     while (idx < body.length) {
       while (idx < body.length && /[\s,]/.test(body[idx])) idx++;
       const fm = /^([a-zA-Z0-9_-]+)\s*=\s*/.exec(body.slice(idx));
       if (!fm) { idx++; continue; }
-      const fname = fm[1].toLowerCase();
+      const rawName = fm[1];
+      const fname = rawName.toLowerCase();
       idx += fm[0].length;
       let val = '';
       if (body[idx] === '{' || body[idx] === '"') {
@@ -208,7 +212,11 @@ function parseBibtexEntries(text, safeOffset = 0) {
         val = bare ? bare[0] : '';
         idx += val.length;
       }
-      fields[fname] = cleanText(val);
+      const cleanedVal = cleanText(val);
+      fields[fname] = cleanedVal;
+      if (!['title', 'author', 'journal', 'booktitle', 'year', 'doi', 'eprint', 'archiveprefix'].includes(fname) && cleanedVal) {
+        extraFields[rawName] = cleanedVal;
+      }
     }
     const doi = fields.doi ? trimBalancedDoi(fields.doi) : '';
     const arxivAll = [...String(fields.eprint || fields.url || '').matchAll(ARXIV_RE)];
@@ -218,7 +226,8 @@ function parseBibtexEntries(text, safeOffset = 0) {
     const yearMatch = YEAR_RE.exec(fields.year || '');
     entries.push({
       key,
-      raw: cleanText(text.slice(m.index, pos)).slice(0, 280),
+      raw: cleanText(rawBlock).slice(0, 280),
+      rawBlock,
       format: 'bibtex',
       entryType,
       title: fields.title || '',
@@ -228,12 +237,7 @@ function parseBibtexEntries(text, safeOffset = 0) {
       arxiv: stripArxivVersion(arxiv),
       pmid,
       venue: fields.journal || fields.booktitle || '',
-      extraFields: {
-        ...(fields.pages ? { pages: fields.pages } : {}),
-        ...(fields.volume ? { volume: fields.volume } : {}),
-        ...(fields.number ? { number: fields.number } : {}),
-        ...(fields.publisher ? { publisher: fields.publisher } : {}),
-      },
+      extraFields,
     });
   }
   return { entries, totalDetected };
@@ -268,17 +272,19 @@ function extractInlineHints(line, { allowInferredTitle = false } = {}) {
   return { dois, arxivs, pmids, year, author, title: cleanText(title).slice(0, 220) };
 }
 
-export function parseManuscriptCitations(text, format = 'auto', { withMeta = false, offset = 0 } = {}) {
+export function parseManuscriptCitations(text, format = 'auto', { withMeta = false, offset = 0, maxEntries = MAX_BATCH_ENTRIES, externalBibText = '' } = {}) {
   const src = String(text ?? '');
   const safeOffset = Number.isInteger(offset) && offset > 0 ? offset : 0;
+  const cap = Number.isFinite(maxEntries) && maxEntries > 0 ? maxEntries : MAX_BATCH_ENTRIES;
   const detected = detectManuscriptFormat(src, format);
   if (detected === 'bibtex') {
-    const { entries, totalDetected } = parseBibtexEntries(src, safeOffset);
+    const { entries, totalDetected } = parseBibtexEntries(src, safeOffset, cap);
     return withMeta ? { entries, totalDetected, format: detected } : entries;
   }
 
   const entries = [];
   const seen = new Set();
+  const externalDefinedKeys = new Set();
   let totalDetected = 0;
   const pushUnique = item => {
     const dedup = item.doi?.toLowerCase()
@@ -292,8 +298,16 @@ export function parseManuscriptCitations(text, format = 'auto', { withMeta = fal
     if (!dedup || seen.has(dedup)) return;
     seen.add(dedup);
     totalDetected++;
-    if (totalDetected > safeOffset && entries.length < MAX_BATCH_ENTRIES) entries.push(item);
+    if (totalDetected > safeOffset && entries.length < cap) entries.push(item);
   };
+
+  if (externalBibText && String(externalBibText).trim()) {
+    const { entries: extBibEntries } = parseBibtexEntries(String(externalBibText), 0, 1000);
+    for (const bibEntry of extBibEntries) {
+      externalDefinedKeys.add(bibEntry.key);
+      pushUnique(bibEntry);
+    }
+  }
 
 function stripLatexPrivateCmds(input, { collectCites = null } = {}) {
   const src = stripLatexComments(input);
@@ -325,7 +339,7 @@ function stripLatexPrivateCmds(input, { collectCites = null } = {}) {
 
   if (detected === 'latex') {
     const texSrc = stripLatexComments(src);
-    const definedKeys = new Set();
+    const definedKeys = new Set(externalDefinedKeys);
     const bibItemRe = /\\bibitem(?:\[[^\]]*\])?\{([^}]+)\}([\s\S]*?)(?=\\bibitem|\\end\{thebibliography\}|$)/g;
     for (const m of texSrc.matchAll(bibItemRe)) {
       const key = m[1].trim();
@@ -392,52 +406,13 @@ function stripLatexPrivateCmds(input, { collectCites = null } = {}) {
   return withMeta ? { entries, totalDetected, format: detected } : entries;
 }
 
-function escapeBibVal(v) {
-  const s = cleanText(v);
-  let bal = 0;
-  for (const ch of s) {
-    if (ch === '{') bal++;
-    else if (ch === '}') { bal--; if (bal < 0) return s.replace(/[{}]/g, ''); }
-  }
-  return bal === 0 ? s : s.replace(/[{}]/g, '');
-}
-
 export function formatBibtexEntry(entry, canonical = null, usedKeys = null) {
-  const src = canonical ?? entry ?? {};
-  const preserveFallback = canonical && canonical.preprint_upgraded ? false : true;
-  const authors = Array.isArray(src.authors) ? src.authors.join(' and ') : cleanText(src.author || (preserveFallback ? entry?.author : '') || '');
-  const year = src.year ?? (preserveFallback ? entry?.year : null) ?? '';
-  const rawTitle = (canonical && entry?.title && !/[{}]/.test(canonical.title))
-    ? (titleOverlap(entry.title, canonical.title) >= 0.9 ? entry.title : canonical.title)
-    : (src.title || entry?.title || '');
-  const title = escapeBibVal(rawTitle);
-  const venue = escapeBibVal(src.venue || src.journal || (preserveFallback ? entry?.venue : '') || '');
-  const doi = trimBalancedDoi(src.published_doi || src.doi || entry?.doi || '');
-  const firstAuthor = surnameTokens(authors)[0] || 'ref';
-  let key = (entry?.key && !/^(?:ref|tex)_\d+(?:_\d+)?$/.test(entry.key) ? entry.key : `${firstAuthor}${year || ''}`).replace(/[^a-zA-Z0-9_:-]/g, '') || 'ref';
-  if (usedKeys) {
-    let uniq = key;
-    let seq = 1;
-    while (usedKeys.has(uniq)) uniq = `${key}_${++seq}`;
-    usedKeys.add(uniq);
-    key = uniq;
-  }
-  const type = canonical?.published_doi || canonical?.publication_status === 'peer_reviewed'
-    ? 'article'
-    : (entry?.entryType || 'article');
-  const lines = [`@${type}{${key},`];
-  if (title) lines.push(`  title = {${title}},`);
-  if (authors) lines.push(`  author = {${escapeBibVal(authors)}},`);
-  if (venue) lines.push(`  ${type === 'inproceedings' ? 'booktitle' : 'journal'} = {${venue}},`);
-  if (year) lines.push(`  year = {${year}},`);
-  if (entry?.extraFields?.volume) lines.push(`  volume = {${escapeBibVal(entry.extraFields.volume)}},`);
-  if (entry?.extraFields?.number) lines.push(`  number = {${escapeBibVal(entry.extraFields.number)}},`);
-  if (entry?.extraFields?.pages) lines.push(`  pages = {${escapeBibVal(entry.extraFields.pages)}},`);
-  if (entry?.extraFields?.publisher) lines.push(`  publisher = {${escapeBibVal(entry.extraFields.publisher)}},`);
-  if (doi) lines.push(`  doi = {${doi}},`);
-  if (!doi && entry?.arxiv) lines.push(`  eprint = {${entry.arxiv}},`, '  archivePrefix = {arXiv},');
-  lines.push('}');
-  return lines.join('\n');
+  return formatNonDestructiveBibtex(entry, canonical, {
+    usedKeys,
+    titleOverlapFn: titleOverlap,
+    surnameTokensFn: surnameTokens,
+    trimDoiFn: trimBalancedDoi,
+  });
 }
 
 function inferPublishedVersion(entry, hit) {
@@ -498,14 +473,14 @@ function hitMatchesEntry(entry, hit, pubInfo) {
 
 function classifyAuditEntry(entry, lookupResult) {
   if (entry.unresolvedCiteKey) {
-    return { status: 'unverified', reason: `文内引用键 ${entry.key} 缺少对应的 \\bibitem 或 BibTeX 定义，未向外部发送正文检索。`, canonical: null };
+    return { status: 'unverified', uncheckedKind: 'unresolved_key', reason: `文内引用键 ${entry.key} 缺少对应的 \\bibitem 或 BibTeX 定义，未向外部发送正文检索。`, canonical: null };
   }
   if (entry.unresolvedNoId) {
-    return { status: 'unverified', reason: '缺少 DOI / arXiv / PMID，为保护未发表正文未向外部检索，请补充标识符或使用 BibTeX。', canonical: null };
+    return { status: 'unverified', uncheckedKind: 'no_identifier', reason: '缺少 DOI / arXiv / PMID，为保护未发表正文未向外部检索，请补充标识符或使用 BibTeX。', canonical: null };
   }
   const badSyntaxDoi = Boolean(entry.doi) && (!VALID_DOI_RE.test(entry.doi) || SYNTHETIC_DOI_RE.test(entry.doi));
   if (badSyntaxDoi) return { status: 'fabricated_doi', reason: `DOI 格式非法或为占位合成 DOI：${entry.doi}`, canonical: null };
-  if (lookupResult?.transportError) return { status: 'unverified', reason: '检索服务暂时不可用，未能核验此条引用。', canonical: null };
+  if (lookupResult?.transportError) return { status: 'unverified', uncheckedKind: 'transport_error', reason: '检索服务暂时不可用，未能核验此条引用。', canonical: null };
   const rawHit = lookupResult?.hit ?? null;
   const pubInfo = rawHit ? inferPublishedVersion(entry, rawHit) : { isPeerReviewed: false, publishedDoi: '', clearPreprintMeta: false };
   const hit = rawHit && hitMatchesEntry(entry, rawHit, pubInfo) ? rawHit : null;
@@ -515,6 +490,7 @@ function classifyAuditEntry(entry, lookupResult) {
     }
     return {
       status: 'unverified',
+      uncheckedKind: 'not_found',
       reason: entry.doi
         ? `未在已启用来源查到 DOI ${entry.doi}，尚未确认不存在，请人工打开官方链接复核。`
         : '公开学术库暂未检索到精确匹配记录，请补充 DOI 或核对题名作者。',
@@ -601,7 +577,8 @@ function raceWithSignal(promise, signal) {
 
 export async function auditManuscriptCitations({
   draft, sourceFormat = 'auto', offset = 0, lookupPaper, enrichAbstracts = null,
-  maxDraftChars = 24000, sourceFile = null, onFullAudit = null,
+  maxDraftChars = 24000, sourceFile = null, externalBibText = '', linkedBibFiles = [],
+  usedBibKeys = null, maxResultBytes = 7400, onFullAudit = null,
   signal, timeoutMs = 45000, concurrency = 3,
 } = {}) {
   if (typeof draft !== 'string' || !draft.trim() || draft.length > maxDraftChars) {
@@ -609,11 +586,14 @@ export async function auditManuscriptCitations({
   }
   if (signal?.aborted) return { ok: false, status: 'cancelled', error: 'Citation audit cancelled before starting.' };
   const safeOffset = Number.isInteger(offset) && offset > 0 ? offset : 0;
-  const { entries: parsed, totalDetected, format: detectedFormat } = parseManuscriptCitations(draft, sourceFormat, { withMeta: true, offset: safeOffset });
+  const { entries: allEntries, totalDetected, format: detectedFormat } = parseManuscriptCitations(draft, sourceFormat, {
+    withMeta: true, offset: 0, maxEntries: 500, externalBibText,
+  });
+  const parsed = allEntries.slice(safeOffset, safeOffset + MAX_BATCH_ENTRIES);
   if (!parsed.length) {
     return { ok: false, error: safeOffset > 0 && totalDetected > 0 ? `Offset ${safeOffset} exceeds total detected citations (${totalDetected}).` : 'No citations, DOIs, arXiv IDs, PMIDs, structured reference lines, or BibTeX entries were detected in the supplied text.' };
   }
-  const citationContexts = extractInTextCitationContexts(draft, parsed);
+  const { byKey: citationContexts, stats: ctxStats } = extractInTextCitationContexts(draft, allEntries, { withStats: true });
 
   const results = new Array(parsed.length);
   const effectiveTimeout = Math.max(500, timeoutMs);
@@ -657,19 +637,39 @@ export async function auditManuscriptCitations({
     clearTimeout(budgetTimer);
   }
 
-  const usedKeys = new Set();
+  const firstGapIdx = results.findIndex(r => !r);
+  const completedRows = firstGapIdx >= 0 ? results.slice(0, firstGapIdx) : results;
+  const unprocessedCount = parsed.length - completedRows.length;
+
+  const usedKeys = usedBibKeys instanceof Set ? usedBibKeys : new Set();
   const items = [];
   const correctedEntries = [];
+  const uncheckedCounts = { unresolved_key: 0, no_identifier: 0, transport_error: 0, not_found: 0 };
   let doiCompletedCount = 0;
-  for (const row of results) {
-    if (!row) continue;
+  let entriesCheckedAgainstAbstract = 0;
+  let entriesSkippedNoAbstract = 0;
+  let entriesWithoutIntextContext = 0;
+
+  for (const row of completedRows) {
     const { entry } = row;
     let { verdict } = row;
+    if (verdict.uncheckedKind && Object.hasOwn(uncheckedCounts, verdict.uncheckedKind)) {
+      uncheckedCounts[verdict.uncheckedKind] += 1;
+    }
     if (verdict.doiCompleted) doiCompletedCount += 1;
-    if (verdict.status === 'verified' && verdict.canonical && citationContexts.has(entry.key)) {
-      const claimConflict = detectCitationClaimMismatch(entry, verdict.canonical, citationContexts.get(entry.key));
-      if (claimConflict) {
-        verdict = { ...verdict, status: 'claim_mismatch', claimMismatchKind: claimConflict.kind, citingSentence: claimConflict.sentence, reason: claimConflict.reason };
+    if (verdict.status === 'verified' && verdict.canonical) {
+      const entryCtxs = citationContexts.get(entry.key) ?? [];
+      const hasSoleCtx = entryCtxs.some(c => c.soleCitation);
+      if (!hasSoleCtx) {
+        entriesWithoutIntextContext += 1;
+      } else if (cleanText(verdict.canonical.summary || '').length < 60) {
+        entriesSkippedNoAbstract += 1;
+      } else {
+        entriesCheckedAgainstAbstract += 1;
+        const claimConflict = detectCitationClaimMismatch(entry, verdict.canonical, entryCtxs);
+        if (claimConflict) {
+          verdict = { ...verdict, status: 'claim_mismatch', claimMismatchKind: claimConflict.kind, citingSentence: claimConflict.sentence, reason: claimConflict.reason };
+        }
       }
     }
     const canonical = verdict.canonical;
@@ -683,6 +683,7 @@ export async function auditManuscriptCitations({
       key: entry.key, raw: entry.raw,
       claimed: { title: entry.title, author: entry.author, year: entry.year, doi: entry.doi, arxiv: entry.arxiv, pmid: entry.pmid },
       status: verdict.status, reason: verdict.reason,
+      ...(verdict.uncheckedKind ? { unchecked_reason: verdict.uncheckedKind } : {}),
       ...(verdict.doiCompleted ? { doi_completed: true } : {}),
       ...(verdict.claimMismatchKind ? { claim_mismatch_kind: verdict.claimMismatchKind, citing_sentence: verdict.citingSentence } : {}),
       ...(verdict.retracted ? { retracted: true, issues: verdict.issues, note: verdict.note } : {}),
@@ -703,17 +704,28 @@ export async function auditManuscriptCitations({
   const unverified = count('unverified');
   const retracted = count('retracted');
   const verified = count('verified');
-  const remainingAfterSlice = Math.max(0, totalDetected - (safeOffset + parsed.length));
-  const nextOffset = remainingAfterSlice > 0 ? safeOffset + parsed.length : null;
+  const resumeCursor = safeOffset + completedRows.length;
+  const remainingToAudit = Math.max(0, totalDetected - resumeCursor);
+  const truncatedBeyondSlice = Math.max(0, totalDetected - (safeOffset + parsed.length));
+  const nextOffset = remainingToAudit > 0 ? resumeCursor : null;
   const summary = {
-    total: items.length, detected_total: totalDetected, truncated_entries: remainingAfterSlice,
-    unprocessed: parsed.length - items.length, verified,
-    issues: preprintSuperseded + fabricatedDoi + mismatch + claimMismatch + unverified + retracted,
+    total: items.length, detected_total: totalDetected, truncated_entries: truncatedBeyondSlice,
+    unprocessed: unprocessedCount, verified,
+    issues: preprintSuperseded + fabricatedDoi + mismatch + claimMismatch + retracted,
     preprint_superseded: preprintSuperseded, fabricated_doi: fabricatedDoi, mismatch, unverified,
+    ...(unverified > 0 ? { unchecked: uncheckedCounts } : {}),
     ...(retracted > 0 ? { retracted } : {}),
     ...(claimMismatch > 0 ? { claim_mismatch: claimMismatch } : {}),
     ...(doiCompletedCount > 0 ? { doi_completed: doiCompletedCount } : {}),
     ...(abstractsEnriched > 0 ? { abstracts_enriched: abstractsEnriched } : {}),
+    ...(ctxStats.cited_sentences_total > 0 ? {
+      claim_check_coverage: {
+        ...ctxStats,
+        entries_checked_against_abstract: entriesCheckedAgainstAbstract,
+        entries_skipped_no_abstract: entriesSkippedNoAbstract,
+        entries_without_intext_context: entriesWithoutIntextContext,
+      },
+    } : {}),
     ...(safeOffset > 0 ? { offset: safeOffset } : {}),
     ...(nextOffset !== null ? { next_offset: nextOffset } : {}),
   };
@@ -722,17 +734,19 @@ export async function auditManuscriptCitations({
     : '';
   const baseOut = {
     format: 'crosscheck.batch_audit.v1', draft_key: digest(draft),
-    source_format: detectedFormat, ...(sourceFile ? { source_file: sourceFile } : {}),
+    source_format: detectedFormat,
+    ...(sourceFile ? { source_file: sourceFile } : {}),
+    ...(Array.isArray(linkedBibFiles) && linkedBibFiles.length ? { linked_bib_files: linkedBibFiles } : {}),
     summary, items, corrected_bibtex: correctedEntries.join('\n\n'),
     ...(completedRefs ? { completed_references: completedRefs } : {}),
   };
   const fullPayload = {
     ok: !(aborted || signal?.aborted),
-    status: (aborted || signal?.aborted) ? 'cancelled' : (timedOut ? 'partial' : 'completed'),
+    status: (aborted || signal?.aborted) ? 'cancelled' : ((timedOut || unprocessedCount > 0) ? 'partial' : 'completed'),
     ...(aborted || signal?.aborted ? { error: 'Citation audit cancelled.' } : {}),
     id: digest([draft, items.map(i => [i.key, i.status, i.canonical?.doi])]),
     ...baseOut,
   };
   if (typeof onFullAudit === 'function') onFullAudit(structuredClone(fullPayload));
-  return finalizeBatchAuditSize(structuredClone(fullPayload), { formatBibtexEntry });
+  return finalizeBatchAuditSize(structuredClone(fullPayload), { formatBibtexEntry, maxBytes: maxResultBytes });
 }

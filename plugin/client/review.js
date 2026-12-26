@@ -17,61 +17,24 @@ window.__ModuleLoader__.load({
     ];
     const SUPP_TITLE_RE = /^(?:supplemental|supplementary)\s+(?:information|material|materials|data|file|files|figure|table|appendix)\b|^figure\s+\d+\s*[—–-]\s*figure\s+supplement\b|^(?:additional\s+file|multimedia\s+component)\s+\d+\b/i;
     const verdict = { keep: '可保留', revise: '建议改写', omit: '建议移除此处引用', unverified: '待核实' };
-    const css = `
-      .bear-review{box-sizing:border-box;background:var(--dsw-alias-card-fill,#fff);color:var(--dsw-alias-label-primary,#22352f);border:1px solid var(--dsw-alias-border-l2,#cbd8d2);border-radius:var(--dsw-radius-lg,10px);padding:16px;font:14px/1.6 system-ui,sans-serif;overflow-wrap:anywhere}
-      .bear-review *{box-sizing:border-box}.bear-review h3{font-size:16px;margin:0}.bear-review p,.bear-review blockquote{margin:8px 0}
-      .bear-review .actions,.bear-stack>.actions{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin:10px 0 0}
-      .bear-review button,.bear-review a,.bear-stack>.actions button{font:inherit;font-size:13px;color:var(--dsw-alias-label-primary,#205544);background:var(--dsw-alias-bg-layer-3,#fff);border:1px solid var(--dsw-alias-border-l3,#b5cbc2);border-radius:var(--dsw-radius-sm,6px);padding:4px 10px;cursor:pointer;text-decoration:none;transition:background 100ms ease,border-color 100ms ease}
-      .bear-review button:hover,.bear-review a:hover,.bear-stack>.actions button:hover{background:var(--dsw-alias-interactive-bg-hover-solid,#e4f0e9)}
-      .bear-review button[aria-pressed=true]{background:var(--dsw-alias-state-business-tertiary,#e4f0e9);border-color:var(--dsw-alias-state-business-primary,#205544);color:var(--dsw-alias-label-primary,#205544)}
-      .bear-review button:disabled,.bear-stack>.actions button:disabled{opacity:.5;cursor:default}
-      .bear-review .sentence{border-top:1px solid var(--dsw-alias-border-l2,#dce4df);padding:12px 0 4px;margin-top:12px}
-      .bear-review small,.bear-papers p{color:var(--dsw-alias-label-secondary,#53665e)}
-      .bear-review .manuscript{white-space:pre-wrap}.bear-review mark{color:inherit;background:rgba(245,178,39,.26);border-radius:3px;padding:1px 3px}
-      body[data-ds-dark-theme] .bear-review mark{background:rgba(247,173,49,.24);color:var(--dsw-alias-label-primary,#f5f7fa)}
-      .bear-review blockquote{border-inline-start:3px solid var(--dsw-alias-state-business-primary,#75a18e);padding:4px 12px;white-space:pre-wrap;font:15px/1.65 Georgia,serif;color:var(--dsw-alias-label-primary,inherit)}
-      .bear-review textarea,.bear-review input{font:inherit;background:var(--dsw-alias-bg-base,#fff);color:var(--dsw-alias-label-primary,#22352f);border:1px solid var(--dsw-alias-border-l4,#98afa3);border-radius:var(--dsw-radius-sm,6px);padding:6px 8px;width:100%}
-      .bear-papers{padding:10px 14px;margin:8px 0}.bear-papers summary{cursor:pointer;font-weight:600}.bear-papers summary small{font-weight:400}
-      .bear-papers ol{padding-left:22px;margin:0}.bear-papers li{padding:7px 0}.bear-papers li a,.bear-papers li a:hover{font:inherit;color:var(--dsw-alias-link,#185744);background:transparent;text-decoration:underline;text-underline-offset:3px;border:0;padding:0}
-      .bear-papers li small{display:block}.bear-papers p{font-size:13px}
-      .bear-review textarea{min-height:72px}.bear-review .pending{color:var(--dsw-alias-state-warn-label,#835611)}
-      body[data-ds-dark-theme] .bear-review .pending{color:var(--dsw-alias-state-warn-secondary,#f7ad31)}
-      .bear-clues{border-top:1px dashed var(--dsw-alias-border-l2,#dce4df);margin-top:12px;padding-top:10px}
-      .bear-clues ul{margin:6px 0 0;padding-left:18px}.bear-clues li{margin:4px 0}
+    const css = `.bear-review{box-sizing:border-box;background:var(--dsw-alias-card-fill);color:var(--dsw-alias-label-primary,#22352f);border:1px solid var(--dsw-alias-border-l2,#cbd8d2);border-radius:var(--dsw-radius-lg,10px);padding:16px;font:14px/1.6 system-ui,sans-serif;overflow-wrap:anywhere}.bear-review *{box-sizing:border-box}.bear-review h3{font-size:16px;margin:0}.bear-review p,.bear-review blockquote{margin:8px 0}
+      .bear-review .actions,.bear-stack>.actions{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin:10px 0 0}.bear-review button,.bear-review a,.bear-stack>.actions button{font:inherit;font-size:13px;color:var(--dsw-alias-label-primary,#205544);background:var(--dsw-alias-bg-layer-3);border:1px solid var(--dsw-alias-border-l3,#b5cbc2);border-radius:var(--dsw-radius-sm,6px);padding:4px 10px;cursor:pointer;text-decoration:none;transition:background 100ms ease,border-color 100ms ease}
+      .bear-review button:hover,.bear-review a:hover,.bear-stack>.actions button:hover{background:var(--dsw-alias-interactive-bg-hover-solid,#e4f0e9)}.bear-review button[aria-pressed=true]{background:var(--dsw-alias-state-business-tertiary,#e4f0e9);border-color:var(--dsw-alias-state-business-primary,#205544);color:var(--dsw-alias-label-primary,#205544)}.bear-review button:disabled,.bear-stack>.actions button:disabled{opacity:.5;cursor:default}
+      .bear-review .sentence{border-top:1px solid var(--dsw-alias-border-l2,#dce4df);padding:12px 0 4px;margin-top:12px}.bear-review small,.bear-papers p{color:var(--dsw-alias-label-secondary,#53665e)}.bear-review .manuscript{white-space:pre-wrap}.bear-review mark{color:inherit;background:rgba(245,178,39,.26);border-radius:3px;padding:1px 3px}body[data-ds-dark-theme] .bear-review mark{background:rgba(247,173,49,.24);color:var(--dsw-alias-label-primary,#f5f7fa)}
+      .bear-review blockquote{border-inline-start:3px solid var(--dsw-alias-state-business-primary,#75a18e);padding:4px 12px;white-space:pre-wrap;font:15px/1.65 Georgia,serif;color:var(--dsw-alias-label-primary,inherit)}.bear-review textarea,.bear-review input{font:inherit;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary,#22352f);border:1px solid var(--dsw-alias-border-l4,#98afa3);border-radius:var(--dsw-radius-sm,6px);padding:6px 8px;width:100%}
+      .bear-papers{padding:10px 14px;margin:8px 0}.bear-papers summary{cursor:pointer;font-weight:600}.bear-papers summary small{font-weight:400}.bear-papers ol{padding-left:22px;margin:0}.bear-papers li{padding:7px 0}.bear-papers li a,.bear-papers li a:hover{font:inherit;color:var(--dsw-alias-link,#185744);background:transparent;text-decoration:underline;text-underline-offset:3px;border:0;padding:0}.bear-papers li small{display:block}.bear-papers p{font-size:13px}
+      .bear-review textarea{min-height:72px}.bear-review .pending{color:var(--dsw-alias-state-warn-label,#835611)}body[data-ds-dark-theme] .bear-review .pending{color:var(--dsw-alias-state-warn-secondary,#f7ad31)}.bear-clues{border-top:1px dashed var(--dsw-alias-border-l2,#dce4df);margin-top:12px;padding-top:10px}.bear-clues ul{margin:6px 0 0;padding-left:18px}.bear-clues li{margin:4px 0}
       .bear-badge{display:inline-block;font-size:11px;line-height:1.45;font-weight:600;padding:1px 7px;border-radius:4px;margin-right:6px;vertical-align:middle;border:1px solid var(--dsw-alias-border-l3,#b5cbc2);color:var(--dsw-alias-label-secondary,#475a53);background:rgba(127,127,127,.06)}
-      .bear-badge[data-tone=ok]{color:var(--dsw-alias-state-business-primary,#185744);background:rgba(32,85,68,.08);border-color:rgba(32,85,68,.30)}
-      .bear-badge[data-tone=warn]{color:var(--dsw-alias-state-warn-label,#8a4b08);background:rgba(245,178,39,.16);border-color:rgba(217,119,6,.38)}
-      .bear-badge[data-tone=info]{color:#1d4ed8;background:rgba(37,99,235,.08);border-color:rgba(37,99,235,.28)}
-      .bear-badge[data-tone=danger]{color:var(--dsw-alias-state-error-primary,#b42318);background:rgba(217,45,32,.10);border-color:rgba(217,45,32,.40)}
-      body[data-ds-dark-theme] .bear-badge{color:var(--dsw-alias-label-secondary,#c7d2ce);background:rgba(255,255,255,.07);border-color:rgba(255,255,255,.20)}
-      body[data-ds-dark-theme] .bear-badge[data-tone=ok]{color:#6ee7b7;background:rgba(16,185,129,.16);border-color:rgba(52,211,153,.38)}
-      body[data-ds-dark-theme] .bear-badge[data-tone=warn]{color:#fcd34d;background:rgba(245,158,11,.18);border-color:rgba(251,191,36,.42)}
-      body[data-ds-dark-theme] .bear-badge[data-tone=info]{color:#93c5fd;background:rgba(59,130,246,.18);border-color:rgba(96,165,250,.42)}
-      body[data-ds-dark-theme] .bear-badge[data-tone=danger]{color:#fda29b;background:rgba(240,68,56,.20);border-color:rgba(249,112,102,.48)}
-      .bear-review .sentence[data-risk=high]{border-inline-start:3px solid var(--dsw-alias-state-error-primary,#d92d20);padding-inline:10px 8px;background:rgba(217,45,32,.035);border-radius:0 6px 6px 0}
-      body[data-ds-dark-theme] .bear-review .sentence[data-risk=high]{border-inline-start-color:#f97066;background:rgba(240,68,56,.08)}
-      .bear-review .sentence[data-risk=warn]{border-inline-start:3px solid var(--dsw-alias-state-warn-label,#d97706);padding-inline:10px 8px;background:rgba(245,178,39,.05);border-radius:0 6px 6px 0}
-      body[data-ds-dark-theme] .bear-review .sentence[data-risk=warn]{border-inline-start-color:#fbbf24;background:rgba(245,158,11,.08)}
-      .bear-summary-alert{color:var(--dsw-alias-state-error-primary,#b42318);font-weight:600}
-      body[data-ds-dark-theme] .bear-summary-alert{color:#fda29b}
-      .bear-stack{display:flex;flex-direction:column;gap:10px}
-      .bear-review :focus-visible,.bear-cfg :focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#17694d);outline-offset:2px}
-      .bear-cfg{box-sizing:border-box;background:var(--dsw-alias-bg-module-platform,rgba(127,127,127,.10));color:var(--dsw-alias-label-primary,inherit);border:1px solid var(--dsw-alias-border-l3,rgba(127,127,127,.28));border-radius:10px;padding:16px;font:13px/1.6 system-ui,sans-serif;margin:8px 0}
-      .bear-cfg *{box-sizing:border-box}.bear-cfg h4{margin:0 0 8px;font-size:14px;font-weight:600}
-      .bear-cfg .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;margin:10px 0}
-      .bear-cfg label{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--dsw-alias-label-secondary,inherit)}
-      .bear-cfg input:not([type=checkbox]),.bear-cfg select,.bear-cfg textarea{font:inherit;font-size:13px;color:var(--dsw-alias-label-primary,inherit);background:var(--dsw-alias-bg-layer-3,rgba(127,127,127,.12));border:1px solid var(--dsw-alias-border-l4,rgba(127,127,127,.35));border-radius:6px;padding:6px 9px;width:100%}
-      .bear-cfg label.chk{flex-direction:row;align-items:center;gap:8px;font-size:13px;color:var(--dsw-alias-label-primary,inherit);cursor:pointer}
-      .bear-cfg input[type=checkbox]{width:15px;height:15px;accent-color:var(--dsw-alias-state-business-primary,#1f7a5c)}
-      .bear-cfg option{background:var(--dsw-alias-bg-base,#1e1f22);color:var(--dsw-alias-label-primary,inherit)}
-      .bear-cfg .row{display:flex;gap:8px;align-items:center}.bear-cfg .row input{flex:1}
-      .bear-cfg .actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-top:12px}
-      .bear-cfg button{font:inherit;font-size:13px;color:var(--dsw-alias-label-primary,inherit);background:var(--dsw-alias-bg-layer-3,rgba(127,127,127,.15));border:1px solid var(--dsw-alias-border-l4,rgba(127,127,127,.35));border-radius:6px;padding:5px 12px;cursor:pointer}
-      .bear-cfg button.primary{background:var(--dsw-alias-state-business-primary,#1f7a5c);color:#fff;border-color:transparent}
-      .bear-cfg button:disabled{opacity:.5;cursor:default}
-      .bear-cfg details{margin-top:12px;border-top:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.2));padding-top:10px}
-      .bear-cfg summary{cursor:pointer;font-weight:500}.bear-cfg small{display:block;color:var(--dsw-alias-label-tertiary,#888);margin-top:3px}
-    `;
+      .bear-badge[data-tone=ok]{color:var(--dsw-alias-state-business-primary,#185744);background:rgba(32,85,68,.08);border-color:rgba(32,85,68,.30)}.bear-badge[data-tone=warn]{color:var(--dsw-alias-state-warn-label,#8a4b08);background:rgba(245,178,39,.16);border-color:rgba(217,119,6,.38)}.bear-badge[data-tone=info]{color:#1d4ed8;background:rgba(37,99,235,.08);border-color:rgba(37,99,235,.28)}.bear-badge[data-tone=danger]{color:var(--dsw-alias-state-error-primary,#b42318);background:rgba(217,45,32,.10);border-color:rgba(217,45,32,.40)}
+      body[data-ds-dark-theme] .bear-badge{color:var(--dsw-alias-label-secondary,#c7d2ce);background:rgba(255,255,255,.07);border-color:rgba(255,255,255,.20)}body[data-ds-dark-theme] .bear-badge[data-tone=ok]{color:#6ee7b7;background:rgba(16,185,129,.16);border-color:rgba(52,211,153,.38)}body[data-ds-dark-theme] .bear-badge[data-tone=warn]{color:#fcd34d;background:rgba(245,158,11,.18);border-color:rgba(251,191,36,.42)}body[data-ds-dark-theme] .bear-badge[data-tone=info]{color:#93c5fd;background:rgba(59,130,246,.18);border-color:rgba(96,165,250,.42)}body[data-ds-dark-theme] .bear-badge[data-tone=danger]{color:#fda29b;background:rgba(240,68,56,.20);border-color:rgba(249,112,102,.48)}
+      .bear-review .sentence[data-risk=high]{border-inline-start:3px solid var(--dsw-alias-state-error-primary,#d92d20);padding-inline:10px 8px;background:rgba(217,45,32,.035);border-radius:0 6px 6px 0}body[data-ds-dark-theme] .bear-review .sentence[data-risk=high]{border-inline-start-color:#f97066;background:rgba(240,68,56,.08)}
+      .bear-review .sentence[data-risk=warn]{border-inline-start:3px solid var(--dsw-alias-state-warn-label,#d97706);padding-inline:10px 8px;background:rgba(245,178,39,.05);border-radius:0 6px 6px 0}body[data-ds-dark-theme] .bear-review .sentence[data-risk=warn]{border-inline-start-color:#fbbf24;background:rgba(245,158,11,.08)}
+      .bear-summary-alert{color:var(--dsw-alias-state-error-primary,#b42318);font-weight:600}body[data-ds-dark-theme] .bear-summary-alert{color:#fda29b}.bear-stack{display:flex;flex-direction:column;gap:10px}.bear-review :focus-visible,.bear-cfg :focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#17694d);outline-offset:2px}
+      .bear-cfg{box-sizing:border-box;background:var(--dsw-alias-bg-module-platform,rgba(127,127,127,.10));color:var(--dsw-alias-label-primary,inherit);border:1px solid var(--dsw-alias-border-l3,rgba(127,127,127,.28));border-radius:10px;padding:16px;font:13px/1.6 system-ui,sans-serif;margin:8px 0}.bear-cfg *{box-sizing:border-box}.bear-cfg h4{margin:0 0 8px;font-size:14px;font-weight:600}
+      .bear-cfg .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;margin:10px 0}.bear-cfg label{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--dsw-alias-label-secondary,inherit)}.bear-cfg input:not([type=checkbox]),.bear-cfg select,.bear-cfg textarea{font:inherit;font-size:13px;color:var(--dsw-alias-label-primary,inherit);background:var(--dsw-alias-bg-layer-3,rgba(127,127,127,.12));border:1px solid var(--dsw-alias-border-l4,rgba(127,127,127,.35));border-radius:6px;padding:6px 9px;width:100%}
+      .bear-cfg label.chk{flex-direction:row;align-items:center;gap:8px;font-size:13px;color:var(--dsw-alias-label-primary,inherit);cursor:pointer}.bear-cfg input[type=checkbox]{width:15px;height:15px;accent-color:var(--dsw-alias-state-business-primary,#1f7a5c)}.bear-cfg option{background:var(--dsw-alias-bg-base,#1e1f22);color:var(--dsw-alias-label-primary,inherit)}.bear-cfg .row{display:flex;gap:8px;align-items:center}.bear-cfg .row input{flex:1}
+      .bear-cfg .actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-top:12px}.bear-cfg button{font:inherit;font-size:13px;color:var(--dsw-alias-label-primary,inherit);background:var(--dsw-alias-bg-layer-3,rgba(127,127,127,.15));border:1px solid var(--dsw-alias-border-l4,rgba(127,127,127,.35));border-radius:6px;padding:5px 12px;cursor:pointer}.bear-cfg button.primary{background:var(--dsw-alias-state-business-primary,#1f7a5c);color:#fff;border-color:transparent}.bear-cfg button:disabled{opacity:.5;cursor:default}
+      .bear-cfg details{margin-top:12px;border-top:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.2));padding-top:10px}.bear-cfg summary{cursor:pointer;font-weight:500}.bear-cfg small{display:block;color:var(--dsw-alias-label-tertiary,#888);margin-top:3px}`;
     const btn = (label, onClick, extra) => h('button', { type: 'button', onClick, ...extra }, label);
     function highlight(text, focus) {
       const start = focus ? text.indexOf(focus) : -1;
@@ -343,21 +306,26 @@ window.__ModuleLoader__.load({
         try { setMessage(await save(batchAuditMarkdown(audit), 'batch-' + audit.id)); }
         catch (err) { setMessage(err.name === 'AbortError' ? '已取消保存' : '操作未完成：' + err.message); }
       };
+      const cov = s.claim_check_coverage;
       const warnParts = [
         audit.status === 'partial' && '超时部分返回',
+        s.unverified > 0 && `待核实 ${s.unverified}`,
+        Array.isArray(audit.linked_bib_files) && audit.linked_bib_files.length > 0 && `关联 ${audit.linked_bib_files.join(', ')}`,
         s.doi_completed > 0 && `自动补齐 DOI ${s.doi_completed} 条`,
         s.abstracts_enriched > 0 && `补齐摘要 ${s.abstracts_enriched} 条`,
         s.claim_mismatch > 0 && `疑似张冠李戴 ${s.claim_mismatch} 条`,
+        cov && `正文对位 ${cov.entries_checked_against_abstract} 篇（多引跳过 ${cov.skipped_multi_citation_sentences} 句）`,
         s.truncated_entries > 0 && `已核前 ${s.total ?? 0} 条（共 ${s.detected_total ?? (s.total + s.truncated_entries)} 条，剩余 ${s.truncated_entries} 条待续审）`,
-        s.unprocessed > 0 && `${s.unprocessed} 条未处理`,
+        s.unprocessed > 0 && `${s.unprocessed} 条中断待续审`,
         s.omitted_for_size > 0 && `${s.omitted_for_size} 条折叠`,
       ].filter(Boolean);
       const highRiskParts = [
         s.retracted > 0 && `已撤稿 ${s.retracted}`,
         s.fabricated_doi > 0 && `疑似编造 DOI ${s.fabricated_doi}`,
       ].filter(Boolean);
-      const nextOffsetPrompt = Number.isInteger(s.next_offset) && s.truncated_entries > 0
-        ? `请继续调用 bear_review（audit_mode="batch_citations", source_format="${audit.source_format || 'auto'}", offset=${s.next_offset}）核对上一份参考文献中剩余的 ${s.truncated_entries} 条引用。`
+      const remToAudit = Number.isInteger(s.next_offset) ? Math.max(0, (s.detected_total ?? 0) - s.next_offset) : 0;
+      const nextOffsetPrompt = Number.isInteger(s.next_offset) && remToAudit > 0
+        ? `请继续调用 bear_review（audit_mode="batch_citations", source_format="${audit.source_format || 'auto'}", offset=${s.next_offset}）核对上一份参考文献中剩余的 ${remToAudit} 条引用。`
         : '';
       return h('article', { className: 'bear-review', 'aria-label': '参考文献批量核对' }, h('style', null, css),
         h('h3', null, '参考文献批量核对（' + (audit.source_format || 'auto') + '）'),
@@ -380,7 +348,7 @@ window.__ModuleLoader__.load({
               item.corrected_bibtex && btn('复制单条 BibTeX', () => copyText(item.corrected_bibtex, '已复制 BibTeX'))));
         }),
         h('div', { className: 'actions' },
-          nextOffsetPrompt && btn(`复制续审剩余 ${s.truncated_entries} 条指令`, () => copyText(nextOffsetPrompt, '已复制续审指令')),
+          nextOffsetPrompt && btn(`复制续审剩余 ${remToAudit} 条指令`, () => copyText(nextOffsetPrompt, '已复制续审指令')),
           audit.completed_references && btn('复制补齐 DOI 引文列表', () => copyText(audit.completed_references, '已复制补齐 DOI 后的引文列表')),
           audit.corrected_bibtex && btn('复制全部修正 BibTeX', () => copyText(audit.corrected_bibtex, '已复制全部 BibTeX')),
           btn('保存批量核对记录', saveBatch)),
@@ -412,7 +380,7 @@ window.__ModuleLoader__.load({
           offset: chunks[0].offset,
           total: items.length,
           verified,
-          issues: preSup + fabricated + mismatch + claimMis + unverified + retracted,
+          issues: preSup + fabricated + mismatch + claimMis + retracted,
           preprint_superseded: preSup,
           fabricated_doi: fabricated,
           mismatch,
@@ -702,17 +670,21 @@ window.__ModuleLoader__.load({
       const accepted = outs.reduce((sum, { r, st }) => sum + (r.items ?? []).filter((it, i) => isItemAccepted(it, st[i])).length, 0);
       const dirty = outs.reduce((sum, { r, st }) => sum + (r.items ?? []).filter((it, i) => st[i]?.edit != null && st[i].edit !== it.revision).length, 0);
       const expectedTotal = Math.max(sorted.length, ...sorted.map(r => Number.isInteger(r.chunk_total) ? r.chunk_total : 0));
+      const seenIndices = new Set(sorted.map((r, idx) => r.chunk_index ?? (idx + 1)));
+      const missingIndices = [];
+      for (let k = 1; k <= expectedTotal; k++) if (!seenIndices.has(k)) missingIndices.push(k);
+      const hasAllChunks = sorted.length === expectedTotal && missingIndices.length === 0;
       const copy = async (text, ok) => { try { await navigator.clipboard.writeText(text); setMsg(ok); } catch (e) { setMsg('复制失败：' + e.message); } };
       const saveSec = async () => {
         const joined = `# 有据可查 · 长节核对汇总（${sectionId}）\n\n` + outs.map(({ r, md }, idx) => `## 第 ${r.chunk_index ?? idx + 1} 段\n\n${md.record}`).join('\n\n---\n\n');
         try { setMsg(await save(joined, 'section-' + sectionId)); } catch (e) { setMsg(e?.name === 'AbortError' ? '已取消保存' : '导出失败：' + e.message); }
       };
       return h('section', { className: 'bear-review', 'aria-label': '长段落整节汇总' }, h('style', null, css),
-        h('strong', null, `整节汇总（${sectionId}） · 已审 ${sorted.length}/${expectedTotal} 段`),
+        h('strong', null, `整节汇总（${sectionId}） · 已审 ${sorted.length}/${expectedTotal} 段` + (!hasAllChunks && missingIndices.length ? `（尚缺第 ${missingIndices.join('、')} 段）` : '')),
         h('small', { style: { display: 'block' } }, `共 ${totalItems} 句 · 已就绪 ${accepted} / ${verifiedTotal} 句已核实` + (unverified > 0 ? ` · 待核实 ${unverified} 句` : '')),
         h('div', { className: 'actions' },
-          unverified === 0 && btn('复制整节已核段落', () => copy(outs.map(o => o.md.paragraph).join('\n\n'), '已复制整节已核段落'), { disabled: accepted !== verifiedTotal || dirty > 0 }),
-          unverified > 0 && btn('复制整节修订稿（含待核实标记）', () => copy(outs.map(o => o.md.annotatedParagraph).join('\n\n'), '已复制整节修订稿')),
+          unverified === 0 && btn('复制整节已核段落', () => copy(outs.map(o => o.md.paragraph).join('\n\n'), '已复制整节已核段落'), { disabled: !hasAllChunks || accepted !== verifiedTotal || dirty > 0 }),
+          unverified > 0 && hasAllChunks && btn('复制整节修订稿（含待核实标记）', () => copy(outs.map(o => o.md.annotatedParagraph).join('\n\n'), '已复制整节修订稿')),
           unverified > 0 && accepted > 0 && btn(`仅复制整节已核实句（${accepted} 句）`, () => copy(outs.map(o => o.md.verifiedOnlyParagraph).filter(Boolean).join(' '), '已复制整节已核实句')),
           btn('导出整节核对记录', saveSec)),
         msg && h('small', { role: 'status' }, msg));

@@ -1,6 +1,11 @@
 import { visualLocatorText } from './passage-link.mjs';
 import { createHash } from 'node:crypto';
 import { checkBaselineFactors, numericComparisons, reviewExcerpts } from './review-excerpts.mjs';
+import { alignSentenceInDraft, isSafeFormattingGap } from './sentence-align.mjs';
+import { existsSync } from 'node:fs';
+import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { randomBytes } from 'node:crypto';
 import {
   annotateEvidenceCard,
   calculationGate,
@@ -412,18 +417,9 @@ const GATE_CODE_BY_SIGNAL = Object.freeze({
   g4_causal_upgrade: 'G4_causal_upgrade',
 });
 
-function samePaperNumericPool(evidence, cards) {
-  if (!cards?.size) return evidence;
-  const boundBaseUrls = new Set(evidence.map(r => r?.url?.split('#')[0]).filter(Boolean));
-  if (!boundBaseUrls.size) return evidence;
-  const extra = [...cards.values()].filter(c => c?.quote && boundBaseUrls.has(c.open_url?.split('#')[0]));
-  return [...evidence, ...extra];
-}
-
-function diagnosticSignalsForSentence(index, text, evidence, cards = null) {
+function diagnosticSignalsForSentence(index, text, evidence) {
   return evaluateSemanticClaimGates(text, evidence, {
     sentenceIndex: index,
-    numericEvidenceRefs: samePaperNumericPool(evidence, cards),
   }).signals.map(({ sentence, signal, value }) => ({ sentence, signal, ...(value !== undefined ? { value } : {}) }));
 }
 
@@ -492,13 +488,36 @@ function checkSentenceHardGates(index, rawText, strippedProposal, evidence, card
       }
     }
   }
-  // Calibrated G1~G4 semantic & numerical gates (verified < 3% FPR on 240-case adversarial benchmark)
+  // Calibrated G1~G4 semantic & numerical gates: strictly check directly bound excerpts (no silent cross-card numeric pass!)
   const semantic = evaluateSemanticClaimGates(strippedProposal, evidence, {
     sentenceIndex: index,
-    numericEvidenceRefs: samePaperNumericPool(evidence, cards),
   });
   if (!semantic.passed && semantic.signals.length > 0) {
     const first = semantic.signals[0];
+    if (first.signal === 'g1_untraced_number' && cards?.size) {
+      const boundIds = new Set(evidence.map(r => r.id));
+      const boundBaseUrls = new Set(evidence.map(r => r?.url?.split('#')[0]).filter(Boolean));
+      const otherSamePaper = [...cards.values()].filter(c => c?.quote && !boundIds.has(c.evidence_id) && boundBaseUrls.has(c.open_url?.split('#')[0]));
+      if (otherSamePaper.length) {
+        const relaxed = evaluateSemanticClaimGates(strippedProposal, evidence, {
+          sentenceIndex: index,
+          numericEvidenceRefs: [...evidence, ...otherSamePaper],
+        });
+        if (!relaxed.signals.some(s => s.signal === 'g1_untraced_number')) {
+          const hitCardIds = otherSamePaper
+            .filter(c => !evaluateSemanticClaimGates(String(first.value ?? ''), [{ quote: c.quote }]).signals.some(s => s.signal === 'g1_untraced_number'))
+            .map(c => c.evidence_id)
+            .slice(0, 3);
+          const hintIds = hitCardIds.length ? hitCardIds.join(', ') : otherSamePaper[0].evidence_id;
+          return {
+            index,
+            code: 'G1_untraced_number',
+            detail: `Sentence ${index + 1} states a number (${first.value}) that is not in the bound excerpt(s), though it appears in another read card (${hintIds}) from the same paper. Verify that it belongs to the same endpoint/group and explicitly bind that excerpt ID in excerpts, or fix the number / leave text empty with uncertainty.`,
+            downgradeReason: `稿句数值（${first.value}）未出现在当前绑定的原文摘录中（仅见于同篇其他段落，可能属于不同指标或分组），已自动降为待核实。`,
+          };
+        }
+      }
+    }
     return {
       index,
       code: GATE_CODE_BY_SIGNAL[first.signal] || first.signal,
@@ -535,13 +554,14 @@ function manuscriptReview({ owner, args, cards, sessionHits = [], comparisonsByC
   const diagnosticsSignals = [];
   let cursor = 0;
   for (const [i, row] of sentences.entries()) {
-    const original = row?.original ?? (sentences.length === 1 ? draft : '');
-    if (!bounded(original, 4200)) return { ok: false, error: 'Identify each original sentence in the paragraph.' };
-    const at = draft.indexOf(original, cursor);
-    if (at < 0 || draft.slice(cursor, at).trim()) return { ok: false, error: 'Keep the original sentences in order.' };
-    cursor = at + original.length;
+    const submittedOriginal = row?.original ?? (sentences.length === 1 ? draft : '');
+    if (!bounded(submittedOriginal, 4200)) return { ok: false, error: 'Identify each original sentence in the paragraph.' };
+    const aligned = alignSentenceInDraft(draft, cursor, submittedOriginal);
+    if (!aligned) return { ok: false, error: 'Keep the original sentences in order.' };
+    const { at, end: nextCursor, rawOriginal, fuzzyAligned } = aligned;
+    cursor = nextCursor;
     const hasProposedText = typeof row?.text === 'string' && Boolean(row.text.trim());
-    const hintText = hasProposedText ? row.text : original;
+    const hintText = hasProposedText ? row.text : rawOriginal;
     const keys = Array.isArray(row?.excerpts) ? [...new Set(row.excerpts)] : [];
     const refs = keys.map(key => sourceForSentence(key, cards, hintText));
     if (hasProposedText && !row?.uncertainty) {
@@ -564,10 +584,11 @@ function manuscriptReview({ owner, args, cards, sessionHits = [], comparisonsByC
     if (usable) {
       const violation = checkSentenceHardGates(i, row.text, strippedProposal, evidence, cards, comparisonsByCard, sessionHits);
       if (violation) hardViolations.push(violation);
-      diagnosticsSignals.push(...diagnosticSignalsForSentence(i, strippedProposal, evidence, cards));
+      diagnosticsSignals.push(...diagnosticSignalsForSentence(i, strippedProposal, evidence));
     }
-    const decision = usable ? (original === strippedProposal ? 'keep' : 'revise') : 'unverified';
-    const revision = decision === 'unverified' ? '' : strippedProposal;
+    const unchanged = rawOriginal === strippedProposal || (fuzzyAligned && normalized(submittedOriginal) === normalized(strippedProposal));
+    const decision = usable ? (unchanged ? 'keep' : 'revise') : 'unverified';
+    const revision = decision === 'unverified' ? '' : (unchanged ? rawOriginal : strippedProposal);
     const abstractOnlyContext = evidence.some(ref => ref.scope === 'abstract_only')
       || (!evidence.length && sessionHits.some(h => h?.open_access === false || ['abstract', 'metadata_only'].includes(h?.claim_scope)));
     const reason = usable
@@ -581,9 +602,9 @@ function manuscriptReview({ owner, args, cards, sessionHits = [], comparisonsByC
             : abstractOnlyContext
               ? '该文献未开放全文（仅公开摘要/题录，无法核对正文或分表）；若已下载原 PDF，放入本地文献库目录即可免联网定位原页核查。'
               : '暂未在开放原文中定位到直接依据，建议核对原论文或补充链接。';
-    items.push({ original, at, revision, decision, reason, evidence });
+    items.push({ original: rawOriginal, at, revision, decision, reason, evidence });
   }
-  if (draft.slice(cursor).trim()) return { ok: false, error: 'Include every original sentence.' };
+  if (!isSafeFormattingGap(draft.slice(cursor))) return { ok: false, error: 'Include every original sentence.' };
 
   const attemptKey = `${String(owner ?? 'default')}:${digest(normalized(draft))}`;
   if (hardViolations.length) {
@@ -644,10 +665,69 @@ function manuscriptReview({ owner, args, cards, sessionHits = [], comparisonsByC
   return finalizeReviewSize(review, 'Split the paragraph or select shorter decisive passages.');
 }
 
-export function createReviewLedger() {
+export function createReviewLedger({ stateRoot = null, ttlMs = 24 * 60 * 60 * 1000 } = {}) {
   const owners = new Map();
   const comparisonsByCard = new WeakMap();
   const gateAttempts = new Map();
+  const ledgerDir = stateRoot ? join(stateRoot, 'review-ledger') : '';
+  const flushTimers = new Map();
+
+  const recomputeComparisonsForCards = cardsMap => {
+    const byPaper = new Map();
+    for (const c of cardsMap.values()) {
+      const base = c?.open_url?.split('#')[0];
+      if (!base) continue;
+      const arr = byPaper.get(base) ?? [];
+      arr.push(c);
+      byPaper.set(base, arr);
+    }
+    for (const group of byPaper.values()) {
+      if (group.length > 1) {
+        const comps = numericComparisons(group);
+        if (comps.length) for (const c of group) comparisonsByCard.set(c, comps);
+      }
+    }
+  };
+
+  const hydrateReady = ledgerDir
+    ? (async () => {
+        const now = Date.now();
+        for (const name of await readdir(ledgerDir).catch(() => [])) {
+          if (!name.endsWith('.json')) continue;
+          const fp = join(ledgerDir, name);
+          const st = await stat(fp).catch(() => null);
+          if (!st || now - st.mtimeMs > ttlMs) { await unlink(fp).catch(() => {}); continue; }
+          const doc = JSON.parse(await readFile(fp, 'utf8').catch(() => 'null'));
+          if (!doc?.owner || !Array.isArray(doc.cards)) continue;
+          const existing = owners.get(doc.owner) ?? new Map();
+          for (const card of doc.cards) {
+            if (card?.evidence_id && !existing.has(card.evidence_id)) existing.set(card.evidence_id, card);
+          }
+          owners.set(doc.owner, existing);
+          recomputeComparisonsForCards(existing);
+        }
+      })().catch(() => {})
+    : Promise.resolve();
+
+  let disposed = false;
+  function schedulePersist(owner) {
+    if (!ledgerDir || disposed || flushTimers.has(owner)) return;
+    const t = setTimeout(() => {
+      flushTimers.delete(owner);
+      if (disposed || (stateRoot && !existsSync(stateRoot))) return;
+      const cards = owners.get(owner);
+      if (!cards) return;
+      const fp = join(ledgerDir, `${digest(String(owner))}.json`);
+      const tmp = `${fp}.${process.pid}.${randomBytes(3).toString('hex')}.tmp`;
+      const payload = JSON.stringify({ owner, updated_at: Date.now(), cards: [...cards.values()] });
+      void mkdir(ledgerDir, { recursive: true })
+        .then(() => { if (!disposed && existsSync(stateRoot)) return writeFile(tmp, payload, 'utf8'); })
+        .then(() => { if (!disposed && existsSync(tmp)) return rename(tmp, fp); })
+        .catch(() => unlink(tmp).catch(() => {}));
+    }, 35);
+    t.unref?.();
+    flushTimers.set(owner, t);
+  }
 
   function remember(owner, result) {
     if (!owner || !['ready', 'partial', 'abstract_only'].includes(result.status)) return result;
@@ -663,7 +743,7 @@ export function createReviewLedger() {
       cards.delete(id);
       const stable = annotateEvidenceCard({ ...card, evidence_id: id });
       cards.set(id, stable);
-      if (cards.size > 96) cards.delete(cards.keys().next().value);
+      if (cards.size > 256) cards.delete(cards.keys().next().value);
       return stable;
     });
     const baseUrls = new Set(marked.map(c => c.open_url?.split('#')[0]).filter(Boolean));
@@ -680,6 +760,7 @@ export function createReviewLedger() {
       }
     }
     const immediateComparisons = result.wording_check ? numericComparisons(marked) : [];
+    schedulePersist(owner);
     return {
       ...result,
       evidence_cards: marked,
@@ -705,5 +786,11 @@ export function createReviewLedger() {
     return [...(owners.get(owner)?.values() ?? [])];
   }
 
-  return { remember, finish, getCards };
+  function close() {
+    disposed = true;
+    for (const t of flushTimers.values()) clearTimeout(t);
+    flushTimers.clear();
+  }
+
+  return { remember, finish, getCards, ready: hydrateReady, close };
 }

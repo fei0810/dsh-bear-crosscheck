@@ -234,6 +234,7 @@ export async function writeWorkspaceAuditArtifacts({
   reportMarkdown,
   correctedBibtex = '',
   workspaceRoots = [],
+  forbiddenRealPaths = [],
   home = homedir(),
 } = {}) {
   const check = validateRawWorkspacePath(reportPath, ALLOWED_REPORT_EXTS, 'report_path');
@@ -241,11 +242,15 @@ export async function writeWorkspaceAuditArtifacts({
   if (!Array.isArray(workspaceRoots) || !workspaceRoots.length) {
     return { ok: false, error: 'Cannot write report_path: no authorized workspace root is configured.' };
   }
+  const forbiddenSet = new Set((Array.isArray(forbiddenRealPaths) ? forbiddenRealPaths : []).filter(Boolean));
   const absTarget = (check.cleaned.startsWith('~/') || check.cleaned.startsWith('~\\') || isAbsolute(check.cleaned))
     ? expandHome(check.cleaned, home)
     : resolve(workspaceRoots[0], check.cleaned);
   const safeReport = await ensureSafeContainedTarget(absTarget, workspaceRoots, ALLOWED_REPORT_EXTS, 'report_path');
   if (!safeReport.ok) return safeReport;
+  if (forbiddenSet.has(safeReport.finalPath)) {
+    return { ok: false, error: 'Refused report_path: output report path must not overwrite the input manuscript file.' };
+  }
   await atomicWriteText(safeReport.finalPath, String(reportMarkdown ?? ''));
 
   let bibPatchPath = null;
@@ -255,7 +260,7 @@ export async function writeWorkspaceAuditArtifacts({
     const extLen = extname(safeReport.finalPath).length;
     const rawBibTarget = `${safeReport.finalPath.slice(0, safeReport.finalPath.length - extLen)}.corrected.bib`;
     const safeBib = await ensureSafeContainedTarget(rawBibTarget, workspaceRoots, ['.bib'], 'bib_patch_path');
-    if (safeBib.ok) {
+    if (safeBib.ok && !forbiddenSet.has(safeBib.finalPath)) {
       await atomicWriteText(safeBib.finalPath, `${bibBody}\n`);
       bibPatchPath = formatDisplayPath(safeBib.finalPath, workspaceRoots);
       bibBytes = Buffer.byteLength(`${bibBody}\n`, 'utf8');

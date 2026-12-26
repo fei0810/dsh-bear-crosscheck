@@ -1,6 +1,8 @@
-import { appendFileSync, mkdirSync } from 'node:fs';
+import { appendFileSync, mkdirSync, renameSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
+
+const MAX_SHADOW_BYTES = 2 * 1024 * 1024;
 
 const clean = value => String(value ?? '').replace(/\s+/gu, ' ').trim();
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 20);
@@ -44,10 +46,11 @@ function ownerKey(ownerId) {
   return `O${digest(String(ownerId ?? 'default'))}`;
 }
 
-export function createWorkflowShadowLedger({ stateRoot, filename = 'workflow-shadow.jsonl' } = {}) {
+export function createWorkflowShadowLedger({ stateRoot, filename = 'workflow-shadow.jsonl', maxBytes = MAX_SHADOW_BYTES } = {}) {
   const path = stateRoot ? join(stateRoot, filename) : null;
   return {
     path,
+    flush: () => Promise.resolve(),
     record({ ownerId = 'default', tool, args = {}, plan = {}, result = {}, gates = {}, startedAt = null } = {}) {
       if (!path) return null;
       const row = {
@@ -78,6 +81,9 @@ export function createWorkflowShadowLedger({ stateRoot, filename = 'workflow-sha
       };
       try {
         mkdirSync(stateRoot, { recursive: true });
+        try {
+          if (statSync(path).size >= maxBytes) renameSync(path, `${path}.1`);
+        } catch { /* file does not exist yet */ }
         appendFileSync(path, `${JSON.stringify(row)}\n`, 'utf8');
       } catch {
         return null;

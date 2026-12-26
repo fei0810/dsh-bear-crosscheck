@@ -6,6 +6,7 @@
  *   1. 显著性/效应方向反转（polarity_conflict）：如文献摘要明确报告“无显著差异/未能改善”，正文单独引用该文献却宣称“显著降低/显著有效”；
  *   2. 领域主题完全脱节（topic_disjoint）：正文针对单一引文做出具体实证陈述，但与该文献题名+完整摘要零学科词根重叠。
  */
+import { isCrossLingualTopicDisjoint } from './crosslingual-stems.mjs';
 import { evaluateSemanticClaimGates } from './workflow-gates.mjs';
 
 const cleanText = s => String(s ?? '')
@@ -95,13 +96,49 @@ function expandNumericBracketSpec(spec) {
   return nums;
 }
 
+function normAuthorSurname(rawAuthor) {
+  const cleaned = String(rawAuthor ?? '').replace(/[{}]/g, '').trim();
+  if (!cleaned) return '';
+  const first = cleaned.split(/\s+and\s+|[;；、]/i)[0]?.replace(/\s*(?:\bet\.?\s*al\.?|等)\s*$/iu, '').trim() || '';
+  if (!first) return '';
+  if (/^[\u4e00-\u9fff]{2,4}$/u.test(first)) return first;
+  if (/[,，]/.test(first)) {
+    const head = first.split(/[,，]/)[0].trim();
+    if (/^[\u4e00-\u9fff]{2,4}$/u.test(head)) return head;
+    const w = head.split(/\s+/).filter(Boolean);
+    const isVanc = w.length === 2 && /^[A-Z][a-z'-]+$/.test(w[0]) && /^[A-Z]{1,4}$/.test(w[1]);
+    return (isVanc ? w[0] : (w.at(-1) || '')).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  }
+  const words = first.replace(/[.,]+$/, '').split(/\s+/).filter(Boolean);
+  const isVanc = words.length === 2 && /^[A-Z][a-z'-]+$/.test(words[0]) && /^[A-Z]{1,4}$/.test(words[1]);
+  return (isVanc ? words[0] : (words.at(-1) || '')).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+function buildAuthorYearIndex(entries) {
+  const map = new Map();
+  for (const e of entries) {
+    const surname = normAuthorSurname(e.author);
+    const yr = e.year ? String(e.year) : '';
+    if (!surname || surname.length < 2 || !yr) continue;
+    const k = `${surname}:${yr}`;
+    const prev = map.get(k);
+    if (!prev) map.set(k, e.key);
+    else if (prev !== e.key) map.set(k, 'AMBIGUOUS');
+  }
+  return map;
+}
+
 /**
  * 从草稿正文中建立 `entry.key -> [{ sentence, soleCitation }]` 映射。
- * `soleCitation === true` 表示该句仅单独绑定了这一篇文献（未合并 `[1, 2, 3]` 等多引文列表），可安全做极性与主题核对。
+ * 覆盖 `\cite{key}`、`[1]`、Pandoc `[@key]` / `@key` 以及中英文 `(Author et al., Year)`。
+ * `soleCitation === true` 仅在该句引用的全部引用标记唯一指向同一篇文献（无多引、无同姓同年歧义、无未解析同句引文）时成立。
  */
-export function extractInTextCitationContexts(rawDraft, entries = []) {
+export function extractInTextCitationContexts(rawDraft, entries = [], { withStats = false } = {}) {
   const byKey = new Map();
-  if (!rawDraft || !Array.isArray(entries) || !entries.length) return byKey;
+  const stats = { cited_sentences_total: 0, sole_citation_sentences_checked: 0, skipped_multi_citation_sentences: 0 };
+  if (!rawDraft || !Array.isArray(entries) || !entries.length) {
+    return withStats ? { byKey, stats } : byKey;
+  }
 
   const keySet = new Set(entries.map(e => e.key));
   const numToKey = new Map();
@@ -110,42 +147,99 @@ export function extractInTextCitationContexts(rawDraft, entries = []) {
     const n = m ? Number(m[1]) : (idx + 1);
     if (!numToKey.has(n)) numToKey.set(n, e.key);
   });
+  const authorYearMap = buildAuthorYearIndex(entries);
 
   const sentences = splitManuscriptProse(rawDraft);
   for (const sent of sentences) {
     const citedKeysInSent = new Set();
+    let totalCitationsInSent = 0;
+    let sawAmbiguous = false;
 
     // 1. LaTeX \cite{k1, k2}
     for (const cm of sent.matchAll(/\\[a-z]*cite[a-z]*\*?(?:\[[^\]]*\])*\{([^}]+)\}/giu)) {
       for (const k of cm[1].split(',').map(s => s.trim()).filter(Boolean)) {
+        totalCitationsInSent += 1;
         if (keySet.has(k)) citedKeysInSent.add(k);
+        else sawAmbiguous = true;
       }
     }
 
     // 2. Bracketed numbered citations [1] or [1, 3] or [2-4]
     for (const bm of sent.matchAll(/\[(\d{1,3}(?:\s*[,，;；–—-]\s*\d{1,3})*)\]/gu)) {
       for (const num of expandNumericBracketSpec(bm[1])) {
+        totalCitationsInSent += 1;
         const mapped = numToKey.get(num);
         if (mapped) citedKeysInSent.add(mapped);
+        else sawAmbiguous = true;
+      }
+    }
+
+    // 3. Pandoc / Quarto [@key1; @key2] and inline narrative @key
+    for (const pm of sent.matchAll(/\[([^\[\]]*@[a-zA-Z0-9_][a-zA-Z0-9_.:-]*[^\[\]]*)\]/gu)) {
+      for (const km of pm[1].matchAll(/@([a-zA-Z0-9_][a-zA-Z0-9_.:-]*)/gu)) {
+        const k = km[1].replace(/[.,;:]+$/, '');
+        totalCitationsInSent += 1;
+        if (keySet.has(k)) citedKeysInSent.add(k);
+        else sawAmbiguous = true;
+      }
+    }
+    const withoutBrackets = sent.replace(/\[[^\[\]]*\]/g, ' ');
+    for (const im of withoutBrackets.matchAll(/(?:^|[\s(（])@([a-zA-Z0-9_][a-zA-Z0-9_.:-]*)/gu)) {
+      const k = im[1].replace(/[.,;:)+]+$/, '');
+      if (keySet.has(k)) {
+        totalCitationsInSent += 1;
+        citedKeysInSent.add(k);
+      }
+    }
+
+    // 4. Author-Year parenthetical & narrative (English & Chinese)
+    if (authorYearMap.size > 0) {
+      // Parenthetical: (Smith et al., 2020; Wang & Li, 2021a) or （张三 等，2022）
+      for (const paren of sent.matchAll(/[（(]([^()（）]{4,120}\b(?:19|20)\d{2}[a-z]?[^()（）]{0,20})[)）]/gu)) {
+        const clauses = paren[1].split(/[;；]/);
+        for (const cl of clauses) {
+          const enM = /([A-Z][A-Za-z'-]{1,28})(?:\s+(?:et\s+al\.?|(?:&|and)\s+[A-Z][A-Za-z'-]+))?\s*[,，]?\s*((?:19|20)\d{2})[a-z]?/u.exec(cl);
+          const zhM = !enM ? /([\u4e00-\u9fff]{2,4})\s*(?:等|和[\u4e00-\u9fff]{2,4})?\s*[,，]?\s*((?:19|20)\d{2})[a-z]?/u.exec(cl) : null;
+          const m = enM || zhM;
+          if (!m) continue;
+          const normS = enM ? m[1].normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '') : m[1];
+          const mapped = authorYearMap.get(`${normS}:${m[2]}`);
+          if (mapped === 'AMBIGUOUS') { totalCitationsInSent += 1; sawAmbiguous = true; }
+          else if (mapped) { totalCitationsInSent += 1; citedKeysInSent.add(mapped); }
+        }
+      }
+      // Narrative: Smith et al. (2020) / Smith and Lee (2020) / 张三等（2021）
+      for (const nar of sent.matchAll(/(?:\b([A-Z][A-Za-z'-]{1,28})(?:\s+(?:et\s+al\.?|(?:&|and)\s+[A-Z][A-Za-z'-]+))?|([\u4e00-\u9fff]{2,4})(?:\s*等)?)\s*[（(]\s*((?:19|20)\d{2})[a-z]?\s*[)）]/gu)) {
+        const normS = nar[1]
+          ? nar[1].normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '')
+          : nar[2];
+        const mapped = authorYearMap.get(`${normS}:${nar[3]}`);
+        if (mapped === 'AMBIGUOUS') { totalCitationsInSent += 1; sawAmbiguous = true; }
+        else if (mapped) { totalCitationsInSent += 1; citedKeysInSent.add(mapped); }
       }
     }
 
     if (!citedKeysInSent.size) continue;
-    const soleCitation = citedKeysInSent.size === 1;
+    stats.cited_sentences_total += 1;
+    const soleCitation = !sawAmbiguous && citedKeysInSent.size === 1 && totalCitationsInSent <= 2;
+    if (soleCitation) stats.sole_citation_sentences_checked += 1;
+    else stats.skipped_multi_citation_sentences += 1;
+
     const cleanSentence = cleanText(
       sent
         .replace(/\\[a-z]*cite[a-z]*\*?(?:\[[^\]]*\])*\{[^}]+\}/giu, '')
-        .replace(/\[\d{1,3}(?:\s*[,，;；–—-]\s*\d{1,3})*\]/gu, ''),
+        .replace(/\[\d{1,3}(?:\s*[,，;；–—-]\s*\d{1,3})*\]/gu, '')
+        .replace(/\[[^\[\]]*@[a-zA-Z0-9_][a-zA-Z0-9_.:-]*[^\[\]]*\]/gu, ''),
     );
-    if (cleanSentence.length < 14) continue;
+    if (cleanSentence.length < 10) continue;
 
     for (const k of citedKeysInSent) {
       const list = byKey.get(k) ?? [];
-      if (list.length < 4) list.push({ sentence: cleanSentence, soleCitation });
+      if (list.length < 8) list.push({ sentence: cleanSentence, soleCitation });
       byKey.set(k, list);
     }
   }
-  return byKey;
+  return withStats ? { byKey, stats } : byKey;
 }
 
 const STRUCTURED_CONCLUSION_RE = /\b(?:CONCLUSIONS?|INTERPRETATION|SUMMARY)\s*:\s*([\s\S]+)$/iu;
@@ -229,6 +323,14 @@ export function detectCitationClaimMismatch(entry, hit, contexts = []) {
             reason: `疑似引文张冠李戴（主题无关）：文献真实存在（「${paperTitle.slice(0, 44)}」），但题名与摘要同正文引述句无主题交集，请核查引文序号。`,
           };
         }
+      }
+      // Cross-lingual check: Chinese prose sentence citing an English paper (e.g. NSFC grant / Chinese thesis)
+      if (sentStems.zh.size >= 3 && paperStems.en.size >= 10 && isCrossLingualTopicDisjoint(sentence, paperEvidenceText, paperAbstract.length)) {
+        return {
+          kind: 'topic_disjoint',
+          sentence: sentence.slice(0, 140),
+          reason: `疑似跨语种引文张冠李戴（主题无关）：英文文献真实存在（「${paperTitle.slice(0, 52)}${paperTitle.length > 52 ? '…' : ''}」），但其研究领域与中文引述句毫无学科交集，请核查引文序号或键名。`,
+        };
       }
     }
   }

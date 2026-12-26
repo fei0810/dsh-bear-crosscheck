@@ -9,7 +9,8 @@ import { execFileSync } from 'node:child_process';
 import http from 'node:http';
 import { createMcpServer, MCP_VERSION } from '../mcp/server.mjs';
 import { fromEnvConfig } from '../plugin/config.mjs';
-import { createCrossCheckRuntime } from '../plugin/core-runtime.mjs';
+import { createCrossCheckRuntime, resolveStateRoot } from '../plugin/core-runtime.mjs';
+import { readLocalStatsSummary, runDoctorCheck } from '../plugin/local-stats.mjs';
 
 function ensureLoopbackNoProxy(env = process.env) {
   const required = ['127.0.0.1', 'localhost', '::1'];
@@ -83,6 +84,8 @@ if (args.includes('--help') || args.includes('-h')) {
     '',
     'Usage:',
     '  bear-crosscheck-mcp               Start MCP stdio server (open sources by default)',
+    '  bear-crosscheck-mcp --doctor      Run local environment, proxy, workspace & library diagnostics',
+    '  bear-crosscheck-mcp --stats       Print privacy-safe local tool invocation & gate counters',
     '  bear-crosscheck-mcp --print-config Print sample Claude Code / Cursor MCP config JSON',
     '  bear-crosscheck-mcp --version      Print version',
     '',
@@ -101,6 +104,9 @@ if (args.includes('--help') || args.includes('-h')) {
     '  BEAR_ZOTERO_BIB           Path to exported Zotero .bib file',
     '  BEAR_LOCAL_LIBRARY_MAX_FILES  Max local PDFs to index (default 200, range 1-2000)',
     '  BEAR_WORKSPACE_ROOTS      Authorized roots for bear_review file_path / report_path (defaults to safe cwd)',
+    '  BEAR_MCP_RESULT_BYTES     Max MCP JSON result bytes (default 28672, range 7400-65536)',
+    '  BEAR_TOOL_BUDGET_MS       Time budget in ms for multi-batch review calls (default 50000)',
+    '  BEAR_STATS                Set to 0 to disable local privacy-safe counters (default 1)',
     '  BEAR_STATE_DIR            Custom state directory (default ~/.bear-crosscheck/state)',
     '',
   ].join('\n'));
@@ -120,6 +126,22 @@ if (args.includes('--print-config')) {
     },
   };
   process.stdout.write(`${JSON.stringify(sample, null, 2)}\n`);
+  process.exit(0);
+}
+
+if (args.includes('--doctor')) {
+  const { config, resolveCredential } = fromEnvConfig(process.env);
+  const stateRoot = resolveStateRoot(config);
+  const report = await runDoctorCheck({ config, resolveCredential, stateRoot, version: MCP_VERSION, allowCwdRoot: true });
+  process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+  process.exit(report.ok ? 0 : 1);
+}
+
+if (args.includes('--stats')) {
+  const { config } = fromEnvConfig(process.env);
+  const stateRoot = resolveStateRoot(config);
+  const summary = await readLocalStatsSummary(stateRoot);
+  process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
   process.exit(0);
 }
 

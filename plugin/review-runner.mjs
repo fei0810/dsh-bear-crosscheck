@@ -1,7 +1,8 @@
 /**
- * @fileoverview bear_review 统一编排器：受控工作区文件读取、长稿件分块计划、
- * 批量验引多批续审汇总、缺失摘要批量补齐与确定性 Markdown 报告落盘。
+ * @fileoverview bear_review 统一编排器：受控工作区文件读取、外部 `.bib` 自动联审、
+ * 长稿件分块计划与分段原文读取、时间预算保护的多批续审汇总、缺失摘要补齐与报告落盘。
  */
+import { loadLinkedWorkspaceBibs } from './bibtex-patcher.mjs';
 import { resolveRetrievalPlan } from './config.mjs';
 import { enrichMissingCitationAbstracts } from './citation-abstract-enrich.mjs';
 import { userReferencedPath, userSuppliedDraft } from './draft-review.mjs';
@@ -20,12 +21,13 @@ import {
 
 const MAX_AUTO_AUDIT_BATCHES = 4;
 
-function mergeFullBatchReports(batches, sourceFile) {
+function mergeFullBatchReports(batches, sourceFile, linkedBibFiles = [], forcedPartial = false) {
   if (!batches.length) return null;
-  if (batches.length === 1) return batches[0];
+  if (batches.length === 1 && !forcedPartial) return batches[0];
   const items = batches.flatMap(b => b.items ?? []);
   const count = st => items.filter(i => i.status === st).length;
-  const lastSum = batches.at(-1).summary ?? {};
+  const last = batches.at(-1);
+  const lastSum = last.summary ?? {};
   const verified = count('verified');
   const retracted = count('retracted');
   const fabricated = count('fabricated_doi');
@@ -36,9 +38,25 @@ function mergeFullBatchReports(batches, sourceFile) {
   const doiComp = items.filter(i => i.doi_completed).length;
   const absEnriched = batches.reduce((sum, b) => sum + (Number(b.summary?.abstracts_enriched) || 0), 0);
   const unprocessed = batches.reduce((sum, b) => sum + (Number(b.summary?.unprocessed) || 0), 0);
+  const unchecked = { unresolved_key: 0, no_identifier: 0, transport_error: 0, not_found: 0 };
+  for (const it of items) {
+    if (it.unchecked_reason && Object.hasOwn(unchecked, it.unchecked_reason)) unchecked[it.unchecked_reason] += 1;
+  }
+  const firstCov = batches[0].summary?.claim_check_coverage;
+  const mergedCov = firstCov ? {
+    cited_sentences_total: firstCov.cited_sentences_total,
+    sole_citation_sentences_checked: firstCov.sole_citation_sentences_checked,
+    skipped_multi_citation_sentences: firstCov.skipped_multi_citation_sentences,
+    entries_checked_against_abstract: batches.reduce((s, b) => s + (b.summary?.claim_check_coverage?.entries_checked_against_abstract ?? 0), 0),
+    entries_skipped_no_abstract: batches.reduce((s, b) => s + (b.summary?.claim_check_coverage?.entries_skipped_no_abstract ?? 0), 0),
+    entries_without_intext_context: batches.reduce((s, b) => s + (b.summary?.claim_check_coverage?.entries_without_intext_context ?? 0), 0),
+  } : null;
+  const anyPartial = forcedPartial || batches.some(b => b.status === 'partial');
   return {
-    ...batches.at(-1),
+    ...last,
+    status: anyPartial ? 'partial' : last.status,
     ...(sourceFile ? { source_file: sourceFile } : {}),
+    ...(linkedBibFiles.length ? { linked_bib_files: linkedBibFiles } : {}),
     items,
     corrected_bibtex: batches.map(b => b.corrected_bibtex).filter(Boolean).join('\n\n'),
     completed_references: batches.map(b => b.completed_references).filter(Boolean).join('\n'),
@@ -48,15 +66,17 @@ function mergeFullBatchReports(batches, sourceFile) {
       total: items.length,
       unprocessed,
       verified,
-      issues: preSup + fabricated + mismatch + claimMis + unverified + retracted,
+      issues: preSup + fabricated + mismatch + claimMis + retracted,
       preprint_superseded: preSup,
       fabricated_doi: fabricated,
       mismatch,
       unverified,
+      ...(unverified > 0 ? { unchecked } : {}),
       ...(retracted > 0 ? { retracted } : {}),
       ...(claimMis > 0 ? { claim_mismatch: claimMis } : {}),
       ...(doiComp > 0 ? { doi_completed: doiComp } : {}),
       ...(absEnriched > 0 ? { abstracts_enriched: absEnriched } : {}),
+      ...(mergedCov ? { claim_check_coverage: mergedCov } : {}),
     },
   };
 }
@@ -73,7 +93,7 @@ function summarizeChunkList(chunks) {
   }));
 }
 
-async function attachReportArtifact(result, fullReportPayload, { reportPath, workspaceRoots, onReport }) {
+async function attachReportArtifact(result, fullReportPayload, { reportPath, workspaceRoots, forbiddenRealPaths = [], onReport }) {
   const reportMd = fullReportPayload ? renderReviewMarkdownReport(fullReportPayload) : renderReviewMarkdownReport(result);
   if (typeof onReport === 'function' && reportMd) onReport(reportMd);
   if (!reportPath || !result?.ok) return result;
@@ -82,6 +102,7 @@ async function attachReportArtifact(result, fullReportPayload, { reportPath, wor
     reportMarkdown: reportMd,
     correctedBibtex: fullReportPayload?.corrected_bibtex || result?.corrected_bibtex || '',
     workspaceRoots,
+    forbiddenRealPaths,
   });
   if (!writeRes.ok) {
     return {
@@ -121,12 +142,18 @@ export async function executeReviewRequest({
   rememberSessionHits,
   lookupCitationPaper,
   finishSentenceReview,
+  maxResultBytes = 7400,
+  toolBudgetMs = 0,
+  onProgress = null,
   onReport = null,
 }) {
+  const startedAt = Date.now();
   const hasFilePath = typeof args?.file_path === 'string' && Boolean(args.file_path.trim());
+  const hasBibPath = typeof args?.bib_path === 'string' && Boolean(args.bib_path.trim());
   let effectiveDraft = typeof args?.draft === 'string' ? args.draft : '';
   let sourceFile = null;
   let maxDraftChars = 24000;
+  const forbiddenRealPaths = [];
 
   if (hasFilePath) {
     if (Array.isArray(sessionMessages) && !userReferencedPath(sessionMessages, args.file_path)) {
@@ -140,6 +167,7 @@ export async function executeReviewRequest({
     effectiveDraft = readRes.content;
     sourceFile = readRes.relativePath;
     maxDraftChars = DEFAULT_MAX_WORKSPACE_CHARS;
+    forbiddenRealPaths.push(readRes.realPath);
   } else if (Array.isArray(sessionMessages) && !userSuppliedDraft(sessionMessages, effectiveDraft)) {
     return {
       ok: false,
@@ -157,6 +185,31 @@ export async function executeReviewRequest({
     if (signal?.aborted) {
       return { ok: false, status: 'cancelled', error: 'Citation audit cancelled before starting.' };
     }
+
+    // Auto-discover external \bibliography{...} / \addbibresource{...} / YAML bibliography or explicit bib_path!
+    let externalBibText = '';
+    let linkedBibFiles = [];
+    const isBibInput = sourceFile?.toLowerCase().endsWith('.bib') || args?.source_format === 'bibtex';
+    if (!isBibInput && (hasFilePath || hasBibPath) && workspaceRoots.length) {
+      if (hasBibPath && Array.isArray(sessionMessages) && !userReferencedPath(sessionMessages, args.bib_path)) {
+        return { ok: false, error: 'Refused bib_path not referenced in user message.' };
+      }
+      const linked = await loadLinkedWorkspaceBibs({
+        manuscriptText: effectiveDraft,
+        sourceRelativePath: sourceFile || '',
+        explicitBibPath: hasBibPath ? args.bib_path : '',
+        workspaceRoots,
+        readDraftFile: async (p, opts) => {
+          const r = await readWorkspaceDraftFile(p, opts);
+          if (r.ok) forbiddenRealPaths.push(r.realPath);
+          return r;
+        },
+      });
+      if (!linked.ok) return { ok: false, error: linked.error };
+      externalBibText = linked.combinedBibText;
+      linkedBibFiles = linked.bibFiles;
+    }
+
     let openProviders = [];
     let livePlan = null;
     let mod = null;
@@ -171,7 +224,9 @@ export async function executeReviewRequest({
     const prefetchSlice = async sliceOffset => {
       if (typeof mod?.batchLookupCitationsFromProviders !== 'function') return;
       try {
-        const entries = parseManuscriptCitations(effectiveDraft, args.source_format ?? 'auto', { offset: sliceOffset });
+        const entries = parseManuscriptCitations(effectiveDraft, args.source_format ?? 'auto', {
+          offset: sliceOffset, externalBibText,
+        });
         const toPrefetch = entries.filter(e => {
           if (!e || e.unresolvedCiteKey || e.unresolvedNoId) return false;
           if (e.doi && (!/^10\.\d{4,9}\/\S+$/i.test(e.doi) || /^10\.0\d{3}\//.test(e.doi))) return false;
@@ -216,11 +271,21 @@ export async function executeReviewRequest({
     const startOffset = Number.isInteger(args?.offset) && args.offset > 0 ? args.offset : 0;
     const maxBatches = autoAll ? MAX_AUTO_AUDIT_BATCHES : 1;
     const fullBatches = [];
+    const sharedUsedBibKeys = new Set();
     let currentOffset = startOffset;
     let lastCompact = null;
+    let budgetStoppedEarly = false;
 
     for (let batchIdx = 0; batchIdx < maxBatches; batchIdx++) {
       if (signal?.aborted) break;
+      const elapsed = Date.now() - startedAt;
+      if (batchIdx > 0 && toolBudgetMs > 0 && elapsed > toolBudgetMs - 5500) {
+        budgetStoppedEarly = true;
+        break;
+      }
+      const sliceBudgetMs = toolBudgetMs > 0
+        ? Math.max(1200, toolBudgetMs - elapsed - 800)
+        : 45000;
       await prefetchSlice(currentOffset);
       let capturedFull = null;
       const res = await auditManuscriptCitations({
@@ -229,40 +294,74 @@ export async function executeReviewRequest({
         offset: currentOffset,
         maxDraftChars,
         sourceFile,
-        enrichAbstracts: effectiveEnrich,
+        externalBibText,
+        linkedBibFiles,
+        usedBibKeys: sharedUsedBibKeys,
+        maxResultBytes,
+        timeoutMs: sliceBudgetMs,
         onFullAudit: full => { capturedFull = full; },
         signal,
         lookupPaper: effectiveLookup,
       });
       if (capturedFull) fullBatches.push(capturedFull);
       lastCompact = res;
-      if (!res?.ok || !autoAll || !Number.isInteger(res.summary?.next_offset) || res.summary.truncated_entries <= 0) {
+      const doneSoFar = fullBatches.reduce((sum, b) => sum + (b.items?.length ?? 0), 0);
+      const totalDet = res?.summary?.detected_total ?? doneSoFar;
+      onProgress?.({
+        progress: doneSoFar,
+        total: totalDet,
+        message: `Audited ${doneSoFar}/${totalDet} citations`,
+      });
+      if (!res?.ok || res.status === 'partial' || !autoAll || !Number.isInteger(res.summary?.next_offset)) {
         break;
       }
       currentOffset = res.summary.next_offset;
     }
 
-    const mergedFull = mergeFullBatchReports(fullBatches, sourceFile);
+    const mergedFull = mergeFullBatchReports(fullBatches, sourceFile, linkedBibFiles, budgetStoppedEarly);
     let finalResult = lastCompact;
-    if (autoAll && mergedFull && fullBatches.length > 1) {
-      finalResult = finalizeBatchAuditSize(structuredClone(mergedFull), { formatBibtexEntry });
+    if (mergedFull && (fullBatches.length > 1 || budgetStoppedEarly)) {
+      finalResult = finalizeBatchAuditSize(structuredClone(mergedFull), { formatBibtexEntry, maxBytes: maxResultBytes });
     }
-    return attachReportArtifact(finalResult, mergedFull, { reportPath, workspaceRoots, onReport });
+    return attachReportArtifact(finalResult, mergedFull, { reportPath, workspaceRoots, forbiddenRealPaths, onReport });
   }
 
-  // Sentence mode: support long-file chunk planning and targeted chunk extraction.
+  // Sentence mode: support long-file chunk planning, raw chunk inspection, and targeted chunk verification.
   const chunks = splitDraftIntoChunks(effectiveDraft, { maxSentences: 8, maxChars: 4200 });
   const hasExplicitChunk = Number.isInteger(args?.chunk_index) && args.chunk_index >= 1;
+  const resolvedSectionId = (typeof args?.section_id === 'string' && args.section_id.trim())
+    || (sourceFile ? sourceFile.replace(/[^a-zA-Z0-9_.:-]/g, '_').slice(0, 48) : 'section');
+
   if (hasFilePath && !Array.isArray(args?.sentences) && !hasExplicitChunk) {
     const planResult = {
       ok: true,
       format: 'crosscheck.section_plan.v1',
       ...(sourceFile ? { source_file: sourceFile } : {}),
-      section_id: (typeof args?.section_id === 'string' && args.section_id.trim()) || (sourceFile ? sourceFile.replace(/[^a-zA-Z0-9_.:-]/g, '_').slice(0, 48) : 'section'),
+      section_id: resolvedSectionId,
       total_chunks: chunks.length,
       chunks: summarizeChunkList(chunks),
     };
-    return attachReportArtifact(planResult, planResult, { reportPath, workspaceRoots, onReport });
+    return attachReportArtifact(planResult, planResult, { reportPath, workspaceRoots, forbiddenRealPaths, onReport });
+  }
+
+  if (hasFilePath && hasExplicitChunk && !Array.isArray(args?.sentences)) {
+    const target = chunks[args.chunk_index - 1];
+    if (!target) {
+      return { ok: false, error: `chunk_index ${args.chunk_index} is out of range (1..${chunks.length || 1}).` };
+    }
+    const chunkView = {
+      ok: true,
+      format: 'crosscheck.section_chunk.v1',
+      ...(sourceFile ? { source_file: sourceFile } : {}),
+      section_id: resolvedSectionId,
+      chunk_index: target.chunk_index,
+      chunk_total: target.chunk_total,
+      char_start: target.char_start,
+      char_end: target.char_end,
+      sentence_count: target.sentence_count,
+      draft: target.text,
+    };
+    return attachReportArtifact(chunkView, chunkView, { reportPath, workspaceRoots, forbiddenRealPaths, onReport });
   }
 
   let sentenceDraft = effectiveDraft;
@@ -274,7 +373,7 @@ export async function executeReviewRequest({
     }
     sentenceDraft = target.text;
     chunkMeta = {
-      section_id: (typeof args?.section_id === 'string' && args.section_id.trim()) || (sourceFile ? sourceFile.replace(/[^a-zA-Z0-9_.:-]/g, '_').slice(0, 48) : 'section'),
+      section_id: resolvedSectionId,
       chunk_index: target.chunk_index,
       chunk_total: target.chunk_total,
       ...(sourceFile ? { source_file: sourceFile } : {}),
@@ -284,5 +383,5 @@ export async function executeReviewRequest({
   }
 
   const sentenceRes = finishSentenceReview(ownerId, { ...args, ...chunkMeta, draft: sentenceDraft });
-  return attachReportArtifact(sentenceRes, sentenceRes, { reportPath, workspaceRoots, onReport });
+  return attachReportArtifact(sentenceRes, sentenceRes, { reportPath, workspaceRoots, forbiddenRealPaths, onReport });
 }

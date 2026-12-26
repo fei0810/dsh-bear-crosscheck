@@ -11,10 +11,12 @@ import { createHash } from 'node:crypto';
 import { TOOL_CONTRACTS } from '../plugin/contracts.mjs';
 import { QA_GUIDANCE, presentRead, presentReview, summarizeSearch } from '../plugin/qa-presentation.mjs';
 
-export const MCP_VERSION = '3.10.0';
-const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2025-03-26', '2024-11-05']);
+export const MCP_VERSION = '3.11.0';
+const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2025-06-18', '2025-03-26', '2024-11-05']);
 const MAX_MCP_FRAME_BYTES = 8 * 1024 * 1024;
 const MAX_HEADER_BYTES = 16 * 1024;
+const DEFAULT_MCP_RESULT_BYTES = 28 * 1024;
+const DEFAULT_MCP_TOOL_BUDGET_MS = 50_000;
 const sha256 = v => createHash('sha256').update(String(v ?? '')).digest('hex');
 
 const TOOL_ANNOTATIONS = Object.freeze({
@@ -128,8 +130,12 @@ export function createMcpServer({
   output = process.stdout,
   errorLog = line => process.stderr.write(`${line}\n`),
   ownerId = 'mcp-default',
+  maxResultBytes = Number(process.env.BEAR_MCP_RESULT_BYTES) || DEFAULT_MCP_RESULT_BYTES,
+  toolBudgetMs = Number(process.env.BEAR_TOOL_BUDGET_MS) || DEFAULT_MCP_TOOL_BUDGET_MS,
 } = {}) {
   if (!runtime) throw new Error('createMcpServer requires runtime');
+  const effectiveMaxBytes = Math.max(7400, Math.min(65536, Math.trunc(maxResultBytes) || DEFAULT_MCP_RESULT_BYTES));
+  const effectiveToolBudgetMs = Math.max(0, Math.min(300_000, Math.trunc(toolBudgetMs) || DEFAULT_MCP_TOOL_BUDGET_MS));
 
   let framing = null; // 'jsonl' | 'lsp'
   let buffer = Buffer.alloc(0);
@@ -218,6 +224,21 @@ export function createMcpServer({
           send(jsonRpcError(id, -32602, `Unknown tool: ${String(toolName ?? '')}`));
           return;
         }
+        const progressToken = params?._meta?.progressToken;
+        const emitProgress = progressToken !== undefined && progressToken !== null
+          ? ({ progress, total, message }) => {
+              send({
+                jsonrpc: '2.0',
+                method: 'notifications/progress',
+                params: {
+                  progressToken,
+                  progress,
+                  ...(Number.isFinite(total) ? { total } : {}),
+                  ...(message ? { message } : {}),
+                },
+              });
+            }
+          : null;
         const ac = new AbortController();
         inflight.set(id, ac);
         try {
@@ -226,10 +247,10 @@ export function createMcpServer({
           let reportMd = '';
           if (toolName === 'bear_search') {
             raw = await runtime.search(args, { ownerId, callId: String(id), signal: ac.signal });
-            rendered = summarizeSearch(raw);
+            rendered = summarizeSearch(raw, { maxBytes: effectiveMaxBytes });
           } else if (toolName === 'bear_read') {
             raw = await runtime.read(args, { ownerId, signal: ac.signal });
-            rendered = presentRead(raw);
+            rendered = presentRead(raw, { maxBytes: effectiveMaxBytes });
           } else {
             const draftNorm = String(args?.draft ?? '').replace(/\s+/gu, ' ').trim();
             if (draftNorm && (recentReviewOutputs.has(sha256(draftNorm)) || /"format"\s*:\s*"crosscheck\.review\.v1"/.test(draftNorm))) {
@@ -239,6 +260,9 @@ export function createMcpServer({
                 ownerId,
                 sessionMessages: null,
                 signal: ac.signal,
+                maxResultBytes: effectiveMaxBytes,
+                toolBudgetMs: effectiveToolBudgetMs,
+                onProgress: emitProgress,
                 onReport: md => { reportMd = md; },
               });
             }
@@ -260,17 +284,18 @@ export function createMcpServer({
                 }
               }
             }
-            rendered = presentReview(raw);
+            rendered = presentReview(raw, { maxBytes: effectiveMaxBytes });
           }
           const isError = Boolean(raw?.ok === false && (raw?.error || raw?.status === 'cancelled'));
           const text = JSON.stringify(rendered);
           const wantsMdBlock = toolName === 'bear_review'
             && raw?.ok === true
             && Boolean(reportMd)
-            && Boolean(args?.file_path || args?.report_path || args?.output_format === 'markdown');
+            && args?.output_format !== 'json'
+            && Boolean(args?.output_format === 'markdown' || args?.file_path || args?.report_path);
           const mdContent = wantsMdBlock
-            ? (reportMd.length > 16000
-                ? `${reportMd.slice(0, 15800)}\n\n…（报告较长已截断${raw?.report_artifacts?.report_path ? `，完整版见 ${raw.report_artifacts.report_path}` : '，可传入 report_path 保存完整报告'}）`
+            ? (reportMd.length > 32000
+                ? `${reportMd.slice(0, 31800)}\n\n…（报告较长已截断${raw?.report_artifacts?.report_path ? `，完整版见 ${raw.report_artifacts.report_path}` : '，可传入 report_path 保存完整报告'}）`
                 : reportMd)
             : '';
           send(jsonRpcResult(id, {

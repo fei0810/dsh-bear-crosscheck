@@ -1,6 +1,6 @@
 {
   "name": "dsh-bear-crosscheck",
-  "version": "3.10.0",
+  "version": "3.11.0",
   "author": "@熊言熊语 (WeChat: kaopu_bear)",
   "license": "Apache-2.0",
   "homepage": "https://github.com/fei0810/dsh-bear-crosscheck#readme",
@@ -35,6 +35,7 @@
   },
   "scripts": {
     "check": "node scripts/check-package.mjs",
+    "bench": "node bench/run.mjs",
     "test": "node scripts/check-package.mjs && node --test --test-concurrency=1 tests/*.mjs"
   },
   "publishConfig": {
@@ -42,7 +43,7 @@
   },
   "engines": {
     "dsh": ">=0.2.3-alpha.2 <0.4.0",
-    "node": ">=24"
+    "node": ">=20.12.0"
   },
   "dsh": {
     "bundle": {

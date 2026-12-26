@@ -24,6 +24,7 @@ import {
 } from './manuscript-audit.mjs';
 import { createOpenAccessReader } from './open-access-reader.mjs';
 import { createLocalLibrary } from './local-library.mjs';
+import { createLocalStatsRecorder } from './local-stats.mjs';
 import { coversPrimaryAnalysisSamples, hasSampleCounts, primaryQueryTerms } from './passage-link.mjs';
 import { runRead } from './read.mjs';
 import { extractStudySignals } from './qa-presentation.mjs';
@@ -117,7 +118,8 @@ export function createCrossCheckRuntime({
   };
   getPaidBudget(initialConfig, 'default');
   const externalReader = injectedReader ?? createOpenAccessReader({ stateRoot });
-  const reviews = createReviewLedger();
+  const reviews = createReviewLedger({ stateRoot });
+  const localStats = createLocalStatsRecorder({ stateRoot });
   const papersFor = sessionPaperHistory(stateRoot);
   const mcpPaperSessions = new Map();
   const getMcpPaperSession = ownerId => {
@@ -178,6 +180,12 @@ export function createCrossCheckRuntime({
       result,
       gates,
       startedAt: meta.startedAt,
+    });
+    localStats.record({
+      tool,
+      args: meta.args ?? {},
+      result,
+      elapsedMs: Number.isFinite(meta.startedAt) ? Math.max(0, Date.now() - meta.startedAt) : 0,
     });
     const taskKey = workflowTaskKey(tool, meta.args ?? {});
     const history = workflowHistoryByOwner.get(ownerId) ?? [];
@@ -679,11 +687,16 @@ export function createCrossCheckRuntime({
     return result;
   }
 
-  function review(args = {}, { ownerId = 'default', callId = '', agent, sessionMessages = null, signal, lookupPaper = null, enrichAbstracts = null, onReport = null } = {}) {
+  function review(args = {}, {
+    ownerId = 'default', callId = '', agent, sessionMessages = null, signal,
+    lookupPaper = null, enrichAbstracts = null, maxResultBytes = 7400, toolBudgetMs = 0,
+    onProgress = null, onReport = null,
+  } = {}) {
     const workflowStartedAt = Date.now();
     const workflowPlan = planCrossCheckWorkflow({ tool: 'review', args, state: workflowState(ownerId, 'review', args) });
     const finish = result => attachWorkflowResult('review', result, workflowPlan, ownerId, { args, startedAt: workflowStartedAt });
     const hasFilePath = typeof args?.file_path === 'string' && Boolean(args.file_path.trim());
+    const hasBibPath = typeof args?.bib_path === 'string' && Boolean(args.bib_path.trim());
     const hasReportPath = typeof args?.report_path === 'string' && Boolean(args.report_path.trim());
     // Preserve synchronous DSH guard and plain in-memory sentence reviews.
     if (!hasFilePath && Array.isArray(sessionMessages) && !userSuppliedDraft(sessionMessages, args?.draft)) {
@@ -692,12 +705,13 @@ export function createCrossCheckRuntime({
         error: 'No matching user-supplied manuscript. Answer the research question directly with its limits and paper links. Do not retry this tool with your answer.',
       });
     }
-    if (args?.audit_mode !== 'batch_citations' && !hasFilePath && !hasReportPath) {
+    if (args?.audit_mode !== 'batch_citations' && !hasFilePath && !hasBibPath && !hasReportPath) {
       const res = reviews.finish(ownerId, args, sessionHitsByOwner.get(ownerId) ?? []);
       if (typeof onReport === 'function' && res?.ok) onReport(renderReviewMarkdownReport(res));
       return finish(res);
     }
     return (async () => {
+      await reviews.ready;
       const cfgRoots = Array.isArray(injectedWorkspaceRoots) ? injectedWorkspaceRoots : (currentConfig().storage?.workspace_roots ?? []);
       const workspaceRoots = await resolveWorkspaceRoots({
         configuredRoots: cfgRoots,
@@ -724,12 +738,18 @@ export function createCrossCheckRuntime({
         rememberSessionHits,
         lookupCitationPaper,
         finishSentenceReview: (oid, reviewArgs) => reviews.finish(oid, reviewArgs, sessionHitsByOwner.get(oid) ?? []),
+        maxResultBytes,
+        toolBudgetMs,
+        onProgress,
         onReport,
       });
     })().then(finish);
   }
 
   function dispose() {
+    reviews.close?.();
+    void workflowShadow.flush?.();
+    void localStats.flush?.();
     try { externalReader?.dispose?.(); } catch { /* ignore cleanup error */ }
   }
 

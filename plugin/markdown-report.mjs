@@ -49,6 +49,24 @@ export function joinBibEntriesWithinLimit(bibList, maxChars = 1800) {
   return kept.join('\n\n');
 }
 
+const HIGH_PRIORITY_STATUSES = new Set(['retracted', 'fabricated_doi', 'claim_mismatch', 'author_year_mismatch', 'title_mismatch', 'preprint_superseded']);
+const STATUS_EVICT_GROUPS = [
+  new Set(['verified']),
+  new Set(['unverified']),
+  new Set(['preprint_superseded', 'author_year_mismatch', 'title_mismatch']),
+  new Set(['claim_mismatch']),
+];
+
+function dropLowestPriorityAuditItem(items) {
+  for (const group of STATUS_EVICT_GROUPS) {
+    for (let i = items.length - 1; i >= 0; i--) {
+      if (group.has(items[i]?.status)) { items.splice(i, 1); return true; }
+    }
+  }
+  if (items.length > 0) { items.pop(); return true; }
+  return false;
+}
+
 export function finalizeBatchAuditSize(audit, { formatBibtexEntry, maxBytes = 7400 } = {}) {
   const fits = () => Buffer.byteLength(JSON.stringify(audit)) <= maxBytes;
   if (fits()) return audit;
@@ -65,7 +83,7 @@ export function finalizeBatchAuditSize(audit, { formatBibtexEntry, maxBytes = 74
   if (fits()) return audit;
   if (typeof formatBibtexEntry === 'function') {
     const issueBibs = audit.items
-      .filter(i => i.status !== 'verified' && i.status !== 'retracted' && i.canonical?.doi)
+      .filter(i => HIGH_PRIORITY_STATUSES.has(i.status) && i.status !== 'retracted' && i.canonical?.doi)
       .map(i => formatBibtexEntry({ key: i.key, entryType: 'article' }, i.canonical));
     audit.corrected_bibtex = joinBibEntriesWithinLimit(issueBibs, 1800);
     if (fits()) return audit;
@@ -99,7 +117,7 @@ export function finalizeBatchAuditSize(audit, { formatBibtexEntry, maxBytes = 74
   if (fits()) return audit;
   let omitted = 0;
   while (audit.items.length > 0 && !fits()) {
-    audit.items.pop();
+    dropLowestPriorityAuditItem(audit.items);
     omitted++;
     audit.summary.omitted_for_size = omitted;
   }
@@ -112,15 +130,21 @@ export function finalizeBatchAuditSize(audit, { formatBibtexEntry, maxBytes = 74
 
 export function renderBatchAuditMarkdown(audit = {}) {
   const s = audit.summary ?? {};
+  const cov = s.claim_check_coverage;
+  const unchk = s.unchecked;
   const lines = [
     '# Bear CrossCheck · 参考文献批量核验报告',
     '',
     ...(audit.source_file ? [`- **来源文件**：\`${audit.source_file}\``] : []),
+    ...(Array.isArray(audit.linked_bib_files) && audit.linked_bib_files.length ? [`- **自动关联书目库**：${audit.linked_bib_files.map(f => `\`${f}\``).join('、')}`] : []),
     `- **识别格式**：\`${audit.source_format || 'auto'}\``,
-    `- **核验统计**：共 ${s.total ?? audit.items?.length ?? 0} 条（总检出 ${s.detected_total ?? s.total ?? 0} 条）· 已核验 ${s.verified ?? 0}${s.doi_completed ? `（自动补齐 DOI ${s.doi_completed}）` : ''} · 问题 ${s.issues ?? 0}`,
-    `- **问题分布**：已撤稿 ${s.retracted ?? 0} · 疑似编造 DOI ${s.fabricated_doi ?? 0} · 疑似张冠李戴 ${s.claim_mismatch ?? 0} · 作者/年份/题名不符 ${s.mismatch ?? 0} · 预印本已正式发表 ${s.preprint_superseded ?? 0} · 待核实 ${s.unverified ?? 0}`,
+    `- **核验统计**：共 ${s.total ?? audit.items?.length ?? 0} 条（总检出 ${s.detected_total ?? s.total ?? 0} 条）· 已核验 ${s.verified ?? 0}${s.doi_completed ? `（自动补齐 DOI ${s.doi_completed}）` : ''} · 发现问题 ${s.issues ?? 0} · 待核实 ${s.unverified ?? 0}`,
+    `- **问题分布**：已撤稿 ${s.retracted ?? 0} · 疑似编造 DOI ${s.fabricated_doi ?? 0} · 疑似张冠李戴 ${s.claim_mismatch ?? 0} · 作者/年份/题名不符 ${s.mismatch ?? 0} · 预印本已正式发表 ${s.preprint_superseded ?? 0}`,
+    ...(unchk ? [`- **待核实原因拆分**：未关联定义键 ${unchk.unresolved_key ?? 0} · 缺标识符保护跳过 ${unchk.no_identifier ?? 0} · 检索服务异常 ${unchk.transport_error ?? 0} · 公开库未命中 ${unchk.not_found ?? 0}`] : []),
+    ...(cov ? [`- **正文引述核查覆盖度**：识别含引文句 ${cov.cited_sentences_total} 句（单引句核查 ${cov.sole_citation_sentences_checked} 句 · 多引/歧义句跳过 ${cov.skipped_multi_citation_sentences} 句）；已对照摘要核查 ${cov.entries_checked_against_abstract} 篇 · 缺摘要未核查 ${cov.entries_skipped_no_abstract} 篇`] : []),
     ...(s.abstracts_enriched ? [`- **摘要补齐**：已为 ${s.abstracts_enriched} 条无摘要高权威引用补拉 PubMed/Europe PMC 摘要完成张冠李戴联审`] : []),
-    ...(s.truncated_entries > 0 ? [`- **待续审**：剩余 ${s.truncated_entries} 条未核对（下次传 \`offset: ${s.next_offset}\` 续审）`] : []),
+    ...(s.unprocessed > 0 ? [`- **超时未处理**：本批有 ${s.unprocessed} 条因超时未完成（下次传 \`offset: ${s.next_offset}\` 将自动从中断处重审，不漏条目）`] : []),
+    ...(s.truncated_entries > 0 && !(s.unprocessed > 0) ? [`- **待续审**：剩余 ${s.truncated_entries} 条未核对（下次传 \`offset: ${s.next_offset}\` 续审）`] : []),
     '',
     '## 逐条核验明细',
     '',
@@ -280,6 +304,9 @@ export function renderReviewMarkdownReport(result) {
       lines.push(`- **第 ${c.chunk_index}/${c.chunk_total} 段**（${c.sentence_count} 句，${len} 字）：${escMdLabel(body.slice(0, 96))}${body.length > 96 ? '…' : ''}`);
     }
     return `${lines.join('\n')}\n`;
+  }
+  if (result.format === 'crosscheck.section_chunk.v1') {
+    return `# Bear CrossCheck · 长稿分段原文（第 ${result.chunk_index}/${result.chunk_total} 段）\n\n- **来源文件**：\`${result.source_file || 'draft'}\`\n- **字符范围**：\`${result.char_start}..${result.char_end}\`（${result.sentence_count} 句）\n\n\`\`\`text\n${String(result.draft || '').replace(/```/g, '\\`\\`\\`')}\n\`\`\`\n`;
   }
   return '';
 }

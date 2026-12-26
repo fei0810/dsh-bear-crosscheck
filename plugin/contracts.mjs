@@ -194,7 +194,8 @@ export const bear_review = {
   parameters: obj({
     draft: str('Original draft paragraph, Markdown/LaTeX section, plain-text reference list, or BibTeX entries to check (optional when file_path is supplied).'),
     file_path: str('Optional authorized workspace file path (.md/.markdown/.tex/.bib/.txt) to read directly without pasting large manuscripts into context.'),
-    report_path: str('Optional authorized workspace output .md path to write the deterministic Markdown audit report (and sibling .corrected.bib for batch_citations). Never writes disk unless set.'),
+    bib_path: str('Optional authorized workspace .bib file path to pair with a .tex or .md manuscript when bibliography directives are external or non-standard.'),
+    report_path: str('Optional authorized workspace output .md path to write the deterministic Markdown audit report (and sibling .corrected.bib for batch_citations). Never writes disk unless set, and refuses to overwrite file_path.'),
     output_format: oneOfEnum(['json', 'markdown'], 'Optional MCP output preference: json (default) or markdown (appends a pre-formatted deterministic Markdown report block).'),
     audit_mode: oneOfEnum(['sentence', 'batch_citations'], 'sentence（默认，逐句核对）或 batch_citations（整篇 .md/.tex/.bib 或纯文本参考文献批量验引、补齐 DOI 与文内张冠李戴核查）'),
     audit_all: bool('batch_citations 模式下设为 true 可自动连续续审最多 4 批（100 条）并在 report_path / Markdown 报告中汇总输出完整结果。', { default: false }),
