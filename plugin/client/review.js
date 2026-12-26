@@ -20,11 +20,11 @@ window.__ModuleLoader__.load({
     const css = `
       .bear-review{box-sizing:border-box;background:var(--dsw-alias-card-fill,#fff);color:var(--dsw-alias-label-primary,#22352f);border:1px solid var(--dsw-alias-border-l2,#cbd8d2);border-radius:var(--dsw-radius-lg,10px);padding:16px;font:14px/1.6 system-ui,sans-serif;overflow-wrap:anywhere}
       .bear-review *{box-sizing:border-box}.bear-review h3{font-size:16px;margin:0}.bear-review p,.bear-review blockquote{margin:8px 0}
-      .bear-review .actions{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin:10px 0 0}
-      .bear-review button,.bear-review a{font:inherit;font-size:13px;color:var(--dsw-alias-label-primary,#205544);background:var(--dsw-alias-bg-layer-3,#fff);border:1px solid var(--dsw-alias-border-l3,#b5cbc2);border-radius:var(--dsw-radius-sm,6px);padding:4px 10px;cursor:pointer;text-decoration:none;transition:background 100ms ease,border-color 100ms ease}
-      .bear-review button:hover,.bear-review a:hover{background:var(--dsw-alias-interactive-bg-hover-solid,#e4f0e9)}
+      .bear-review .actions,.bear-stack>.actions{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin:10px 0 0}
+      .bear-review button,.bear-review a,.bear-stack>.actions button{font:inherit;font-size:13px;color:var(--dsw-alias-label-primary,#205544);background:var(--dsw-alias-bg-layer-3,#fff);border:1px solid var(--dsw-alias-border-l3,#b5cbc2);border-radius:var(--dsw-radius-sm,6px);padding:4px 10px;cursor:pointer;text-decoration:none;transition:background 100ms ease,border-color 100ms ease}
+      .bear-review button:hover,.bear-review a:hover,.bear-stack>.actions button:hover{background:var(--dsw-alias-interactive-bg-hover-solid,#e4f0e9)}
       .bear-review button[aria-pressed=true]{background:var(--dsw-alias-state-business-tertiary,#e4f0e9);border-color:var(--dsw-alias-state-business-primary,#205544);color:var(--dsw-alias-label-primary,#205544)}
-      .bear-review button:disabled{opacity:.5;cursor:default}
+      .bear-review button:disabled,.bear-stack>.actions button:disabled{opacity:.5;cursor:default}
       .bear-review .sentence{border-top:1px solid var(--dsw-alias-border-l2,#dce4df);padding:12px 0 4px;margin-top:12px}
       .bear-review small,.bear-papers p{color:var(--dsw-alias-label-secondary,#53665e)}
       .bear-review .manuscript{white-space:pre-wrap}.bear-review mark{color:inherit;background:rgba(245,178,39,.26);border-radius:3px;padding:1px 3px}
@@ -38,7 +38,20 @@ window.__ModuleLoader__.load({
       body[data-ds-dark-theme] .bear-review .pending{color:var(--dsw-alias-state-warn-secondary,#f7ad31)}
       .bear-clues{border-top:1px dashed var(--dsw-alias-border-l2,#dce4df);margin-top:12px;padding-top:10px}
       .bear-clues ul{margin:6px 0 0;padding-left:18px}.bear-clues li{margin:4px 0}
-      .bear-badge{display:inline-block;font-size:11px;padding:1px 6px;border-radius:4px;margin-right:6px;border:1px solid var(--dsw-alias-border-l3,#b5cbc2)}
+      .bear-badge{display:inline-block;font-size:11px;line-height:1.45;font-weight:600;padding:1px 7px;border-radius:4px;margin-right:6px;vertical-align:middle;border:1px solid var(--dsw-alias-border-l3,#b5cbc2);color:var(--dsw-alias-label-secondary,#475a53);background:rgba(127,127,127,.06)}
+      .bear-badge[data-tone=ok]{color:var(--dsw-alias-state-business-primary,#185744);background:rgba(32,85,68,.08);border-color:rgba(32,85,68,.30)}
+      .bear-badge[data-tone=warn]{color:var(--dsw-alias-state-warn-label,#8a4b08);background:rgba(245,178,39,.16);border-color:rgba(217,119,6,.38)}
+      .bear-badge[data-tone=info]{color:#1d4ed8;background:rgba(37,99,235,.08);border-color:rgba(37,99,235,.28)}
+      .bear-badge[data-tone=danger]{color:var(--dsw-alias-state-error-primary,#b42318);background:rgba(217,45,32,.10);border-color:rgba(217,45,32,.40)}
+      body[data-ds-dark-theme] .bear-badge{color:var(--dsw-alias-label-secondary,#c7d2ce);background:rgba(255,255,255,.07);border-color:rgba(255,255,255,.20)}
+      body[data-ds-dark-theme] .bear-badge[data-tone=ok]{color:#6ee7b7;background:rgba(16,185,129,.16);border-color:rgba(52,211,153,.38)}
+      body[data-ds-dark-theme] .bear-badge[data-tone=warn]{color:#fcd34d;background:rgba(245,158,11,.18);border-color:rgba(251,191,36,.42)}
+      body[data-ds-dark-theme] .bear-badge[data-tone=info]{color:#93c5fd;background:rgba(59,130,246,.18);border-color:rgba(96,165,250,.42)}
+      body[data-ds-dark-theme] .bear-badge[data-tone=danger]{color:#fda29b;background:rgba(240,68,56,.20);border-color:rgba(249,112,102,.48)}
+      .bear-review .sentence[data-risk=high]{border-inline-start:3px solid var(--dsw-alias-state-error-primary,#d92d20);padding-inline:10px 8px;background:rgba(217,45,32,.035);border-radius:0 6px 6px 0}
+      body[data-ds-dark-theme] .bear-review .sentence[data-risk=high]{border-inline-start-color:#f97066;background:rgba(240,68,56,.08)}
+      .bear-summary-alert{color:var(--dsw-alias-state-error-primary,#b42318);font-weight:600}
+      body[data-ds-dark-theme] .bear-summary-alert{color:#fda29b}
       .bear-stack{display:flex;flex-direction:column;gap:10px}
       .bear-review :focus-visible,.bear-cfg :focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#17694d);outline-offset:2px}
       .bear-cfg{box-sizing:border-box;background:var(--dsw-alias-bg-module-platform,rgba(127,127,127,.10));color:var(--dsw-alias-label-primary,inherit);border:1px solid var(--dsw-alias-border-l3,rgba(127,127,127,.28));border-radius:10px;padding:16px;font:13px/1.6 system-ui,sans-serif;margin:8px 0}
@@ -164,6 +177,15 @@ window.__ModuleLoader__.load({
       preprint_superseded: '已有正式期刊版',
       unverified: '待核实',
     };
+    const auditStatusTone = {
+      verified: 'ok',
+      retracted: 'danger',
+      fabricated_doi: 'danger',
+      author_year_mismatch: 'warn',
+      title_mismatch: 'warn',
+      preprint_superseded: 'info',
+      unverified: 'warn',
+    };
     const safeHttpsUrl = raw => {
       try {
         const u = new URL(String(raw || ''));
@@ -258,8 +280,9 @@ window.__ModuleLoader__.load({
           h('ul', null, review.related_clues.map((clue, idx) => {
             const href = safeHttpsUrl(clue.url);
             const tag = ({ seminal: '基石文献', counter: '反方线索', replication: '独立复验' })[clue.kind] || '相关线索';
+            const clueTone = ({ counter: 'warn', replication: 'info' })[clue.kind] || undefined;
             return h('li', { key: clue.url + idx },
-              h('span', { className: 'bear-badge' }, tag),
+              h('span', { className: 'bear-badge', ...(clueTone ? { 'data-tone': clueTone } : {}) }, tag),
               href ? h('a', { href, target: '_blank', rel: 'noopener noreferrer' }, displayTitle(clue.title || href)) : displayTitle(clue.title || ''),
               clue.year && h('small', null, '（' + clue.year + (clue.venue ? ' · ' + clue.venue : '') + '）'),
               clue.note && h('small', null, clue.note));
@@ -284,13 +307,21 @@ window.__ModuleLoader__.load({
         s.unprocessed > 0 && `${s.unprocessed} 条未处理`,
         s.omitted_for_size > 0 && `${s.omitted_for_size} 条折叠`,
       ].filter(Boolean);
+      const highRiskParts = [
+        s.retracted > 0 && `已撤稿 ${s.retracted}`,
+        s.fabricated_doi > 0 && `疑似编造 DOI ${s.fabricated_doi}`,
+      ].filter(Boolean);
       return h('article', { className: 'bear-review', 'aria-label': '参考文献批量核对' }, h('style', null, css),
         h('h3', null, '参考文献批量核对（' + (audit.source_format || 'auto') + '）'),
-        h('small', null, `共 ${s.total ?? 0} 条 · 已核验 ${s.verified ?? 0} · 问题 ${s.issues ?? 0}` + (warnParts.length ? ` · ${warnParts.join(' · ')}` : '')),
+        h('small', null,
+          `共 ${s.total ?? 0} 条 · 已核验 ${s.verified ?? 0} · 问题 ${s.issues ?? 0}` + (warnParts.length ? ` · ${warnParts.join(' · ')}` : ''),
+          highRiskParts.length > 0 && h('span', { className: 'bear-summary-alert' }, `（高危：${highRiskParts.join('，')}）`)),
         (audit.items || []).map((item, i) => {
           const href = safeHttpsUrl(item.canonical?.url);
-          return h('section', { key: item.key + i, className: 'sentence' },
-            h('span', { className: 'bear-badge' }, auditStatusLabel[item.status] || item.status),
+          const isHighRisk = item.status === 'retracted' || item.status === 'fabricated_doi';
+          const tone = auditStatusTone[item.status];
+          return h('section', { key: item.key + i, className: 'sentence', ...(isHighRisk ? { 'data-risk': 'high' } : {}) },
+            h('span', { className: 'bear-badge', ...(tone ? { 'data-tone': tone } : {}) }, auditStatusLabel[item.status] || item.status),
             h('strong', null, item.key),
             item.reason && h('p', null, item.reason),
             (href || item.corrected_bibtex) && h('div', { className: 'actions' },
@@ -330,6 +361,7 @@ window.__ModuleLoader__.load({
                 if (url.protocol !== 'https:' || url.username || url.password) continue;
                 const key = hit.doi?.toLowerCase() || url.href;
                 if (!papers.has(key)) papers.set(key, { key, url: url.href, title: hit.title, year: hit.year, venue: hit.venue,
+                  retracted: Boolean(hit.retracted || hit.publication_status === 'retracted'),
                   preprint: hit.publication_status === 'preprint', scope: hit.claim_scope, studyType: hit.study_signals?.study_type });
               }
             }
@@ -358,8 +390,9 @@ window.__ModuleLoader__.load({
         h('summary', null, hasNonArticle ? '查看检索到的文献' : '查看检索到的论文', h('small', null, ' · ' + papers.length + ' 篇')),
         h('p', null, '以下为本次检索命中的相关文献（最多列出 12 篇），回答实际引用的出处以正文标注为准。'),
         h('ol', null, papers.map(paper => h('li', { key: paper.key },
+          paper.retracted && h('span', { className: 'bear-badge', 'data-tone': 'danger' }, '已撤稿'),
           h('a', { href: paper.url, target: '_blank', rel: 'noopener noreferrer' }, displayTitle(paper.title)),
-          h('small', null, [paper.year, paper.venue, paper.preprint && '预印本', paper.studyType === 'protocol' && '实验方案',
+          h('small', null, [paper.year, paper.venue, paper.retracted && '官方记录已撤稿', paper.preprint && '预印本', paper.studyType === 'protocol' && '实验方案',
             ({ abstract: '含摘要', metadata_only: '仅题录', discovery_only: '文献线索', structured_registry: '注册记录', fulltext: '全文' })[paper.scope]
           ].filter(Boolean).join(' · '))))));
     }

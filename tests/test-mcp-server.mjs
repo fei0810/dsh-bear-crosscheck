@@ -16,7 +16,7 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 test('[MCP CLI] --version 与 --print-config 输出有效配置', async () => {
   const { stdout: ver } = await execFileAsync(process.execPath, ['bin/bear-crosscheck-mcp.mjs', '--version'], { cwd: ROOT });
-  assert.equal(ver.trim(), '3.7.1');
+  assert.equal(ver.trim(), '3.8.0');
   const { stdout: cfgRaw } = await execFileAsync(process.execPath, ['bin/bear-crosscheck-mcp.mjs', '--print-config'], { cwd: ROOT });
   const cfg = JSON.parse(cfgRaw);
   assert.equal(cfg.mcpServers['bear-crosscheck'].command, 'npx');

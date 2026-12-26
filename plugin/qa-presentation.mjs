@@ -131,10 +131,15 @@ export function compactAbstract(text, maxChars = 860) {
 
 export function presentHit(hit) {
   const compacted = compactAbstract(hit.summary, 860);
+  const isRetracted = Boolean(hit.retracted || hit.structured_fields?.is_retracted);
   return {
     hit_id: hit.hit_id, title: hit.title?.slice(0, 350), first_author: hit.authors?.[0], year: hit.year, venue: hit.venue?.slice(0, 160),
     doi: hit.identifiers?.doi ?? null, url: hit.canonical_url ?? null, citable: hit.citable,
-    ...(hit.structured_fields?.is_preprint ? { publication_status: 'preprint', preprint_server: hit.structured_fields.preprint_server } : {}),
+    ...(isRetracted
+      ? { publication_status: 'retracted', retracted: true }
+      : hit.structured_fields?.is_preprint
+        ? { publication_status: 'preprint', preprint_server: hit.structured_fields.preprint_server }
+        : {}),
     discovered_by: hit.discovered_by, ...(hit.structured_fields?.related_versions?.length ? { related_versions: hit.structured_fields.related_versions } : {}), claim_scope: hit.claim_scope, source_id: hit.source_id, doc_id: hit.doc_id,
     origin: hit.origin, read_with: readSelector(hit),
     study_signals: extractStudySignals(hit),

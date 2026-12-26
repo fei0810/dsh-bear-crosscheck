@@ -525,6 +525,7 @@ export async function runSearch({ args = {}, plan = {}, federatedSearch, routing
       doi: hit.doi ?? view.doi,
       url: hit.url ?? view.url,
       ...(view.first_author && !hit.first_author ? { first_author: view.first_author } : {}),
+      ...(view.retracted ? { retracted: true, publication_status: 'retracted' } : {}),
       read_with: hit.read_with !== undefined ? hit.read_with : view.read_with,
       study_signals: hit.study_signals ?? view.study_signals,
     };

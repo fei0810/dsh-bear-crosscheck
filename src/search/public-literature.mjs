@@ -433,7 +433,10 @@ export function projectJatsXmlNode(rawBytesOrStr) {
   const metaMatch = findFirstTag(frontMatch[1], 'article-meta');
   if (!metaMatch) return null;
   const metaXml = metaMatch[1];
-  const bodyXml = bodyMatch[1];
+  const floatsMatch = findFirstTag(scope, 'floats-group') ?? findFirstTag(scope, 'floats-wrap');
+  const bodyXml = floatsMatch
+    ? `${bodyMatch[1]}\n<sec id="floats" sec-type="Tables and Figures">${floatsMatch[1]}</sec>`
+    : bodyMatch[1];
 
   const ids = {};
   const idMap = { pmc: 'pmcid', pmcid: 'pmcid', pmid: 'pmid', doi: 'doi' };
@@ -492,6 +495,48 @@ export function projectJatsXmlNode(rawBytesOrStr) {
     blocks.push(textVal);
     blockSections.push({ id: sec.id, title: sec.title });
   };
+  const emitTableWrap = (twAttrs, twInner) => {
+    const idAttr = /\bid\s*=\s*["']([\w.:-]+)["']/i.exec(twAttrs)?.[1] ?? '';
+    const labelM = findFirstTag(twInner, 'label');
+    const label = (labelM ? plainText(labelM[1]) : '') || idAttr || `Table ${tables + 1}`;
+    const capM = findFirstTag(twInner, 'caption');
+    const capText = capM ? plainText(capM[1]) : '';
+    const footM = findFirstTag(twInner, 'table-wrap-foot');
+    const lines = [];
+    const trRe = /<(?:[a-z0-9_-]+:)?tr(?:\s+[^>]*)?>([\s\S]*?)<\/(?:[a-z0-9_-]+:)?tr>/gi;
+    let trM;
+    while ((trM = trRe.exec(twInner)) !== null) {
+      const cells = [];
+      const cellRe = /<(?:[a-z0-9_-]+:)?(td|th)(?:\s+([^>]*))?>([\s\S]*?)<\/(?:[a-z0-9_-]+:)?\1>/gi;
+      let cm;
+      while ((cm = cellRe.exec(trM[1])) !== null) {
+        const cattr = cm[2] ?? '';
+        const spans = [];
+        const rs = /\browspan\s*=\s*["']([^"']+)["']/i.exec(cattr)?.[1];
+        const cs = /\bcolspan\s*=\s*["']([^"']+)["']/i.exec(cattr)?.[1];
+        if (rs && rs !== '1') spans.push(`rowspan=${rs}`);
+        if (cs && cs !== '1') spans.push(`colspan=${cs}`);
+        cells.push(plainText(cm[3]) + (spans.length ? ` [${spans.join(' ')}]` : ''));
+      }
+      if (cells.length) lines.push(cells.join(' | '));
+    }
+    if (lines.length) {
+      tables++;
+      tableBlocks.push([blocks.length, label, idAttr || null]);
+    }
+    const parts = [capText, ...lines, footM ? plainText(footM[1]) : ''].filter(Boolean);
+    const tableTitle = capText ? `${label}. ${capText}`.slice(0, 180) : label;
+    pushBlock('### ' + label + '\n' + parts.join('\n'), { id: idAttr || currentSec().id, title: tableTitle });
+  };
+  const emitFig = figInner => {
+    const capM = findFirstTag(figInner, 'caption');
+    const capText = capM ? plainText(capM[1]) : '';
+    if (capText) {
+      const labelM = findFirstTag(figInner, 'label');
+      const label = labelM ? plainText(labelM[1]) : '';
+      pushBlock((label ? `${label} ` : '') + capText);
+    }
+  };
 
   while (true) {
     tokenRe.lastIndex = cursor;
@@ -529,10 +574,30 @@ export function projectJatsXmlNode(rawBytesOrStr) {
     const inner = cleanBody.slice(tokenRe.lastIndex, closed.contentEnd);
     cursor = closed.afterClose;
     if (tag === 'p') {
-      const val = plainText(inner);
-      if (val) {
-        pushBlock(val);
-        paragraphs++;
+      if (/<(?:[a-z0-9_-]+:)?(?:table-wrap|fig)\b/i.test(inner)) {
+        const nestedFloats = [];
+        const stripped = inner.replace(
+          /<(?:[a-z0-9_-]+:)?(table-wrap|fig)(?:\s+([^>]*))?>([\s\S]*?)<\/(?:[a-z0-9_-]+:)?\1>/gi,
+          (_full, fTag, fAttrs = '', fInner = '') => {
+            nestedFloats.push({ tag: fTag.toLowerCase(), attrs: fAttrs, inner: fInner });
+            return ' ';
+          },
+        );
+        const val = plainText(stripped);
+        if (val) {
+          pushBlock(val);
+          paragraphs++;
+        }
+        for (const nf of nestedFloats) {
+          if (nf.tag === 'table-wrap') emitTableWrap(nf.attrs, nf.inner);
+          else emitFig(nf.inner);
+        }
+      } else {
+        const val = plainText(inner);
+        if (val) {
+          pushBlock(val);
+          paragraphs++;
+        }
       }
     } else if (tag === 'title') {
       const val = plainText(inner);
@@ -544,45 +609,9 @@ export function projectJatsXmlNode(rawBytesOrStr) {
         pushBlock('## ' + val);
       }
     } else if (tag === 'table-wrap') {
-      const idAttr = /\bid\s*=\s*["']([\w.:-]+)["']/i.exec(attrs)?.[1] ?? '';
-      const labelM = findFirstTag(inner, 'label');
-      const label = (labelM ? plainText(labelM[1]) : '') || idAttr || `Table ${tables + 1}`;
-      const capM = findFirstTag(inner, 'caption');
-      const capText = capM ? plainText(capM[1]) : '';
-      const footM = findFirstTag(inner, 'table-wrap-foot');
-      const lines = [];
-      const trRe = /<(?:[a-z0-9_-]+:)?tr(?:\s+[^>]*)?>([\s\S]*?)<\/(?:[a-z0-9_-]+:)?tr>/gi;
-      let trM;
-      while ((trM = trRe.exec(inner)) !== null) {
-        const cells = [];
-        const cellRe = /<(?:[a-z0-9_-]+:)?(td|th)(?:\s+([^>]*))?>([\s\S]*?)<\/(?:[a-z0-9_-]+:)?\1>/gi;
-        let cm;
-        while ((cm = cellRe.exec(trM[1])) !== null) {
-          const cattr = cm[2] ?? '';
-          const spans = [];
-          const rs = /\browspan\s*=\s*["']([^"']+)["']/i.exec(cattr)?.[1];
-          const cs = /\bcolspan\s*=\s*["']([^"']+)["']/i.exec(cattr)?.[1];
-          if (rs && rs !== '1') spans.push(`rowspan=${rs}`);
-          if (cs && cs !== '1') spans.push(`colspan=${cs}`);
-          cells.push(plainText(cm[3]) + (spans.length ? ` [${spans.join(' ')}]` : ''));
-        }
-        if (cells.length) lines.push(cells.join(' | '));
-      }
-      if (lines.length) {
-        tables++;
-        tableBlocks.push([blocks.length, label, idAttr || null]);
-      }
-      const parts = [capText, ...lines, footM ? plainText(footM[1]) : ''].filter(Boolean);
-      const tableTitle = capText ? `${label}. ${capText}`.slice(0, 180) : label;
-      pushBlock('### ' + label + '\n' + parts.join('\n'), { id: idAttr || currentSec().id, title: tableTitle });
+      emitTableWrap(attrs, inner);
     } else if (tag === 'fig') {
-      const capM = findFirstTag(inner, 'caption');
-      const capText = capM ? plainText(capM[1]) : '';
-      if (capText) {
-        const labelM = findFirstTag(inner, 'label');
-        const label = labelM ? plainText(labelM[1]) : '';
-        pushBlock((label ? `${label} ` : '') + capText);
-      }
+      emitFig(inner);
     }
   }
   if (!paragraphs && !tables) return null;

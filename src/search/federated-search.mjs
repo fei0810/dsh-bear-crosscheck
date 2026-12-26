@@ -877,6 +877,7 @@ export function normalizeCanonicalHit(partial = {}, fallbackIndex = 1) {
       ? partial.structured_fields
       : {},
     sources_matched: sourcesMatched,
+    ...((partial.retracted === true || partial.structured_fields?.is_retracted === true) ? { retracted: true } : {}),
     ...(Number.isFinite(partial.upstream_relevance_score) ? { upstream_relevance_score: partial.upstream_relevance_score } : {}),
   });
 }
@@ -1458,7 +1459,12 @@ function parseCrossrefItem(item) {
   if (typeof primaryResUrl === 'string' && isSafePublicUrl(primaryResUrl) && !/^https?:\/\/(?:dx\.)?doi\.org\//i.test(primaryResUrl)) {
     fulltextUrls.push({ format: 'landing', url: primaryResUrl, source: 'crossref' });
   }
-  return normalizeCanonicalHit({
+  const isRetracted = Boolean(
+    (Array.isArray(item['update-by']) && item['update-by'].some(u => /retract/i.test(String(u?.type ?? ''))))
+    || item.relation?.['is-retracted-by']?.length
+    || /^\s*RETRACTED\s*:\s+/i.test(title),
+  );
+  const hit = normalizeCanonicalHit({
     kind: 'scholarly_work',
     acquisition_level: abstract.length >= 80 ? 'bibliographic_abstract' : 'bibliographic_metadata',
     citable: true,
@@ -1471,12 +1477,13 @@ function parseCrossrefItem(item) {
     canonical_url: `https://doi.org/${doi}`,
     fulltext_urls: fulltextUrls.slice(0, 4),
     summary: abstract.length >= 80 ? abstract : '',
-    structured_fields: { ...(item.type === 'posted-content' && (item.subtype === 'preprint' || ['bioRxiv', 'medRxiv'].includes(item['group-title'])) ? preprintFields(item['group-title']) : {}), type: item.type ?? null, language: item.language ?? null,
+    structured_fields: { ...(item.type === 'posted-content' && (item.subtype === 'preprint' || ['bioRxiv', 'medRxiv'].includes(item['group-title'])) ? preprintFields(item['group-title']) : {}), ...(isRetracted ? { is_retracted: true } : {}), type: item.type ?? null, language: item.language ?? null,
       related_versions: Object.entries(item.relation ?? {}).filter(([kind]) => /translation|version|preprint/i.test(kind))
         .flatMap(([kind, entries]) => (Array.isArray(entries) ? entries : []).map(entry => ({ kind, doi: normalizeDoi(entry.id) })))
         .filter(entry => entry.doi).slice(0, 8) },
     sources_matched: ['crossref'],
   });
+  return isRetracted ? { ...hit, retracted: true } : hit;
 }
 
 async function adapterCrossref(query, { from, to, exactTitle, limit = 6, contactEmail = '', signal, request, timeoutMs }) {
@@ -1598,8 +1605,16 @@ async function lookupCrossrefDois(dois, { signal, earlyExitSignal = null, reques
     }
     return [];
   });
-  const specialPromises = special.map(fetchSingle);
-  const settledAll = await Promise.allSettled([...batchPromises, ...specialPromises]);
+  const runSpecialSequentially = async () => {
+    const out = [];
+    for (let i = 0; i < special.length; i++) {
+      if (signal?.aborted || earlyExitSignal?.aborted) break;
+      const item = await fetchSingle(special[i]);
+      if (item) out.push(item);
+    }
+    return out;
+  };
+  const settledAll = await Promise.allSettled([...batchPromises, ...(special.length ? [runSpecialSequentially()] : [])]);
   for (const s of settledAll) {
     if (s.status !== 'fulfilled' || !s.value) continue;
     if (Array.isArray(s.value)) hits.push(...s.value);
@@ -4373,7 +4388,7 @@ export async function federatedSearch(params = {}, options = {}) {
         const fastTasks = exactProviders.map(provider => {
           providersQueried.push(provider);
           const lookupPromise = (provider === 'openalex'
-            ? lookupOpenAlexDois([effectiveRequestedDoi], { ...ctx, earlyExitSignal: earlyExitCtrl.signal, maxDois: 1 })
+            ? lookupOpenAlexDois([effectiveRequestedDoi], { ...ctx, includeRetracted: true, earlyExitSignal: earlyExitCtrl.signal, maxDois: 1 })
             : lookupCrossrefDois([effectiveRequestedDoi], { ...ctx, earlyExitSignal: earlyExitCtrl.signal, maxDois: 1 }))
             .then(hits => {
               const matched = hits.filter(h => normalizeDoi(h?.identifiers?.doi ?? h?.doi) === effectiveRequestedDoi);
@@ -4875,11 +4890,11 @@ export async function batchLookupCitationsFromProviders(entries = [], {
   }
 
   const resolvedEmail = politeContactEmail(contactEmail);
-  const tasks = [];
+  const wave1Tasks = [];
 
   if (dois.length > 0 && canUse('openalex')) {
     providersUsed.push('openalex');
-    tasks.push(
+    wave1Tasks.push(
       lookupOpenAlexDois(dois, {
         openalexApiKey,
         signal,
@@ -4892,19 +4907,6 @@ export async function batchLookupCitationsFromProviders(entries = [], {
       }).then(hits => ({ kind: 'doi', provider: 'openalex', hits })).catch(() => ({ kind: 'doi', provider: 'openalex', hits: [] })),
     );
   }
-  if (dois.length > 0 && canUse('crossref')) {
-    providersUsed.push('crossref');
-    tasks.push(
-      lookupCrossrefDois(dois, {
-        signal,
-        request,
-        timeoutMs,
-        contactEmail: resolvedEmail,
-        maxDois: 25,
-        batchSize: 25,
-      }).then(hits => ({ kind: 'doi', provider: 'crossref', hits })).catch(() => ({ kind: 'doi', provider: 'crossref', hits: [] })),
-    );
-  }
   if (arxivIds.length > 0 && canUse('arxiv')) {
     providersUsed.push('arxiv');
     const arxivUrl = new URL('https://export.arxiv.org/api/query');
@@ -4912,7 +4914,7 @@ export async function batchLookupCitationsFromProviders(entries = [], {
       id_list: arxivIds.slice(0, 25).join(','),
       max_results: String(Math.min(25, arxivIds.length)),
     });
-    tasks.push(
+    wave1Tasks.push(
       guardedJsonOrTextFetch('arxiv', arxivUrl.href, { signal, request, timeoutMs, parseJson: false })
         .then(res => {
           if (!res.ok) return { kind: 'arxiv', provider: 'arxiv', hits: [] };
@@ -4953,14 +4955,14 @@ export async function batchLookupCitationsFromProviders(entries = [], {
       ...(ncbiApiKey ? { api_key: ncbiApiKey } : {}),
       ...(resolvedEmail ? { email: resolvedEmail } : {}),
     });
-    tasks.push(
-      guardedJsonOrTextFetch('ncbi_eutils', fetchUrl.href, { signal, request, timeoutMs, maxBucketWaitMs: 420, parseJson: false })
+    wave1Tasks.push(
+      guardedJsonOrTextFetch('ncbi_eutils', fetchUrl.href, { signal, request, timeoutMs, maxBucketWaitMs: 2500, parseJson: false })
         .then(res => ({ kind: 'pmid', provider: 'ncbi_eutils', hits: res.ok ? parsePubmedXmlArticles(res.text) : [] }))
         .catch(() => ({ kind: 'pmid', provider: 'ncbi_eutils', hits: [] })),
     );
   }
 
-  const outcomes = await Promise.all(tasks);
+  const outcomes = await Promise.all(wave1Tasks);
   const mergeCitationHit = (existing, incoming) => {
     if (!existing) {
       return {
@@ -5022,6 +5024,28 @@ export async function batchLookupCitationsFromProviders(entries = [], {
       if (d) byDoi.set(d, mergeCitationHit(byDoi.get(d), hit));
       if (ax) byArxiv.set(ax, mergeCitationHit(byArxiv.get(ax), hit));
       if (pm) byPmid.set(pm, mergeCitationHit(byPmid.get(pm), hit));
+    }
+  }
+
+  // Only query Crossref for DOIs missed by OpenAlex or preprint DOIs needing Crossref relation upgrade.
+  if (dois.length > 0 && canUse('crossref') && !signal?.aborted) {
+    const crossrefDois = canUse('openalex')
+      ? dois.filter(d => !byDoi.has(d) || /^(?:10\.1101\/|10\.48550\/arxiv\.)/i.test(d))
+      : dois;
+    if (crossrefDois.length > 0) {
+      providersUsed.push('crossref');
+      const crHits = await lookupCrossrefDois(crossrefDois, {
+        signal,
+        request,
+        timeoutMs,
+        contactEmail: resolvedEmail,
+        maxDois: 25,
+        batchSize: 25,
+      }).catch(() => []);
+      for (const hit of crHits) {
+        const d = normalizeDoi(hit?.identifiers?.doi ?? hit?.doi);
+        if (d) byDoi.set(d, mergeCitationHit(byDoi.get(d), hit));
+      }
     }
   }
 
