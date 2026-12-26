@@ -136,6 +136,7 @@ export function renderBatchAuditMarkdown(audit = {}) {
     '# Bear CrossCheck · 参考文献批量核验报告',
     '',
     ...(audit.source_file ? [`- **来源文件**：\`${audit.source_file}\``] : []),
+    ...(Array.isArray(audit.expanded_tex_files) && audit.expanded_tex_files.length ? [`- **自动展开子章节（${audit.expanded_tex_files.length} 个）**：${audit.expanded_tex_files.map(f => `\`${f}\``).join('、')}`] : []),
     ...(Array.isArray(audit.linked_bib_files) && audit.linked_bib_files.length ? [`- **自动关联书目库**：${audit.linked_bib_files.map(f => `\`${f}\``).join('、')}`] : []),
     `- **识别格式**：\`${audit.source_format || 'auto'}\``,
     `- **核验统计**：共 ${s.total ?? audit.items?.length ?? 0} 条（总检出 ${s.detected_total ?? s.total ?? 0} 条）· 已核验 ${s.verified ?? 0}${s.doi_completed ? `（自动补齐 DOI ${s.doi_completed}）` : ''} · 发现问题 ${s.issues ?? 0} · 待核实 ${s.unverified ?? 0}`,
@@ -197,7 +198,10 @@ function formatSentenceChunkBody(review) {
       const tag = `出处 ${j + 1}${ref.page ? ` · 第 ${ref.page} 页` : ''}${ref.scope === 'abstract_only' ? ' · 仅摘要' : ''}`;
       return url ? `[${tag}](<${url}>)` : tag;
     }).join('；');
-    details.push(`### 第 ${i + 1} 句 · ${VERDICT_LABELS[item.decision] || item.decision}`);
+    const locTag = Number.isInteger(item.line_start)
+      ? `（L${item.line_start}${item.line_end && item.line_end !== item.line_start ? `–L${item.line_end}` : ''}）`
+      : '';
+    details.push(`### 第 ${i + 1} 句${locTag} · ${VERDICT_LABELS[item.decision] || item.decision}`);
     details.push(`- **原句**：${item.original}`);
     if (item.decision === 'revise' && item.revision) details.push(`- **建议改写**：${item.revision}`);
     if (item.reason) details.push(`- **说明**：${item.reason}`);
@@ -219,7 +223,7 @@ export function renderSentenceReviewMarkdown(review = {}) {
   const lines = [
     `# Bear CrossCheck · 稿句核对报告${chunkNote}`,
     '',
-    ...(review.source_file ? [`- **来源文件**：\`${review.source_file}\``] : []),
+    ...(review.source_file ? [`- **来源文件**：\`${review.source_file}\`${review.source_sha256 ? `（SHA-256: \`${String(review.source_sha256).slice(0, 16)}…\`）` : ''}`] : []),
     ...(review.section_id ? [`- **所属长节**：\`${review.section_id}\``] : []),
     `- **核实进度**：已核实 ${verifiedOnly.length} / ${(review.items ?? []).length} 句`,
     '',

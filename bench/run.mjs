@@ -9,7 +9,9 @@
  */
 import assert from 'node:assert/strict';
 import { createReviewLedger } from '../plugin/draft-review.mjs';
+import { expandLatexWorkspaceManuscript } from '../plugin/latex-project.mjs';
 import { auditManuscriptCitations } from '../plugin/manuscript-audit.mjs';
+import { annotateSentenceFileAnchors } from '../plugin/sentence-align.mjs';
 
 const SNAPSHOT_DB = Object.freeze({
   '10.1109/cvpr.2016.90': {
@@ -209,15 +211,59 @@ function runTrackC() {
   return { blockedCrossEndpoint, firstTryAligned };
 }
 
+async function runTrackD() {
+  const virtualFs = new Map([
+    ['sections/intro.tex', {
+      ok: true, realPath: '/ws/sections/intro.tex', relativePath: 'sections/intro.tex', ext: '.tex',
+      content: 'Prior randomized trials significantly reduced mortality in hospitalized patients \\cite{horby2020hcq}. Remaining open gaps are noted in \\cite{undef2026}.',
+    }],
+    ['main.bbl', {
+      ok: true, realPath: '/ws/main.bbl', relativePath: 'main.bbl', ext: '.bbl',
+      content: '\\begin{thebibliography}{9}\n\\bibitem{horby2020hcq}\nThe RECOVERY Collaborative Group.\n\\newblock Effect of hydroxychloroquine in hospitalized patients with Covid-19.\n\\newblock \\emph{NEJM}, 2020. doi: 10.1056/nejmoa2022926.\n\\end{thebibliography}',
+    }],
+  ]);
+  const rootTex = '\\documentclass{article}\n\\begin{document}\n% \\input{sections/commented_out}\n\\input{sections/intro}\n\\input{main.bbl}\n\\end{document}';
+  const expanded = await expandLatexWorkspaceManuscript({
+    rootContent: rootTex,
+    rootRelativePath: 'main.tex',
+    rootRealPath: '/ws/main.tex',
+    workspaceRoots: ['/ws'],
+    readDraftFile: async p => virtualFs.get(p) ?? { ok: false, error: 'not found' },
+  });
+  const audit = await auditManuscriptCitations({
+    draft: expanded.content,
+    sourceFormat: 'latex',
+    expandedTexFiles: expanded.expandedTexFiles,
+    linkedBibFiles: expanded.expandedBblFiles,
+    lookupPaper: snapshotLookup,
+  });
+
+  const fullDoc = 'Line 1 header\nLine 2 intro\nThe response rate was 25%.\nLine 4 tail';
+  const anchored = annotateSentenceFileAnchors({
+    ok: true,
+    format: 'crosscheck.review.v1',
+    draft: 'The response rate was 25%.',
+    items: [{ at: 0, original: 'The response rate was 25%.', decision: 'revise', revision: 'The response rate was 12.4%.', evidence: [] }],
+  }, { fullFileText: fullDoc, chunkCharOffset: fullDoc.indexOf('The response rate'), sourceFile: 'paper.md' });
+
+  return {
+    multiFileClaimMismatchCaught: audit.summary.claim_mismatch === 1,
+    crossChapterUndefinedKeyCaught: audit.summary.unchecked?.unresolved_key === 1,
+    anchoredLineAccurate: anchored.items[0].line_start === 3 && anchored.patch_preview.unified_diff.includes('@@ -2,3 +2,3 @@'),
+  };
+}
+
 const trackA = await runTrackA();
 const trackB = await runTrackB();
 const trackC = runTrackC();
+const trackD = await runTrackD();
 
 const report = {
-  benchmark: 'CrossCheck-Bench v0 (out-of-sample offline replay)',
+  benchmark: 'CrossCheck-Bench v0.2 (out-of-sample offline replay)',
   trackA_bibliography_and_nondestructive_bib: trackA,
   trackB_crosslingual_and_multistyle_claim_alignment: trackB,
   trackC_direct_numeric_binding_and_fuzzy_alignment: trackC,
+  trackD_multifile_latex_bbl_and_source_anchors: trackD,
 };
 console.log(JSON.stringify(report, null, 2));
 
@@ -227,3 +273,6 @@ assert.ok(trackB.recall >= 0.9, `Track B recall ${trackB.recall} < 0.90`);
 assert.equal(trackB.fpr, 0, `Track B false positive rate ${trackB.fpr} must be 0`);
 assert.equal(trackC.blockedCrossEndpoint, true, 'Track C must block unbound cross-endpoint numeric pass');
 assert.equal(trackC.firstTryAligned, true, 'Track C must align line-wrapped & smart-quoted sentences on 1st try');
+assert.equal(trackD.multiFileClaimMismatchCaught, true, 'Track D must detect claim mismatch across \\input chapters + .bbl');
+assert.equal(trackD.crossChapterUndefinedKeyCaught, true, 'Track D must detect undefined \\cite key in child chapter');
+assert.equal(trackD.anchoredLineAccurate, true, 'Track D must compute exact file-level line_start and unified_diff hunk');

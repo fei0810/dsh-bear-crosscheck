@@ -9,6 +9,7 @@ import { dirname, extname, join, sep } from 'node:path';
 import { canonicalJson } from '../src/core/corpus-schema.mjs';
 import { normalizeDoi, normalizeTitle } from '../src/search/corpus-query.mjs';
 import { buildAllowedRoots, expandHome, normalizeLocalBasename, parseBibAttachmentPaths, resolveSafeFile } from './local-paths.mjs';
+import { extractMetadataFromFirstPages, sanitizeSniffedDoi, sniffDoiFromPdfBytes } from './local-pdf-sniff.mjs';
 import { surnameTokens } from './manuscript-audit.mjs';
 import { hasSampleCounts } from './passage-link.mjs';
 
@@ -304,6 +305,8 @@ export function createLocalLibrary({ getConfig, stateRoot }) {
     const seenReal = new Set();
     const nextDocs = [];
     let dirty = !memoryIndex || memoryIndex.bibSig !== bibSig;
+    let pageSniffCount = 0;
+    const MAX_PAGE_SNIFFS_PER_SYNC = 16;
 
     const addFile = async (candPath, fromBib = false) => {
       if (nextDocs.length >= s.maxFiles || signal?.aborted) return;
@@ -316,14 +319,35 @@ export function createLocalLibrary({ getConfig, stateRoot }) {
       seenReal.add(info.real);
       const prev = prevByPath.get(info.real);
       let fileSha = prev && prev.size === info.size && prev.mtimeMs === info.mtimeMs ? prev.sha256 : null;
+      let freshBytes = null;
       if (!fileSha) {
         dirty = true;
-        const bytes = await readFile(info.real);
-        fileSha = sha256(bytes);
+        freshBytes = await readFile(info.real);
+        fileSha = sha256(freshBytes);
       }
       const bibMeta = bibByReal.get(info.real) ?? bibByReal.get(candPath) ?? null;
       const sameHash = prev?.sha256 === fileSha;
-      const cachedParse = sameHash && prev?.extracted ? prev.extracted : null;
+      let cachedParse = sameHash && prev?.extracted ? prev.extracted : null;
+      let sniffedHead4k = '';
+      if (freshBytes && !bibMeta && !cachedParse) {
+        const byteDoi = sniffDoiFromPdfBytes(freshBytes, info.real);
+        if (pageSniffCount < MAX_PAGE_SNIFFS_PER_SYNC && !signal?.aborted && freshBytes.length >= 8 && freshBytes.subarray(0, 5).toString('latin1') === '%PDF-') {
+          pageSniffCount += 1;
+          try {
+            const { parsePdfBytes } = await loadPdfParser();
+            const preview = await parsePdfBytes(freshBytes, { maxPages: 2, maxChars: 4000, signal });
+            const meta = extractMetadataFromFirstPages({ pageText: preview.full_text, byteDoi, filePath: info.real });
+            sniffedHead4k = meta.textHead4k;
+            if (meta.doi || meta.title || meta.year) {
+              cachedParse = { ...(meta.doi ? { doi: meta.doi } : {}), ...(meta.title ? { title: meta.title } : {}), ...(meta.year ? { year: meta.year } : {}) };
+            }
+          } catch {
+            if (byteDoi) cachedParse = { doi: byteDoi };
+          }
+        } else if (byteDoi) {
+          cachedParse = { doi: byteDoi };
+        }
+      }
       const docId = `loc_${fileSha.slice(0, 16)}`;
       nextDocs.push({
         source_id: docId,
@@ -338,7 +362,7 @@ export function createLocalLibrary({ getConfig, stateRoot }) {
         venue: bibMeta?.venue || cachedParse?.venue || null,
         doi: bibMeta?.doi || cachedParse?.doi || null,
         abstract: bibMeta?.abstract || '',
-        text_head_4k: sameHash && typeof prev?.text_head_4k === 'string' ? prev.text_head_4k : '',
+        text_head_4k: (sameHash && typeof prev?.text_head_4k === 'string' && prev.text_head_4k) ? prev.text_head_4k : sniffedHead4k,
         parsed: Boolean(sameHash && prev?.parsed),
         artifact_sha256: sameHash ? (prev?.artifact_sha256 ?? null) : null,
         parser: sameHash ? (prev?.parser ?? null) : null,
@@ -661,15 +685,18 @@ export function createLocalLibrary({ getConfig, stateRoot }) {
     }
 
     const head4k = cached.full_text.slice(0, 4000);
-    if (target.text_head_4k !== head4k || !target.parsed || target.artifact_sha256 !== cached.artifact_sha256) {
+    const doiInText = target.doi || sanitizeSniffedDoi(/\b10\.\d{4,9}\/[^\s<>"']+/i.exec(cached.full_text.slice(0, 6000))?.[0] || '');
+    if (target.text_head_4k !== head4k || !target.parsed || target.artifact_sha256 !== cached.artifact_sha256 || (!target.doi && doiInText)) {
       target.text_head_4k = head4k;
       target.parsed = true;
       target.artifact_sha256 = cached.artifact_sha256;
       target.parser = cached.parser;
+      if (!target.doi && doiInText) {
+        target.doi = doiInText;
+        target.extracted = { ...(target.extracted || {}), doi: doiInText };
+      }
       await persistIndex().catch(() => {});
     }
-
-    const doiInText = target.doi || normalizeDoi(/\b10\.\d{4,9}\/[^\s<>"']+/i.exec(cached.full_text.slice(0, 6000))?.[0] || '');
     const built = buildPassages(cached, req);
     return {
       ok: built.status === 'ready',

@@ -6,12 +6,14 @@ import { loadLinkedWorkspaceBibs } from './bibtex-patcher.mjs';
 import { resolveRetrievalPlan } from './config.mjs';
 import { enrichMissingCitationAbstracts } from './citation-abstract-enrich.mjs';
 import { userReferencedPath, userSuppliedDraft } from './draft-review.mjs';
+import { discoverWorkspaceBblFallback, expandLatexWorkspaceManuscript } from './latex-project.mjs';
 import {
   auditManuscriptCitations,
   formatBibtexEntry,
   parseManuscriptCitations,
 } from './manuscript-audit.mjs';
 import { finalizeBatchAuditSize, renderReviewMarkdownReport } from './markdown-report.mjs';
+import { annotateSentenceFileAnchors } from './sentence-align.mjs';
 import {
   DEFAULT_MAX_WORKSPACE_CHARS,
   readWorkspaceDraftFile,
@@ -21,7 +23,7 @@ import {
 
 const MAX_AUTO_AUDIT_BATCHES = 4;
 
-function mergeFullBatchReports(batches, sourceFile, linkedBibFiles = [], forcedPartial = false) {
+function mergeFullBatchReports(batches, sourceFile, linkedBibFiles = [], expandedTexFiles = [], forcedPartial = false) {
   if (!batches.length) return null;
   if (batches.length === 1 && !forcedPartial) return batches[0];
   const items = batches.flatMap(b => b.items ?? []);
@@ -56,6 +58,7 @@ function mergeFullBatchReports(batches, sourceFile, linkedBibFiles = [], forcedP
     ...last,
     status: anyPartial ? 'partial' : last.status,
     ...(sourceFile ? { source_file: sourceFile } : {}),
+    ...(expandedTexFiles.length ? { expanded_tex_files: expandedTexFiles } : {}),
     ...(linkedBibFiles.length ? { linked_bib_files: linkedBibFiles } : {}),
     items,
     corrected_bibtex: batches.map(b => b.corrected_bibtex).filter(Boolean).join('\n\n'),
@@ -186,10 +189,34 @@ export async function executeReviewRequest({
       return { ok: false, status: 'cancelled', error: 'Citation audit cancelled before starting.' };
     }
 
-    // Auto-discover external \bibliography{...} / \addbibresource{...} / YAML bibliography or explicit bib_path!
-    let externalBibText = '';
+    const safeReadWorkspaceChild = async (p, opts) => {
+      const r = await readWorkspaceDraftFile(p, opts);
+      if (r.ok && !forbiddenRealPaths.includes(r.realPath)) forbiddenRealPaths.push(r.realPath);
+      return r;
+    };
+
+    // Controlled multi-file LaTeX (\input / \include / \subfile) & .bbl expansion inside workspaceRoots
+    let expandedTexFiles = [];
     let linkedBibFiles = [];
     const isBibInput = sourceFile?.toLowerCase().endsWith('.bib') || args?.source_format === 'bibtex';
+    if (!isBibInput && hasFilePath && workspaceRoots.length) {
+      const expanded = await expandLatexWorkspaceManuscript({
+        rootContent: effectiveDraft,
+        rootRelativePath: sourceFile || '',
+        rootRealPath: forbiddenRealPaths[0] || '',
+        workspaceRoots,
+        readDraftFile: safeReadWorkspaceChild,
+        maxChars: maxDraftChars,
+      });
+      effectiveDraft = expanded.content;
+      expandedTexFiles = expanded.expandedTexFiles;
+      for (const bbl of expanded.expandedBblFiles) {
+        if (!linkedBibFiles.includes(bbl)) linkedBibFiles.push(bbl);
+      }
+    }
+
+    // Auto-discover external \bibliography{...} / \addbibresource{...} / YAML bibliography or explicit bib_path!
+    let externalBibText = '';
     if (!isBibInput && (hasFilePath || hasBibPath) && workspaceRoots.length) {
       if (hasBibPath && Array.isArray(sessionMessages) && !userReferencedPath(sessionMessages, args.bib_path)) {
         return { ok: false, error: 'Refused bib_path not referenced in user message.' };
@@ -199,15 +226,26 @@ export async function executeReviewRequest({
         sourceRelativePath: sourceFile || '',
         explicitBibPath: hasBibPath ? args.bib_path : '',
         workspaceRoots,
-        readDraftFile: async (p, opts) => {
-          const r = await readWorkspaceDraftFile(p, opts);
-          if (r.ok) forbiddenRealPaths.push(r.realPath);
-          return r;
-        },
+        readDraftFile: safeReadWorkspaceChild,
       });
       if (!linked.ok) return { ok: false, error: linked.error };
       externalBibText = linked.combinedBibText;
-      linkedBibFiles = linked.bibFiles;
+      for (const bf of linked.bibFiles) {
+        if (!linkedBibFiles.includes(bf)) linkedBibFiles.push(bf);
+      }
+      if (!externalBibText && hasFilePath) {
+        const bblFallback = await discoverWorkspaceBblFallback({
+          manuscriptText: effectiveDraft,
+          sourceRelativePath: sourceFile || '',
+          workspaceRoots,
+          readDraftFile: safeReadWorkspaceChild,
+          maxChars: maxDraftChars,
+        });
+        effectiveDraft = bblFallback.appendedContent;
+        for (const bf of bblFallback.bblFiles) {
+          if (!linkedBibFiles.includes(bf)) linkedBibFiles.push(bf);
+        }
+      }
     }
 
     let openProviders = [];
@@ -296,6 +334,7 @@ export async function executeReviewRequest({
         sourceFile,
         externalBibText,
         linkedBibFiles,
+        expandedTexFiles,
         usedBibKeys: sharedUsedBibKeys,
         maxResultBytes,
         timeoutMs: sliceBudgetMs,
@@ -318,7 +357,7 @@ export async function executeReviewRequest({
       currentOffset = res.summary.next_offset;
     }
 
-    const mergedFull = mergeFullBatchReports(fullBatches, sourceFile, linkedBibFiles, budgetStoppedEarly);
+    const mergedFull = mergeFullBatchReports(fullBatches, sourceFile, linkedBibFiles, expandedTexFiles, budgetStoppedEarly);
     let finalResult = lastCompact;
     if (mergedFull && (fullBatches.length > 1 || budgetStoppedEarly)) {
       finalResult = finalizeBatchAuditSize(structuredClone(mergedFull), { formatBibtexEntry, maxBytes: maxResultBytes });
@@ -366,12 +405,14 @@ export async function executeReviewRequest({
 
   let sentenceDraft = effectiveDraft;
   let chunkMeta = {};
+  let chunkCharOffset = 0;
   if (hasFilePath && hasExplicitChunk) {
     const target = chunks[args.chunk_index - 1];
     if (!target) {
       return { ok: false, error: `chunk_index ${args.chunk_index} is out of range (1..${chunks.length || 1}).` };
     }
     sentenceDraft = target.text;
+    chunkCharOffset = target.char_start ?? 0;
     chunkMeta = {
       section_id: resolvedSectionId,
       chunk_index: target.chunk_index,
@@ -382,6 +423,13 @@ export async function executeReviewRequest({
     chunkMeta = { source_file: sourceFile };
   }
 
-  const sentenceRes = finishSentenceReview(ownerId, { ...args, ...chunkMeta, draft: sentenceDraft });
+  let sentenceRes = finishSentenceReview(ownerId, { ...args, ...chunkMeta, draft: sentenceDraft });
+  if (hasFilePath && sentenceRes?.ok) {
+    sentenceRes = annotateSentenceFileAnchors(sentenceRes, {
+      fullFileText: effectiveDraft,
+      chunkCharOffset,
+      sourceFile,
+    });
+  }
   return attachReportArtifact(sentenceRes, sentenceRes, { reportPath, workspaceRoots, forbiddenRealPaths, onReport });
 }

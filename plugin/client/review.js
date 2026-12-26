@@ -313,6 +313,7 @@ window.__ModuleLoader__.load({
         Array.isArray(audit.linked_bib_files) && audit.linked_bib_files.length > 0 && `关联 ${audit.linked_bib_files.join(', ')}`,
         s.doi_completed > 0 && `自动补齐 DOI ${s.doi_completed} 条`,
         s.abstracts_enriched > 0 && `补齐摘要 ${s.abstracts_enriched} 条`,
+        Array.isArray(audit.expanded_tex_files) && audit.expanded_tex_files.length > 0 && `展开子章节 ${audit.expanded_tex_files.length} 个`,
         s.claim_mismatch > 0 && `疑似张冠李戴 ${s.claim_mismatch} 条`,
         cov && `正文对位 ${cov.entries_checked_against_abstract} 篇（多引跳过 ${cov.skipped_multi_citation_sentences} 句）`,
         s.truncated_entries > 0 && `已核前 ${s.total ?? 0} 条（共 ${s.detected_total ?? (s.total + s.truncated_entries)} 条，剩余 ${s.truncated_entries} 条待续审）`,
@@ -603,7 +604,7 @@ window.__ModuleLoader__.load({
             ['high', '深度（覆盖最广，耗时较长）'],
           ]),
           selectField('玻尔 CLI 调用时机', smPolicy, v => setField('policy', v), [
-            ['gap_or_deep', '公开库优先，结果不足时补充（默认）'],
+            ['gap_or_deep', '公开库优先，深度/中文零命中时补充（默认）'],
             ['primary', '每次检索直接启用'],
           ]),
           selectField('文献语言偏好', smPref, v => setField('preference', v), [

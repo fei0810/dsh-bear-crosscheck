@@ -10,7 +10,7 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } 
 import { randomBytes } from 'node:crypto';
 import { expandHome } from './local-paths.mjs';
 
-export const ALLOWED_MANUSCRIPT_EXTS = Object.freeze(['.md', '.markdown', '.tex', '.bib', '.txt']);
+export const ALLOWED_MANUSCRIPT_EXTS = Object.freeze(['.md', '.markdown', '.tex', '.bib', '.bbl', '.txt']);
 export const ALLOWED_REPORT_EXTS = Object.freeze(['.md', '.markdown']);
 export const DEFAULT_MAX_WORKSPACE_BYTES = 512 * 1024;
 export const DEFAULT_MAX_WORKSPACE_CHARS = 200_000;

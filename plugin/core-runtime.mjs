@@ -344,6 +344,7 @@ export function createCrossCheckRuntime({
       review_limits: { max_sentences: 8, max_draft_chars: 4200, max_batch_citations: 25 },
     });
     const hadBohr = plan.providers.includes('bohr_paid');
+    const fullBohrPlan = hadBohr ? plan : null;
     const bohrPolicy = plan.searchOptions?.bohr?.policy ?? 'gap_or_deep';
     const allowBohrInPlan = !openOnly && (bohrPolicy === 'primary' || explicitAdvanced || args?.depth === 'deep');
     let reservedAutoTurn = false;
@@ -425,6 +426,22 @@ export function createCrossCheckRuntime({
       if (reservedAutoTurn) inFlightAutoBohrTurns.delete(turnKey);
     }
     if (!openOnly && res?.providers_queried?.includes('bohr_paid')) markSlotUsed();
+    // Chinese query zero-hit auto-bridge under default gap_or_deep policy (max 1 per turn, 0 silent English charges)
+    if (!openOnly && effectiveArgs?.scope !== 'local' && fullBohrPlan && bohrPolicy === 'gap_or_deep' && !allowBohrInPlan && (res?.citable_hits ?? 0) === 0 && /[\u4e00-\u9fff]/.test(String(args?.query ?? '')) && !isSlotUsed() && !inFlightAutoBohrTurns.has(turnKey)) {
+      inFlightAutoBohrTurns.add(turnKey);
+      try {
+        const rescuePlan = { ...fullBohrPlan, providers: ['bohr_paid'] };
+        res = await runSearch({
+          args: effectiveArgs, plan: rescuePlan, federatedSearch: searchFn,
+          localSearch: useLocal ? opts => localLibrary.search(opts) : undefined,
+          stateRoot, signal, paperSession, routing, callId: rawCallId, ownerId,
+          paidRuntime: getPaidBudget(liveConfig, ownerId).fork(), skipPersist: false,
+        });
+        if (res?.providers_queried?.includes('bohr_paid')) markSlotUsed();
+      } finally {
+        inFlightAutoBohrTurns.delete(turnKey);
+      }
+    }
     rememberSessionHits(ownerId, res?.results);
     const suggestAdvanced = !openOnly && !res?.providers_queried?.includes('bohr_paid') && (res?.citable_hits ?? 0) < 2;
     const output = {
@@ -439,9 +456,11 @@ export function createCrossCheckRuntime({
     const workflowPlan = planCrossCheckWorkflow({ tool: 'read', args, state: workflowState(ownerId, 'read', args) });
     const activeCorpus = (corpus === deferredLocalCorpus && localLibrary.isConfigured()) ? localLibrary : corpus;
     let effectiveArgs = args;
-    if (args?.doi && !args?.doc_id && !args?.path && !args?.url && activeCorpus === localLibrary) {
-      const localDoc = await localLibrary.findByDoi(args.doi, { signal });
-      if (localDoc?.doc_id) effectiveArgs = { ...args, doc_id: localDoc.doc_id, doi: undefined };
+    const doiUrlMatch = typeof args?.url === 'string' ? /^https?:\/\/(?:dx\.)?doi\.org\/(10\.\d{4,9}\/\S+)$/i.exec(args.url.trim()) : null;
+    const candidateLocalDoi = args?.doi || (doiUrlMatch ? decodeURIComponent(doiUrlMatch[1]) : '');
+    if (candidateLocalDoi && !args?.doc_id && !args?.path && (!args?.url || Boolean(doiUrlMatch)) && activeCorpus === localLibrary) {
+      const localDoc = await localLibrary.findByDoi(candidateLocalDoi, { signal });
+      if (localDoc?.doc_id) effectiveArgs = { ...args, doc_id: localDoc.doc_id, doi: undefined, url: undefined };
     }
     let raw = await runRead({
       args: effectiveArgs,

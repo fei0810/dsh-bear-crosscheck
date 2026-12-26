@@ -354,7 +354,7 @@ test('[v3.11 P0-4] CLI --doctor 与 --stats 输出零正文脱敏统计及环境
     });
     const doc = JSON.parse(docRaw);
     assert.equal(doc.ok, true);
-    assert.equal(doc.version, '3.11.0');
+    assert.equal(doc.version, '3.12.0');
     assert.equal(doc.workspace.file_path_ready, true);
 
     const { stdout: statsRaw } = await execFileAsync(process.execPath, ['bin/bear-crosscheck-mcp.mjs', '--stats'], {

@@ -275,9 +275,10 @@ export function detectCitationClaimMismatch(entry, hit, contexts = []) {
       const gateConc = conclusionSlice.length >= 40
         ? evaluateSemanticClaimGates(sentence, [{ quote: conclusionSlice }])
         : { signals: [] };
-      const clinicalConcNullFlip = conclusionSlice.length >= 40
-        && CLINICAL_NULL_CONCLUSION_RE.test(conclusionSlice)
-        && !POSITIVE_CONCLUSION_GUARD_RE.test(conclusionSlice)
+      const effectiveConclusion = conclusionSlice.length >= 40 ? conclusionSlice : paperAbstract;
+      const clinicalConcNullFlip = effectiveConclusion.length >= 60
+        && CLINICAL_NULL_CONCLUSION_RE.test(effectiveConclusion)
+        && !POSITIVE_CONCLUSION_GUARD_RE.test(effectiveConclusion)
         && POSITIVE_CLAIM_RE.test(sentence);
       if (
         gateFull.signals.some(s => s.signal === 'g3_polarity_divergence')

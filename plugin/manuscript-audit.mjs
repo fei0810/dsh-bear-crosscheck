@@ -340,12 +340,31 @@ function stripLatexPrivateCmds(input, { collectCites = null } = {}) {
   if (detected === 'latex') {
     const texSrc = stripLatexComments(src);
     const definedKeys = new Set(externalDefinedKeys);
-    const bibItemRe = /\\bibitem(?:\[[^\]]*\])?\{([^}]+)\}([\s\S]*?)(?=\\bibitem|\\end\{thebibliography\}|$)/g;
+    const bibItemRe = /\\bibitem(?:\[([^\]]*)\])?\{([^}]+)\}([\s\S]*?)(?=\\bibitem|\\end\{thebibliography\}|$)/g;
+    const cleanBblChunk = s => cleanText(stripLatexPrivateCmds(
+      String(s ?? '')
+        .replace(/\\(?:url|path)\s*\{([^{}]*)\}/g, ' $1 ')
+        .replace(/\\href\s*\{([^{}]*)\}\s*\{([^{}]*)\}/g, ' $1 $2 ')
+        .replace(/\\bibinfo\s*\{[^{}]*\}\s*\{([^{}]*)\}/g, '$1')
+        .replace(/\\(?:emph|textit|textbf|textrm|textsc|textsf)\s*\{([^{}]*)\}/g, '$1')
+        .replace(/~/g, ' '),
+    ));
     for (const m of texSrc.matchAll(bibItemRe)) {
-      const key = m[1].trim();
+      const optLabel = cleanBblChunk(m[1] || '');
+      const key = m[2].trim();
       definedKeys.add(key);
-      const raw = cleanText(stripLatexPrivateCmds(m[2]));
+      const bodyRaw = m[3] || '';
+      const newblocks = /\\newblock\b/.test(bodyRaw)
+        ? bodyRaw.split(/\\newblock\b/).map(cleanBblChunk).filter(Boolean)
+        : [];
+      const raw = cleanBblChunk(bodyRaw.replace(/\\newblock\b/g, ' '));
       const hints = extractInlineHints(raw, { allowInferredTitle: true });
+      const bblAuthor = (newblocks.length >= 2 ? newblocks[0].replace(/[.,;:\s]+$/, '').slice(0, 120) : '')
+        || hints.author
+        || optLabel.replace(/\(?\b(?:19|20)\d{2}[a-z]?\)?.*$/, '').trim();
+      const bblTitle = (newblocks.length >= 2 && newblocks[1].length >= 12 ? newblocks[1].replace(/[.]+$/, '').trim().slice(0, 220) : '')
+        || hints.title;
+      const bblYear = hints.year ?? (YEAR_RE.exec(optLabel) ? Number(YEAR_RE.exec(optLabel)[1]) : null);
       const ids = [
         ...hints.dois.map(d => ({ doi: d, arxiv: '', pmid: '' })),
         ...hints.arxivs.map(a => ({ doi: '', arxiv: a, pmid: '' })),
@@ -353,10 +372,15 @@ function stripLatexPrivateCmds(input, { collectCites = null } = {}) {
       ];
       if (ids.length) {
         for (const [i, idObj] of ids.entries()) {
-          pushUnique({ key: i === 0 ? key : `${key}_${i + 1}`, raw: raw.slice(0, 280), format: 'latex', entryType: 'article', venue: '', year: hints.year, author: hints.author, title: hints.title, ...idObj });
+          pushUnique({ key: i === 0 ? key : `${key}_${i + 1}`, raw: raw.slice(0, 280), format: 'latex', entryType: 'article', venue: '', year: bblYear, author: bblAuthor, title: bblTitle, ...idObj });
         }
       } else {
-        pushUnique({ key, raw: raw.slice(0, 280), format: 'latex', entryType: 'article', venue: '', doi: '', arxiv: '', pmid: '', year: hints.year, author: hints.author, title: hints.title });
+        const hasBibliographicCue = Boolean(bblTitle && (bblYear || bblAuthor));
+        pushUnique({
+          key, raw: raw.slice(0, 280), format: 'latex', entryType: 'article', venue: '',
+          doi: '', arxiv: '', pmid: '', year: bblYear, author: bblAuthor, title: bblTitle,
+          ...(hasBibliographicCue ? { idlessReference: true } : {}),
+        });
       }
     }
     const strippedForInline = stripLatexPrivateCmds(texSrc.replace(bibItemRe, ' '));
@@ -577,7 +601,7 @@ function raceWithSignal(promise, signal) {
 
 export async function auditManuscriptCitations({
   draft, sourceFormat = 'auto', offset = 0, lookupPaper, enrichAbstracts = null,
-  maxDraftChars = 24000, sourceFile = null, externalBibText = '', linkedBibFiles = [],
+  maxDraftChars = 24000, sourceFile = null, externalBibText = '', linkedBibFiles = [], expandedTexFiles = [],
   usedBibKeys = null, maxResultBytes = 7400, onFullAudit = null,
   signal, timeoutMs = 45000, concurrency = 3,
 } = {}) {
@@ -736,6 +760,7 @@ export async function auditManuscriptCitations({
     format: 'crosscheck.batch_audit.v1', draft_key: digest(draft),
     source_format: detectedFormat,
     ...(sourceFile ? { source_file: sourceFile } : {}),
+    ...(Array.isArray(expandedTexFiles) && expandedTexFiles.length ? { expanded_tex_files: expandedTexFiles } : {}),
     ...(Array.isArray(linkedBibFiles) && linkedBibFiles.length ? { linked_bib_files: linkedBibFiles } : {}),
     summary, items, corrected_bibtex: correctedEntries.join('\n\n'),
     ...(completedRefs ? { completed_references: completedRefs } : {}),
