@@ -9,7 +9,7 @@ import { citationStream } from './answer-citations.mjs';
 import { BearConfigError, buildConfigSchema } from './config.mjs';
 import { TOOL_CONTRACTS } from './contracts.mjs';
 import { createCrossCheckRuntime } from './core-runtime.mjs';
-import { QA_GUIDANCE, presentRead, summarizeSearch } from './qa-presentation.mjs';
+import { QA_GUIDANCE, presentRead, presentReview, summarizeSearch } from './qa-presentation.mjs';
 
 export const name = 'bear';
 export const inject = ['tools'];
@@ -78,7 +78,7 @@ export function apply(ctx, rawConfig) {
     agent: exec.agent,
     sessionMessages: exec.agent?.session?.deriveMessages?.() ?? [],
     signal: exec.signal,
-  }));
+  }), presentReview);
 }
 
 export { BearConfigError };

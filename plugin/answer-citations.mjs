@@ -14,11 +14,22 @@ function locatedCards(messages) {
         try { result = JSON.parse(block.text); } catch { continue; }
         if (!['ready', 'partial'].includes(result?.status) || !Array.isArray(result.evidence_cards)) continue;
         for (const card of result.evidence_cards) {
-          if (typeof card?.quote !== 'string' || !card.open_url || !['full_text', 'excerpt'].includes(card.read_scope)) continue;
+          if (!card?.open_url || !['full_text', 'excerpt'].includes(card.read_scope)) continue;
           let url;
           try { url = new URL(card.open_url); } catch { continue; }
           if (url.protocol !== 'https:' || !url.hash || url.username || url.password || /[<>\s]/u.test(card.open_url)) continue;
-          cards.push({ url: card.open_url, page: card.page, quote: card.quote });
+          if (typeof card.quote === 'string' && card.quote.trim()) {
+            cards.push({ url: card.open_url, page: card.page, quote: card.quote });
+          } else if (card.excerpts && typeof card.excerpts === 'object' && !Array.isArray(card.excerpts)) {
+            for (const [, excerpt] of Object.entries(card.excerpts)) {
+              if (typeof excerpt === 'string' && excerpt.trim()) {
+                cards.push({ url: card.open_url, page: card.page, quote: excerpt });
+              }
+            }
+          }
+          if (typeof card.tail_quote === 'string' && card.tail_quote.trim()) {
+            cards.push({ url: card.open_url, page: card.page, quote: card.tail_quote });
+          }
         }
       }
     }

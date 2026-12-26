@@ -144,20 +144,34 @@ export function presentHit(hit) {
 }
 
 export function summarizeSearch(value) {
-  const summary = {
-    status: value.status, scope: value.scope, total_hits: value.total_hits, citable_hits: value.citable_hits,
-    transport_status: value.transport_status, effective_mode: value.effective_mode,
-    retrieval_assessment: { status: value.retrieval_assessment?.status, missing: value.retrieval_assessment?.sufficiency?.missing },
-    providers_queried: value.providers_queried, evidence_set: value.evidence_set,
-    ...(value.workflow_plan ? { workflow_plan: value.workflow_plan } : {}),
-    ...(value.workflow_gates ? { workflow_gates: value.workflow_gates } : {}),
-    diagnostics: value.diagnostics?.slice(0, 16).map(({ provider, status, reason_code, task_id, error_detail }) => ({
+  const notableDiagnostics = (value.diagnostics ?? []).slice(0, 16)
+    .filter(d => d && (
+      d.successful === false
+      || (d.status && !['completed', 'ok'].includes(d.status))
+      || (d.reason_code && !['completed', 'ok'].includes(d.reason_code))
+      || Boolean(d.task_id)
+      || Boolean(d.error_detail)
+    ))
+    .map(({ provider, status, reason_code, task_id, error_detail }) => ({
       provider,
       status,
       ...(reason_code && reason_code !== status ? { reason_code } : {}),
       ...(task_id ? { task_id } : {}),
       ...(error_detail ? { error_detail: String(error_detail).slice(0, 160) } : {}),
-    })),
+    }));
+  const evidenceSet = value.evidence_set
+    ? {
+        id: value.evidence_set.id,
+        ...(Number.isInteger(value.evidence_set.count) ? { count: value.evidence_set.count } : {}),
+      }
+    : undefined;
+  const summary = {
+    status: value.status, scope: value.scope, total_hits: value.total_hits, citable_hits: value.citable_hits,
+    transport_status: value.transport_status, effective_mode: value.effective_mode,
+    retrieval_assessment: { status: value.retrieval_assessment?.status, missing: value.retrieval_assessment?.sufficiency?.missing },
+    providers_queried: value.providers_queried,
+    ...(evidenceSet ? { evidence_set: evidenceSet } : {}),
+    ...(notableDiagnostics.length ? { diagnostics: notableDiagnostics } : {}),
     degradations: value.degradations?.slice(0, 12).map(({ reason_code }) => reason_code),
     ...(value.session_context ? { session_context: value.session_context } : {}),
     ...(value.paid_repeat_skipped?.length ? { paid_repeat_skipped: value.paid_repeat_skipped } : {}),
@@ -210,10 +224,9 @@ export function presentRead(value) {
   const { source, evidence_cards = [], next, degradations, status } = value;
   const view = {
     ok: value.ok, status,
+    ...(value.page_verified === false ? { page_verified: false } : {}),
     source: source && { title: source.title?.slice(0, 350), doi: source.doi, url: source.url,
       doc_id: source.doc_id, origin: source.origin, read_scope: source.read_scope },
-    ...(value.workflow_plan ? { workflow_plan: value.workflow_plan } : {}),
-    ...(value.workflow_gates ? { workflow_gates: value.workflow_gates } : {}),
     ...(value.wording_check ? { wording_check: value.wording_check } : {}),
     ...(value.design_coverage ? { design_coverage: value.design_coverage } : {}),
     ...(value.numeric_comparisons?.length ? { compare_before_review: value.numeric_comparisons.map(pair => ({ phrase: pair.phrase, reports: pair.reports })) } : {}),
@@ -293,4 +306,78 @@ export function presentRead(value) {
     }
   }
   return view;
+}
+
+export function presentReview(value) {
+  if (!value || typeof value !== 'object') return value;
+  const {
+    workflow_plan: _wp,
+    workflow_gates: _wg,
+    workflow_experiment: _we,
+    diagnostics_signals: _ds,
+    ...rest
+  } = value;
+  const out = { ...rest };
+  if (out.evidence_set && typeof out.evidence_set === 'object') {
+    const { sha256: _sha, ...esRest } = out.evidence_set;
+    out.evidence_set = esRest;
+  }
+  if (out.format !== 'crosscheck.review.v1') {
+    const s = JSON.stringify(out);
+    if (Buffer.byteLength(s) <= 7400 && s.length < 8000) return out;
+    if (out.format === 'crosscheck.batch_audit.v1' && Array.isArray(out.items)) {
+      out.items = out.items.map(it => ({ ...it }));
+      if (Buffer.byteLength(JSON.stringify(out)) > 7400 && out.corrected_bibtex) out.corrected_bibtex = '';
+      while (out.items.length > 0 && (Buffer.byteLength(JSON.stringify(out)) > 7400 || JSON.stringify(out).length >= 7950)) {
+        out.items.pop();
+        if (out.summary && typeof out.summary === 'object') {
+          out.summary = { ...out.summary, omitted_for_size: (out.summary.omitted_for_size ?? 0) + 1 };
+        }
+      }
+    }
+    return out;
+  }
+  const fitsBytes = () => {
+    const s = JSON.stringify(out);
+    return Buffer.byteLength(s) <= 7400 && s.length < 7950;
+  };
+  const fitsChars = () => JSON.stringify(out).length < 7950;
+  if (fitsBytes()) return out;
+  if (Array.isArray(out.items)) {
+    out.items = out.items.map(row => ({
+      ...row,
+      evidence: Array.isArray(row.evidence) ? row.evidence.map(ref => ({ ...ref })) : [],
+    }));
+  }
+  if (out.patch_preview?.unified_diff) {
+    out.patch_preview = { ...out.patch_preview, unified_diff: '' };
+    if (fitsBytes()) return out;
+  }
+  for (const row of out.items ?? []) {
+    for (const ref of row.evidence) {
+      ref.before = '';
+      ref.after = '';
+    }
+  }
+  if (fitsBytes()) return out;
+  if (Array.isArray(out.related_clues)) {
+    out.related_clues = out.related_clues.map(({ note: _n, ...clue }) => clue);
+    if (fitsBytes()) return out;
+  }
+  for (const row of out.items ?? []) {
+    for (const ref of row.evidence) {
+      if (ref.title && ref.title.length > 80) ref.title = ref.title.slice(0, 80);
+      if (typeof ref.quote === 'string' && ref.quote.length > 180) ref.quote = `${ref.quote.slice(0, 177)}…`;
+    }
+  }
+  if (fitsBytes()) return out;
+  if (out.patch_preview?.revised_paragraph) {
+    out.patch_preview = { ...out.patch_preview, revised_paragraph: '' };
+    if (fitsBytes() || fitsChars()) return out;
+  }
+  if (!fitsChars() && (out.related_clues || out.deep_review_handoff)) {
+    delete out.related_clues;
+    delete out.deep_review_handoff;
+  }
+  return out;
 }

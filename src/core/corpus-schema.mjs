@@ -3,26 +3,8 @@
  * Layer 1 (core): no IO, network, clocks, or imports from higher layers.
  * All text offsets are JavaScript UTF-16 code units in half-open [start, end) ranges.
  */
-import { createHash } from 'node:crypto';
 
 export const CORPUS_SCHEMA_VERSION = 1;
-
-export const DOCUMENT_PARSE_STATES = Object.freeze([
-  'metadata_only',
-  'queued',
-  'parsing',
-  'ready',
-  'failed',
-  'stale',
-  'unsupported',
-]);
-
-// Lead's landed corpus contract. Origin describes provenance, not file format.
-export const SOURCE_ORIGINS = Object.freeze([
-  'local_project',
-  'local_import',
-  'external_oa',
-]);
 
 export const ANCHOR_METHODS = Object.freeze(['exact', 'fuzzy', 'none']);
 
@@ -37,8 +19,6 @@ const BLOCK_KINDS = Object.freeze([
 
 const HASH_RE = /^[a-f0-9]{64}$/;
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/;
-const WORKSPACE_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-const CONTROL_RE = /[\x00-\x1f\x7f]/;
 
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const isPlainObject = value => {
@@ -48,13 +28,7 @@ const isPlainObject = value => {
 };
 const isHash = value => typeof value === 'string' && HASH_RE.test(value);
 const isSafeId = value => typeof value === 'string' && SAFE_ID_RE.test(value);
-const isWorkspaceKey = value => typeof value === 'string' && WORKSPACE_KEY_RE.test(value);
 const isOffset = value => Number.isSafeInteger(value) && value >= 0;
-const isTimestamp = value => typeof value === 'string'
-  && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(value)
-  && Number.isFinite(Date.parse(value));
-
-const digest = value => createHash('sha256').update(value).digest('hex');
 
 /** Deterministic compact JSON: recursively sorted object keys, arrays kept in order. */
 export function canonicalJson(value) {
@@ -81,57 +55,6 @@ export function canonicalJson(value) {
   return JSON.stringify(visit(value));
 }
 
-function canonicalIdentity(identity) {
-  if (typeof identity === 'string') {
-    const value = identity.trim().replace(/\\/g, '/').replace(/\/+$/, '').normalize('NFC');
-    if (!value) throw new TypeError('workspace identity must not be empty');
-    return value;
-  }
-  if (isPlainObject(identity)) {
-    if (typeof identity.workspace_key === 'string' && identity.workspace_key) return identity.workspace_key;
-    if (Object.hasOwn(identity, 'identity')) return canonicalIdentity(identity.identity);
-    for (const key of ['path', 'workspace_path', 'root']) {
-      if (typeof identity[key] === 'string' && identity[key].trim()) return canonicalIdentity(identity[key]);
-    }
-  }
-  throw new TypeError('workspace identity must be a non-empty string or plain object');
-}
-
-/** Return an opaque stable workspace key; the absolute identity is never retained. */
-export function workspaceKey(identity) {
-  if (typeof identity === 'string' && /^ws_[a-f0-9]{32}$/.test(identity)) return identity;
-  return `ws_${digest(canonicalIdentity(identity)).slice(0, 32)}`;
-}
-
-/** Normalize a workspace-relative path to safe POSIX form without touching the filesystem. */
-export function normalizeRelativePath(path) {
-  if (typeof path !== 'string' || !path.trim()) throw new TypeError('relative path must be a non-empty string');
-  let value = path.trim().replace(/\\/g, '/');
-  if (!value || value.startsWith('/') || /^[A-Za-z]:/.test(value) || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(value)) {
-    throw new TypeError('corpus path must be workspace-relative');
-  }
-  if (CONTROL_RE.test(value)) throw new TypeError('corpus path contains control characters');
-  const parts = [];
-  for (const part of value.split('/')) {
-    if (!part || part === '.') continue;
-    if (part === '..') {
-      if (!parts.length) throw new TypeError('corpus path escapes the workspace');
-      parts.pop();
-      continue;
-    }
-    parts.push(part.normalize('NFC'));
-  }
-  if (!parts.length) throw new TypeError('corpus path must identify a file');
-  return parts.join('/');
-}
-
-/** Stable opaque source id derived from workspace key and normalized relative path. */
-export function sourceId(workspace, relPath) {
-  if (!isWorkspaceKey(workspace)) throw new TypeError('invalid workspace key');
-  const path = normalizeRelativePath(relPath);
-  return `src_${digest(canonicalJson([workspace, path])).slice(0, 32)}`;
-}
-
 function validateParser(parser, path, errors) {
   if (!isPlainObject(parser)) {
     errors.push(`${path} must be an object`);
@@ -140,134 +63,6 @@ function validateParser(parser, path, errors) {
   if (typeof parser.name !== 'string' || !parser.name.trim()) errors.push(`${path}.name must be a non-empty string`);
   if (typeof parser.version !== 'string' || !parser.version.trim()) errors.push(`${path}.version must be a non-empty string`);
   if (!isHash(parser.options_sha256)) errors.push(`${path}.options_sha256 must be lowercase sha256`);
-}
-
-function validateMetadata(metadata, path, errors) {
-  if (!isPlainObject(metadata)) {
-    errors.push(`${path} must be an object`);
-    return;
-  }
-  const nullableString = key => {
-    if (metadata[key] !== null && typeof metadata[key] !== 'string') errors.push(`${path}.${key} must be a string or null`);
-  };
-  for (const key of ['title', 'venue', 'doi', 'pmid', 'arxiv_id', 'abstract', 'external_id']) nullableString(key);
-  if (metadata.authors !== undefined && !Array.isArray(metadata.authors)) errors.push(`${path}.authors must be an array`);
-  else if (Array.isArray(metadata.authors) && metadata.authors.some(author =>
-    typeof author !== 'string' && !(isPlainObject(author) && typeof author.name === 'string'))) {
-    errors.push(`${path}.authors entries must be strings or objects with name`);
-  }
-  if (metadata.year !== null && metadata.year !== undefined && !Number.isInteger(metadata.year)) {
-    errors.push(`${path}.year must be an integer or null`);
-  }
-  if (metadata.keywords !== undefined && (!Array.isArray(metadata.keywords)
-    || metadata.keywords.some(keyword => typeof keyword !== 'string'))) {
-    errors.push(`${path}.keywords must be an array of strings`);
-  }
-}
-
-/** Validate CorpusIndexV1. Returns {ok, errors}; never throws for bad input. */
-export function validateCorpusIndex(index) {
-  const errors = [];
-  if (!isPlainObject(index)) return { ok: false, errors: ['index must be an object'] };
-  if (index.schema_version !== CORPUS_SCHEMA_VERSION) errors.push('schema_version must be 1');
-  if (typeof index.corpus_id !== 'string' || !index.corpus_id.trim()) errors.push('corpus_id must be a non-empty string');
-  if (!isWorkspaceKey(index.workspace_key)) errors.push('workspace_key must be a safe opaque key');
-  if (!Number.isSafeInteger(index.revision) || index.revision < 0) errors.push('revision must be a non-negative safe integer');
-  if (!isTimestamp(index.created_at)) errors.push('created_at must be an ISO timestamp');
-  if (!isTimestamp(index.updated_at)) errors.push('updated_at must be an ISO timestamp');
-  if (isTimestamp(index.created_at) && isTimestamp(index.updated_at) && Date.parse(index.updated_at) < Date.parse(index.created_at)) {
-    errors.push('updated_at must not precede created_at');
-  }
-  if (index.index_sha256 !== null && !isHash(index.index_sha256)) errors.push('index_sha256 must be lowercase sha256 or null');
-  if (!isPlainObject(index.documents)) {
-    errors.push('documents must be an object keyed by source_id');
-    return { ok: errors.length === 0, errors };
-  }
-  if (!isPlainObject(index.aliases)) errors.push('aliases must be an object keyed by normalized relative path');
-
-  const docIds = new Set();
-  for (const [sourceIdKey, document] of Object.entries(index.documents)) {
-    const result = validateDocumentRecord(document);
-    if (!result.ok) errors.push(...result.errors.map(error => `documents.${sourceIdKey}: ${error}`));
-    if (document?.source_id !== sourceIdKey) errors.push(`documents.${sourceIdKey}.source_id does not match its key`);
-    if (typeof document?.doc_id === 'string' && document.doc_id) {
-      if (docIds.has(document.doc_id)) errors.push(`duplicate doc_id ${document.doc_id}`);
-      docIds.add(document.doc_id);
-    }
-  }
-  if (isPlainObject(index.aliases)) {
-    for (const [alias, target] of Object.entries(index.aliases)) {
-      let normalized = null;
-      try { normalized = normalizeRelativePath(alias); } catch { /* reported below */ }
-      if (normalized !== alias) errors.push(`aliases.${alias} is not a normalized relative path`);
-      const document = index.documents[target];
-      if (!document) errors.push(`aliases.${alias} points to missing source_id ${String(target)}`);
-      else if (document.path !== alias) errors.push(`aliases.${alias} does not match document path ${String(document.path)}`);
-    }
-  }
-  return { ok: errors.length === 0, errors };
-}
-
-/** Validate DocumentRecordV1. Returns {ok, errors}; never throws for bad input. */
-export function validateDocumentRecord(document) {
-  const errors = [];
-  if (!isPlainObject(document)) return { ok: false, errors: ['document must be an object'] };
-  if (!isSafeId(document.source_id)) errors.push('source_id must be a safe non-empty string');
-  if (document.doc_id !== null && !isSafeId(document.doc_id)) errors.push('doc_id must be a safe string or null');
-  try {
-    if (normalizeRelativePath(document.path) !== document.path) errors.push('path must be normalized');
-  } catch { errors.push('path must be a normalized workspace-relative path'); }
-
-  validateMetadata(document.metadata, 'metadata', errors);
-
-  if (!isPlainObject(document.file)) errors.push('file must be an object');
-  else {
-    if (!Number.isSafeInteger(document.file.bytes) || document.file.bytes < 0) errors.push('file.bytes must be a non-negative safe integer');
-    if (typeof document.file.fs_version !== 'string' || !document.file.fs_version) errors.push('file.fs_version must be a non-empty string');
-    if (typeof document.file.mtime_ms !== 'number' || !Number.isFinite(document.file.mtime_ms) || document.file.mtime_ms < 0) {
-      errors.push('file.mtime_ms must be a non-negative finite number');
-    }
-    if (document.file.sha256 !== null && !isHash(document.file.sha256)) errors.push('file.sha256 must be lowercase sha256 or null');
-  }
-
-  if (!isPlainObject(document.parse)) errors.push('parse must be an object');
-  else {
-    if (!DOCUMENT_PARSE_STATES.includes(document.parse.state)) errors.push(`parse.state must be one of ${DOCUMENT_PARSE_STATES.join(', ')}`);
-    if (document.parse.parser !== null) validateParser(document.parse.parser, 'parse.parser', errors);
-    if (document.parse.artifact !== null) {
-      if (!isPlainObject(document.parse.artifact)) errors.push('parse.artifact must be an object or null');
-      else {
-        try {
-          if (normalizeRelativePath(document.parse.artifact.path) !== document.parse.artifact.path) errors.push('parse.artifact.path must be normalized');
-        } catch { errors.push('parse.artifact.path must be a normalized relative path'); }
-        if (!isHash(document.parse.artifact.sha256)) errors.push('parse.artifact.sha256 must be lowercase sha256');
-        if (!Number.isSafeInteger(document.parse.artifact.bytes) || document.parse.artifact.bytes < 0) errors.push('parse.artifact.bytes must be a non-negative safe integer');
-      }
-    }
-    if (document.parse.error !== null) {
-      if (!isPlainObject(document.parse.error)) errors.push('parse.error must be an object or null');
-      else {
-        if (typeof document.parse.error.code !== 'string' || !document.parse.error.code) errors.push('parse.error.code must be a non-empty string');
-        if (typeof document.parse.error.message !== 'string') errors.push('parse.error.message must be a string');
-        if (typeof document.parse.error.retryable !== 'boolean') errors.push('parse.error.retryable must be boolean');
-      }
-    }
-    if (!isTimestamp(document.parse.updated_at)) errors.push('parse.updated_at must be an ISO timestamp');
-    if (document.parse.state === 'ready' && (document.parse.parser === null || document.parse.artifact === null)) {
-      errors.push('ready documents require parser and artifact');
-    }
-    if (document.parse.state === 'failed' && document.parse.error === null) errors.push('failed documents require parse.error');
-  }
-
-  if (!isPlainObject(document.provenance)) errors.push('provenance must be an object');
-  else {
-    if (!SOURCE_ORIGINS.includes(document.provenance.origin)) errors.push(`provenance.origin must be one of ${SOURCE_ORIGINS.join(', ')}`);
-    if (!isTimestamp(document.provenance.imported_at)) errors.push('provenance.imported_at must be an ISO timestamp');
-    if (document.provenance.source_uri !== null && typeof document.provenance.source_uri !== 'string') {
-      errors.push('provenance.source_uri must be a string or null');
-    }
-  }
-  return { ok: errors.length === 0, errors };
 }
 
 /** Validate ParseArtifactV1, including canonical full-text/page/block offset round-trips. */
@@ -394,24 +189,4 @@ export function validateCorpusAnchor(anchor) {
   if (typeof anchor.context_before !== 'string') errors.push('context_before must be a string');
   if (typeof anchor.context_after !== 'string') errors.push('context_after must be a string');
   return { ok: errors.length === 0, errors };
-}
-
-/** Create a deterministic empty CorpusIndexV1. `now` is injected to keep tests reproducible. */
-export function createCorpusIndex(workspace, { now = '1970-01-01T00:00:00.000Z' } = {}) {
-  if (!isWorkspaceKey(workspace)) throw new TypeError('createCorpusIndex requires a valid workspace key');
-  const timestamp = now instanceof Date ? now.toISOString() : now;
-  const index = {
-    schema_version: CORPUS_SCHEMA_VERSION,
-    corpus_id: `corp-${workspace.replace(/^ws_/, '').slice(0, 24)}`,
-    workspace_key: workspace,
-    revision: 0,
-    created_at: timestamp,
-    updated_at: timestamp,
-    index_sha256: null,
-    documents: {},
-    aliases: {},
-  };
-  const result = validateCorpusIndex(index);
-  if (!result.ok) throw new TypeError(`Invalid corpus index: ${result.errors.join('; ')}`);
-  return index;
 }

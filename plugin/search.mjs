@@ -187,7 +187,7 @@ export function routeProviders({ query, mode, allow, planProvidersForMode, infer
   return {
     effective_mode: effective,
     providers: ordered,
-    initial_providers: ordered.filter(p => !PAID_PROVIDERS.has(p) || (p === 'bohr_paid' && bohrPrimary)).slice(0, 2),
+    initial_providers: ordered.filter(p => !PAID_PROVIDERS.has(p) || (p === 'bohr_paid' && bohrPrimary)).slice(0, 3),
     ...(ordered.length ? {} : { reason_code: 'route_intersection_empty' }),
   };
 }
@@ -455,7 +455,8 @@ function withMergedDegradations(assessed, extraDegradations, extraDiagnostics = 
   const assessment = assessed.assessment;
   const merged = uniqueDegradations([...assessment.degradations, ...extraDegradations]);
   let status = assessment.status;
-  if (status === 'sufficient' && merged.length) status = 'partial';
+  const missing = Array.isArray(assessment.sufficiency?.missing) ? assessment.sufficiency.missing : [];
+  if (status === 'sufficient' && merged.length && missing.length > 0) status = 'partial';
   if (['partial', 'insufficient'].includes(status) && !merged.some(row => row.capability === 'retrieval.sufficiency')) {
     merged.push({
       capability: 'retrieval.sufficiency',
@@ -622,7 +623,7 @@ export async function runSearch({ args = {}, plan = {}, federatedSearch, routing
         providers,
         paperSession,
         preprintServer: args.preprint_server,
-        initialProviderLimit: 2,
+        initialProviderLimit: 3,
         paidFallback: true,
         useAdvanced: Boolean(args.use_advanced),
         evidenceGap: args.evidence_gap,

@@ -15,6 +15,9 @@ const EARLY_MEASURE = /\b(?:first|initial|preliminary|earliest)\s+(?:(?:direct|i
 const SAMPLE_COUNT_RE = /\b(?:n\s*[=:]\s*\d+|\d+\s*(?:samples?(?:\s*\/\s*\w+)?|participants?|patients?|subjects?|animals?|rats?|mice|donors?|replicates?|per\s+(?:group|arm|gel|condition|cohort|treatment)))\b/giu;
 const GROUP_BREAKDOWN_RE = /\([^()]{0,180}\bn\s*[=:]\s*\d+[^()]{0,180}\bn\s*[=:]\s*\d+[^()]{0,180}\)|\bn\s*[=:]\s*\d+\b[^.!\n]{1,90}\bn\s*[=:]\s*\d+\b/iu;
 const DESIGN_SECTION_RE = /\b(?:methods?|materials?|experimental|design|participants?|subjects?|patients?|animals?|samples?|statistical|analysis|table)\b/i;
+const METHODS_ONLY_RE = /\b(?:methods?|materials?|participants?|subjects?|patients?|animals?|experimental\s+design|study\s+design|statistical\s+analysis)\b/i;
+const TABLE_HEADER_RE = /^\s*(?:table|表)\s*[A-Z]?\d+[a-z]?\b/iu;
+const TABLE_MENTION_RE = /\btable\s+([A-Z]?\d+[a-z]?)\b|表\s*(\d+[a-z]?)/giu;
 
 function isAbstractSection(id, title) {
   return /^abstract/i.test(String(id ?? '')) || /^(?:abstract|summary)\b/i.test(String(title ?? '').trim());
@@ -69,24 +72,74 @@ function makePassage(text, w, start, end, contextChars, searchRoles) {
   };
 }
 
+function citedTableIds(passages = [], queryText = '') {
+  const ids = new Set();
+  const sources = [
+    queryText,
+    ...passages.filter(p => !p.search_roles?.includes('qualifier') || p.search_roles?.includes('finding')).map(p => p.text),
+  ];
+  for (const src of sources) {
+    for (const m of String(src ?? '').matchAll(TABLE_MENTION_RE)) {
+      const id = (m[1] || m[2] || '').toUpperCase();
+      if (id) ids.add(id);
+    }
+  }
+  return [...ids];
+}
+
+function findCitedTablePassage(text, args, pages, selected) {
+  if (!Array.isArray(pages) || !pages.length || args.offset !== undefined) return null;
+  const wantedIds = citedTableIds(selected, args.query);
+  if (!wantedIds.length) return null;
+  for (const id of wantedIds) {
+    const labelRe = new RegExp(`(?:^|\\b)(?:table|表)\\s*${id}(?![0-9a-z])`, 'iu');
+    const alreadyCovered = selected.some(p => labelRe.test(`${p.section ?? ''} ${p.html_anchor ?? ''} ${p.text.slice(0, 120)}`));
+    if (alreadyCovered) continue;
+    for (const page of pages) {
+      if (args.pages && page.pdf_page && !args.pages.includes(page.pdf_page)) continue;
+      const secHeader = `${page.id ?? ''} ${page.title ?? ''} ${page.label ?? ''}`;
+      const pageEnd = Math.min(page.end, text.length);
+      if (labelRe.test(secHeader)) {
+        const cap = Math.min(page.start + 900, pageEnd);
+        if (cap > page.start && !selected.some(p => p.start < cap && page.start < p.end)) {
+          return makePassage(text, { page: page.pdf_page ?? null, section: page.id ?? page.label ?? null, sectionTitle: page.title ?? page.label ?? null }, page.start, cap, args.context_chars, ['design_context']);
+        }
+      }
+      const slice = text.slice(page.start, pageEnd);
+      const lineMatch = new RegExp(`(?:^|\\n)\\s*(?:Table|表)\\s*${id}\\s*[.:：\\s|]`, 'iu').exec(slice);
+      if (lineMatch) {
+        const hitStart = page.start + lineMatch.index + (lineMatch[0].startsWith('\n') ? 1 : 0);
+        const hitEnd = Math.min(hitStart + 900, pageEnd);
+        if (hitEnd > hitStart && !selected.some(p => p.start < hitEnd && hitStart < p.end)) {
+          return makePassage(text, { page: page.pdf_page ?? null, section: page.id ?? null, sectionTitle: page.title ?? `Table ${id}` }, hitStart, hitEnd, args.context_chars, ['design_context']);
+        }
+      }
+    }
+  }
+  return null;
+}
+
 function findDesignContextPassage(text, args, pages, selected) {
   const hasBodySections = Array.isArray(pages) && pages.some(p => !isAbstractSection(p.id, p.title));
   const primaryTerms = primaryQueryTerms(args.query);
   if (!hasBodySections || args.pages || args.offset !== undefined || !selected.length || !primaryTerms.length) {
     return null;
   }
+  const citedTable = findCitedTablePassage(text, args, pages, selected);
   const hasQualifier = Boolean(args.qualifier_query);
-  if (selected.some(p => hasSampleCounts(p.text) && coversPrimaryAnalysisSamples(`${p.text} ${p.section ?? ''}`, primaryTerms, { searchRoles: p.search_roles, hasQualifier }))) {
-    return null;
-  }
+  const hasPrimaryCounts = selected.some(p => hasSampleCounts(p.text) && coversPrimaryAnalysisSamples(`${p.text} ${p.section ?? ''}`, primaryTerms, { searchRoles: p.search_roles, hasQualifier }));
+  if (hasPrimaryCounts) return citedTable;
   const primarySet = new Set(primaryTerms);
   const qualifierTerms = hasQualifier ? primaryQueryTerms(args.qualifier_query).filter(t => !primarySet.has(t)) : [];
   const combinedSet = new Set([...primaryTerms, ...qualifierTerms]);
-  const findingTerms = [...new Set(words(selected.map(p => p.text).join(' ')).filter(w => w.length >= 4 && !combinedSet.has(w)))];
+  const findingPassages = selected.filter(p => !p.search_roles?.includes('qualifier') || p.search_roles?.includes('finding'));
+  const findingTerms = [...new Set(words((findingPassages.length ? findingPassages : selected).map(p => p.text).join(' ')).filter(w => w.length >= 4 && !combinedSet.has(w)))];
   const minPrimaryOverlap = primaryTerms.length >= 4 ? 2 : Math.min(1, primaryTerms.length);
   let best = null;
   for (const page of pages) {
     if (isAbstractSection(page.id, page.title)) continue;
+    const secHeader = `${page.id ?? ''} ${page.title ?? ''}`;
+    const isMethodsOnly = METHODS_ONLY_RE.test(secHeader) && !TABLE_HEADER_RE.test(String(page.title ?? page.id ?? ''));
     const end = Math.min(page.end, text.length);
     let start = page.start;
     while (start < end) {
@@ -101,13 +154,15 @@ function findDesignContextPassage(text, args, pages, selected) {
           const scopeTokens = new Set(words(`${body} ${page.title ?? ''}`));
           const matchedPrimary = primaryTerms.filter(t => scopeTokens.has(t));
           const matchedFinding = findingTerms.filter(t => scopeTokens.has(t));
-          if (matchedPrimary.length >= minPrimaryOverlap || (matchedPrimary.length >= 1 && matchedFinding.length >= 3)) {
+          const hasGroupAlloc = GROUP_BREAKDOWN_RE.test(body);
+          const methodsAllocationMatch = isMethodsOnly && hasGroupAlloc && (matchedPrimary.length >= 1 || matchedFinding.length >= 2);
+          if (matchedPrimary.length >= minPrimaryOverlap || (matchedPrimary.length >= 1 && matchedFinding.length >= 3) || methodsAllocationMatch) {
             const matchedQualifier = qualifierTerms.filter(t => scopeTokens.has(t));
             const score = matchedPrimary.length * 5
               + matchedQualifier.length * 2
-              + Math.min(6, matchedFinding.length) * 0.6
-              + (GROUP_BREAKDOWN_RE.test(body) ? 6 : 0)
-              + (DESIGN_SECTION_RE.test(`${page.id ?? ''} ${page.title ?? ''}`) ? 2.5 : 0)
+              + Math.min(6, matchedFinding.length) * 0.8
+              + (hasGroupAlloc ? 6 : 0)
+              + (DESIGN_SECTION_RE.test(secHeader) ? 2.5 : 0)
               + Math.min(3, sampleHits);
             if (!best || score > best.score || (score === best.score && start < best.start)) {
               best = {
@@ -123,7 +178,7 @@ function findDesignContextPassage(text, args, pages, selected) {
       start = boundary >= 0 && boundary < last ? boundary + 1 : last;
     }
   }
-  if (!best) return null;
+  if (!best) return citedTable;
   const maxBudget = args.max_chars ?? 6000;
   const snappedStart = snapBoundaryStart(text, best.pageStart, best.start, best.end, maxBudget, selected);
   return makePassage(text, best, snappedStart, best.end, args.context_chars, ['design_context']);
@@ -249,10 +304,47 @@ export function findWordingEvidence(text, args, pages) {
   return maybeInsertDesignContext(selected, text, args, pages, limit);
 }
 
+export function rescueTableAndDesignPassages(rawPassages, artifact, args = {}) {
+  if (!Array.isArray(rawPassages) || !rawPassages.length) return rawPassages;
+  const fullText = typeof artifact?.full_text === 'string' ? artifact.full_text : null;
+  if (!fullText || !args.query || args.quote || args.offset !== undefined) return rawPassages;
+  const tableRegions = Array.isArray(artifact?.table_locations)
+    ? artifact.table_locations
+        .filter(t => Number.isSafeInteger(t?.start) && Number.isSafeInteger(t?.end) && t.end > t.start)
+        .map(t => ({ id: t.label ?? 'table', title: t.label ?? 'Table', start: t.start, end: t.end }))
+    : [];
+  const baseRegions = Array.isArray(artifact?.sections) && artifact.sections.length
+    ? artifact.sections
+    : (Array.isArray(artifact?.pages) ? artifact.pages : []);
+  const regions = [...tableRegions, ...baseRegions];
+  if (!regions.length) return rawPassages;
+  const prepared = rawPassages.map(p => ({
+    ...p,
+    start: Number.isSafeInteger(p?.start) ? p.start : 0,
+    end: Number.isSafeInteger(p?.end) ? p.end : (typeof p?.text === 'string' ? p.text.length : 0),
+    text: typeof p?.text === 'string' ? p.text : '',
+  }));
+  if (prepared.some(p => Array.isArray(p.search_roles) && p.search_roles.includes('design_context'))) {
+    const tableOnly = findCitedTablePassage(fullText, args, regions, prepared);
+    if (!tableOnly) return rawPassages;
+    const limit = args.max_chars ?? 6000;
+    const used = prepared.reduce((s, p) => s + p.text.length, 0);
+    if (used + tableOnly.text.length <= limit) return [...rawPassages, tableOnly];
+    return rawPassages;
+  }
+  return maybeInsertDesignContext([...prepared], fullText, args, regions, args.max_chars ?? 6000);
+}
+
 // A read window can span pages. A clickable quote belongs to exactly one
 // physical page of the parsed PDF, including when the window starts earlier.
 // Keep lookup text out of the JSON objects that cross the host boundary.
 export const visualLocatorText = new WeakMap();
+
+function unionRect(a, b) {
+  if (!Array.isArray(a) || a.length < 4) return b;
+  if (!Array.isArray(b) || b.length < 4) return a;
+  return [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])];
+}
 
 function layoutCards(card, page, start, end, terms, offset) {
   const cards = [];
@@ -272,6 +364,20 @@ function layoutCards(card, page, start, end, terms, offset) {
       const identified = quantities.length ? quantities.some(n => tokens.has(n)) :
         matchedTerms.some(term => term.length >= 3 && !STOP.has(term));
       if (!identified && !(Number.isSafeInteger(offset) && from <= offset && offset < to)) continue;
+    }
+    const prev = cards.at(-1);
+    if (span.readable && prev?.layout === 'text' && !card.quote.slice(prev.char_end - card.char_start, from - card.char_start).trim()) {
+      prev.quote = card.quote.slice(prev.char_start - card.char_start, to - card.char_start);
+      prev.char_end = to;
+      prev.region = unionRect(prev.region, span.rect);
+      continue;
+    }
+    if (!span.readable && prev?.layout === 'region' && Array.isArray(prev.region) && Math.abs(span.rect[1] - prev.region[3]) <= 42) {
+      prev.char_end = to;
+      prev.region = unionRect(prev.region, span.rect);
+      if (matchedTerms.length) prev.matched_terms = [...new Set([...(prev.matched_terms ?? []), ...matchedTerms])];
+      visualLocatorText.set(prev, `${visualLocatorText.get(prev) ?? ''} ${quote}`.trim());
+      continue;
     }
     const piece = { ...card, ...(matchedTerms.length ? { matched_terms: matchedTerms } : {}), page: page.pdf_page, section: null, char_start: from, char_end: to,
       quote: span.readable ? quote : '', region: span.rect, layout: span.readable ? 'text' : 'region',

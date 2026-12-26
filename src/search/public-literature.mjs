@@ -207,7 +207,7 @@ export async function withOutboundHttpPermit(fn, { maxConcurrent = 16, host = nu
 
 export const literatureDoi = value => {
   const doi = String(value ?? '').trim().toLowerCase();
-  return /^10\.\d{4,9}\/[a-z0-9._;()/:+-]+$/.test(doi) ? doi : null;
+  return /^10\.\d{4,9}\/[a-z0-9._;()/:+<>-]+$/.test(doi) ? doi : null;
 };
 
 export function publicationWindow(from, to) {
@@ -405,91 +405,6 @@ export async function lookupEuropePmc(ids, signal, request = fetch) {
       .filter(row => ids.some(id => row[id.kind] === id.value)) };
 }
 
-// Project JATS without executing or resolving the XML document type.
-export const jatsProjection = String.raw`import json, re, sys
-from xml.etree import ElementTree as ET
-
-def content(node):
-    return re.sub(r'\s+', ' ', ''.join(node.itertext())).strip() if node is not None else ''
-
-def project(raw):
-    if re.search(br'<!ENTITY\b', raw, re.I):
-        raise ValueError('XML entity declarations are unsupported')
-    root = ET.fromstring(raw)
-    for node in root.iter():
-        node.tag = node.tag.rsplit('}', 1)[-1]
-    if root.tag == 'pmc-articleset':
-        articles = root.findall('article')
-        root = articles[0] if len(articles) == 1 else root
-    meta = root.find('./front/article-meta')
-    body = root.find('./body')
-    if root.tag != 'article' or meta is None or body is None:
-        raise ValueError('Expected one JATS article with its own front matter and body')
-    ids = {}
-    for node in meta.findall('article-id'):
-        kind = node.get('pub-id-type')
-        kind = {'pmc': 'pmcid', 'pmcid': 'pmcid', 'pmid': 'pmid', 'doi': 'doi'}.get(kind)
-        if kind:
-            value = content(node)
-            if kind == 'pmcid':
-                value = value.upper()
-                if value.isdecimal():
-                    value = 'PMC' + value
-            if value:
-                ids.setdefault(kind, []).append(value)
-    blocks, paragraphs, tables, table_blocks = [], 0, 0, []
-    def walk(node):
-        nonlocal paragraphs, tables
-        if node.tag == 'p':
-            value = content(node)
-            if value:
-                blocks.append(value)
-                paragraphs += 1
-        elif node.tag == 'title':
-            blocks.append('## ' + content(node))
-        elif node.tag == 'table-wrap':
-            label = content(node.find('label')) or node.get('id') or f'Table {tables + 1}'
-            lines = []
-            for row in node.iter('tr'):
-                cells = []
-                for cell in row:
-                    if cell.tag not in ('td', 'th'):
-                        continue
-                    spans = ' '.join(f'{attr}={cell.get(attr)}' for attr in ('rowspan','colspan') if cell.get(attr, '1') != '1')
-                    cells.append(content(cell) + (f' [{spans}]' if spans else ''))
-                if cells:
-                    lines.append(' | '.join(cells))
-            if lines:
-                tables += 1
-                table_blocks.append((len(blocks), label))
-            blocks.append('### ' + label + '\n' + '\n'.join(filter(None, [content(node.find('caption')), *lines, content(node.find('table-wrap-foot'))])))
-        elif node.tag == 'fig':
-            caption = content(node.find('caption'))
-            if caption:
-                blocks.append(content(node.find('label')) + ' ' + caption)
-        elif node.tag not in ('ref-list', 'sub-article', 'supplementary-material'):
-            for child in node:
-                walk(child)
-    walk(body)
-    if not paragraphs and not tables:
-        raise ValueError('No article body text or table rows')
-    offsets, cursor = [], 0
-    for block in blocks:
-        offsets.append(cursor)
-        cursor += len(block.encode('utf-16-le')) // 2 + 2
-    return {'ids': {kind: sorted(set(values)) for kind, values in ids.items()},
-            'title': content(meta.find('title-group/article-title')), 'text': '\n\n'.join(blocks),
-            'paragraphs': paragraphs, 'tables': tables,
-            'table_locations': [{'label': label, 'start': offsets[index],
-                                 'end': offsets[index] + len(blocks[index].encode('utf-16-le')) // 2}
-                                for index, label in table_blocks]}
-
-try:
-    print(json.dumps(project(sys.stdin.buffer.read()), ensure_ascii=False))
-except (ET.ParseError, ValueError, RecursionError):
-    print('null')
-`;
-
 export function projectJatsXmlNode(rawBytesOrStr) {
   const raw = Buffer.isBuffer(rawBytesOrStr)
     ? rawBytesOrStr.toString('utf8')
@@ -539,17 +454,19 @@ export function projectJatsXmlNode(rawBytesOrStr) {
   const articleTitle = titleGroup ? findFirstTag(titleGroup[1], 'article-title') : findFirstTag(metaXml, 'article-title');
   const title = articleTitle ? plainText(articleTitle[1]) : '';
 
-  // Strip ref-list, sub-article, supplementary-material from body before sequential extraction
   let cleanBody = bodyXml;
   for (const skipTag of ['ref-list', 'sub-article', 'supplementary-material']) {
     const skipRe = new RegExp(`<(?:[a-z0-9_-]+:)?${skipTag}(?:\\s+[^>]*)?>[\\s\\S]*?<\\/(?:[a-z0-9_-]+:)?${skipTag}>`, 'gi');
     cleanBody = cleanBody.replace(skipRe, ' ');
   }
 
-  // Extract top-level blocks in exact document order: title, table-wrap, fig, p
-  const blockRe = /<(?:[a-z0-9_-]+:)?(table-wrap|fig|title|p)(?:\s+([^>]*))?>/gi;
+  // Extract top-level blocks in exact document order while tracking <sec id="..."> hierarchy
+  const tokenRe = /<(\/?)(?:[a-z0-9_-]+:)?(sec|table-wrap|fig|title|p)(?:\s+([^>]*))?(\/?)>/gi;
   const blocks = [];
+  const blockSections = [];
   const tableBlocks = [];
+  const secStack = [];
+  let secSeq = 0;
   let paragraphs = 0;
   let tables = 0;
   let cursor = 0;
@@ -569,38 +486,69 @@ export function projectJatsXmlNode(rawBytesOrStr) {
     }
     return null;
   };
+  const currentSec = () => secStack.at(-1) ?? { id: 'body', title: null };
+  const pushBlock = (textVal, secOverride = null) => {
+    const sec = secOverride ?? currentSec();
+    blocks.push(textVal);
+    blockSections.push({ id: sec.id, title: sec.title });
+  };
 
   while (true) {
-    blockRe.lastIndex = cursor;
-    const m = blockRe.exec(cleanBody);
+    tokenRe.lastIndex = cursor;
+    const m = tokenRe.exec(cleanBody);
     if (!m) break;
-    const tag = m[1].toLowerCase();
-    const attrs = m[2] ?? '';
-    if (m[0].endsWith('/>')) {
-      cursor = blockRe.lastIndex;
+    const isClose = m[1] === '/';
+    const tag = m[2].toLowerCase();
+    const attrs = m[3] ?? '';
+    const isSelfClose = m[4] === '/' || m[0].endsWith('/>');
+    if (tag === 'sec') {
+      cursor = tokenRe.lastIndex;
+      if (isSelfClose) continue;
+      if (isClose) {
+        secStack.pop();
+      } else {
+        const idAttr = /\bid\s*=\s*["']([\w.:-]+)["']/i.exec(attrs)?.[1];
+        const secType = /\bsec-type\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1];
+        secSeq += 1;
+        secStack.push({
+          id: idAttr || (secType ? secType.replace(/[^A-Za-z0-9._-]+/g, '_') : `sec_${secSeq}`),
+          title: secType ? secType.replace(/[-_]+/g, ' ') : null,
+        });
+      }
       continue;
     }
-    const closed = findClose(cleanBody, blockRe.lastIndex, tag);
+    if (isClose || isSelfClose) {
+      cursor = tokenRe.lastIndex;
+      continue;
+    }
+    const closed = findClose(cleanBody, tokenRe.lastIndex, tag);
     if (!closed) {
-      cursor = blockRe.lastIndex;
+      cursor = tokenRe.lastIndex;
       continue;
     }
-    const inner = cleanBody.slice(blockRe.lastIndex, closed.contentEnd);
+    const inner = cleanBody.slice(tokenRe.lastIndex, closed.contentEnd);
     cursor = closed.afterClose;
     if (tag === 'p') {
       const val = plainText(inner);
       if (val) {
-        blocks.push(val);
+        pushBlock(val);
         paragraphs++;
       }
     } else if (tag === 'title') {
       const val = plainText(inner);
-      if (val) blocks.push('## ' + val);
+      if (val) {
+        const active = secStack.at(-1);
+        if (active && (!active.title || active.title === active.id)) {
+          active.title = val.length <= 180 ? val : val.slice(0, 180).replace(/\s+\S*$/u, '') + '…';
+        }
+        pushBlock('## ' + val);
+      }
     } else if (tag === 'table-wrap') {
-      const idAttr = /\bid\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1] ?? '';
+      const idAttr = /\bid\s*=\s*["']([\w.:-]+)["']/i.exec(attrs)?.[1] ?? '';
       const labelM = findFirstTag(inner, 'label');
       const label = (labelM ? plainText(labelM[1]) : '') || idAttr || `Table ${tables + 1}`;
       const capM = findFirstTag(inner, 'caption');
+      const capText = capM ? plainText(capM[1]) : '';
       const footM = findFirstTag(inner, 'table-wrap-foot');
       const lines = [];
       const trRe = /<(?:[a-z0-9_-]+:)?tr(?:\s+[^>]*)?>([\s\S]*?)<\/(?:[a-z0-9_-]+:)?tr>/gi;
@@ -622,17 +570,18 @@ export function projectJatsXmlNode(rawBytesOrStr) {
       }
       if (lines.length) {
         tables++;
-        tableBlocks.push([blocks.length, label]);
+        tableBlocks.push([blocks.length, label, idAttr || null]);
       }
-      const parts = [capM ? plainText(capM[1]) : '', ...lines, footM ? plainText(footM[1]) : ''].filter(Boolean);
-      blocks.push('### ' + label + '\n' + parts.join('\n'));
+      const parts = [capText, ...lines, footM ? plainText(footM[1]) : ''].filter(Boolean);
+      const tableTitle = capText ? `${label}. ${capText}`.slice(0, 180) : label;
+      pushBlock('### ' + label + '\n' + parts.join('\n'), { id: idAttr || currentSec().id, title: tableTitle });
     } else if (tag === 'fig') {
       const capM = findFirstTag(inner, 'caption');
       const capText = capM ? plainText(capM[1]) : '';
       if (capText) {
         const labelM = findFirstTag(inner, 'label');
         const label = labelM ? plainText(labelM[1]) : '';
-        blocks.push((label ? `${label} ` : '') + capText);
+        pushBlock((label ? `${label} ` : '') + capText);
       }
     }
   }
@@ -643,25 +592,42 @@ export function projectJatsXmlNode(rawBytesOrStr) {
     offsets.push(pos);
     pos += block.length + 2;
   }
+  const sections = [];
+  for (let i = 0; i < blocks.length; i++) {
+    const start = offsets[i];
+    const end = start + blocks[i].length;
+    const sec = blockSections[i];
+    const prev = sections.at(-1);
+    if (prev && prev.id === sec.id && prev.title === sec.title) {
+      prev.end = end;
+    } else {
+      sections.push({ id: sec.id, ...(sec.title ? { title: sec.title } : {}), start, end });
+    }
+  }
   return {
     ids: Object.fromEntries(Object.entries(ids).map(([k, vals]) => [k, [...new Set(vals)].sort()])),
     title,
     text: blocks.join('\n\n'),
     paragraphs,
     tables,
-    table_locations: tableBlocks.map(([index, label]) => ({
+    sections,
+    table_locations: tableBlocks.map(([index, label, id]) => ({
       label,
+      ...(id ? { id } : {}),
       start: offsets[index],
       end: offsets[index] + blocks[index].length,
     })),
   };
 }
 
-export async function fetchOpenArticle(record, { signal, project = projectJatsXmlNode, request = fetch, maxBytes = 4 * 1024 * 1024 } = {}) {
+export async function fetchOpenArticle(record, { signal, project = projectJatsXmlNode, request = fetch, maxBytes = 4 * 1024 * 1024, contactEmail = '', endpointTimeoutMs = 3500 } = {}) {
   if (!/^PMC[1-9]\d{0,9}$/.test(record.pmcid ?? '')) return { status: 'open_fulltext_not_listed' };
   const tryJatsEndpoint = async (requestUrl, diagUrl) => {
+    const attemptSignal = signal
+      ? AbortSignal.any([signal, AbortSignal.timeout(endpointTimeoutMs)])
+      : AbortSignal.timeout(endpointTimeoutMs);
     try {
-      const response = await request(requestUrl, { signal, redirect: 'error', headers: { accept: 'application/xml, text/xml' } });
+      const response = await request(requestUrl, { signal: attemptSignal, redirect: 'error', headers: { accept: 'application/xml, text/xml' } });
       if (!response.ok) {
         await response.body?.cancel?.().catch(() => {});
         return { ok: false, status: 'open_fulltext_http_' + response.status, url: diagUrl };
@@ -687,23 +653,23 @@ export async function fetchOpenArticle(record, { signal, project = projectJatsXm
         },
       };
     } catch {
-      return { ok: false, status: signal?.aborted ? 'open_fulltext_timeout' : 'open_fulltext_request_failed', url: diagUrl };
+      return { ok: false, status: attemptSignal.aborted ? 'open_fulltext_timeout' : 'open_fulltext_request_failed', url: diagUrl };
     }
   };
 
-  // Tier 2 (polite email): NCBI E-utilities efetch db=pmc JATS XML (no reCAPTCHA, handles non-OA-subset PMCIDs too);
-  // Tier 3 (free): Europe PMC fullTextXML fallback when email is absent or NCBI fails.
-  const politeEmail = process.env.BEAR_POLITE_CONTACT?.trim() || '';
+  // Prefer NCBI E-utilities efetch db=pmc JATS XML first, falling back to Europe PMC fullTextXML
+  // with independent per-endpoint timeouts so one slow origin never starves the other.
+  const politeEmail = String(contactEmail || process.env.BEAR_POLITE_CONTACT || process.env.BEAR_CONTACT_EMAIL || '').trim();
   const pmcNum = record.pmcid.replace(/^PMC/i, '');
   const ncbiUrl = `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pmc&id=${encodeURIComponent(pmcNum)}&retmode=xml${politeEmail ? `&email=${encodeURIComponent(politeEmail)}` : ''}`;
   const ncbiDiagUrl = `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pmc&id=${encodeURIComponent(pmcNum)}&retmode=xml`;
   const epmcUrl = `${europePmc}/${record.pmcid}/fullTextXML`;
 
-  const attempts = politeEmail
-    ? [[ncbiUrl, ncbiDiagUrl], [epmcUrl, epmcUrl]]
-    : (record.open_access ? [[epmcUrl, epmcUrl], [ncbiUrl, ncbiDiagUrl]] : [[ncbiUrl, ncbiDiagUrl]]);
+  const attempts = record.open_access === false
+    ? [[ncbiUrl, ncbiDiagUrl]]
+    : [[ncbiUrl, ncbiDiagUrl], [epmcUrl, epmcUrl]];
 
-  let lastFailure = { status: 'open_fulltext_not_listed', url: epmcUrl };
+  let lastFailure = { status: 'open_fulltext_not_listed', url: ncbiDiagUrl };
   for (const [reqUrl, diagUrl] of attempts) {
     if (signal?.aborted) break;
     const outcome = await tryJatsEndpoint(reqUrl, diagUrl);

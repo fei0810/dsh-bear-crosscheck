@@ -5,6 +5,7 @@
  * 严禁把无命中等价于编造 DOI，并严格限制返回字节以适配 DSH / MCP 载荷上限。
  */
 import { createHash } from 'node:crypto';
+import { normalizeDoi } from '../src/search/corpus-query.mjs';
 
 const ARXIV_RE = /(?:arXiv:\s*|https?:\/\/arxiv\.org\/(?:abs|pdf)\/)(\d{4}\.\d{4,5})(?:v\d+)?/ig;
 const PMID_RE = /\bPMID\s*[:#]?\s*(\d{5,10})\b/ig;
@@ -21,31 +22,12 @@ const stripOuterBraces = s => cleanText(s).replace(/^[{}]+|[{}]+$/g, '');
 
 export const stripArxivVersion = raw => String(raw ?? '').trim().replace(/v\d+$/i, '').toLowerCase();
 
-function balancePair(str, openCh, closeCh) {
-  let s = str;
-  while (s.endsWith(closeCh)) {
-    let opens = 0;
-    let closes = 0;
-    for (const ch of s) {
-      if (ch === openCh) opens++;
-      else if (ch === closeCh) closes++;
-    }
-    if (closes > opens) s = s.slice(0, -1).replace(/[`"'.。,;:\]]+$/, '');
-    else break;
-  }
-  return s;
-}
-
 function trimBalancedDoi(raw) {
-  let s = cleanText(raw)
-    .replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, '')
-    .replace(/^doi:\s*/i, '')
-    .replace(/^[`"'<(\[]+/, '')
-    .replace(/[\\{\u3000-\u303f\uff00-\uffef\u4e00-\u9fff].*$/, '')
-    .replace(/[`"'.。,;:\]]+$/, '');
-  s = balancePair(s, '(', ')');
-  s = balancePair(s, '<', '>');
-  return s;
+  const pre = cleanText(raw).replace(/[\\{\u3000-\u303f\uff00-\uffef\u4e00-\u9fff].*$/, '');
+  const norm = normalizeDoi(pre);
+  if (!norm) return pre.replace(/^https?:\/\/(?:dx\.)?doi\.org\/|^doi\s*[:：]?\s*/i, '').replace(/^[`"'<(\[]+|[`"'.。,;:\])>]+$/g, '');
+  const idx = pre.toLowerCase().indexOf(norm);
+  return idx >= 0 ? pre.slice(idx, idx + norm.length) : norm;
 }
 
 function extractDoisFromText(text) {
@@ -496,26 +478,14 @@ function hitMatchesEntry(entry, hit, pubInfo) {
 
 function classifyAuditEntry(entry, lookupResult) {
   if (entry.unresolvedCiteKey) {
-    return {
-      status: 'unverified',
-      reason: `文内引用键 ${entry.key} 缺少对应的 \\bibitem 或 BibTeX 定义，未向外部发送正文检索。`,
-      canonical: null,
-    };
+    return { status: 'unverified', reason: `文内引用键 ${entry.key} 缺少对应的 \\bibitem 或 BibTeX 定义，未向外部发送正文检索。`, canonical: null };
   }
   if (entry.unresolvedNoId) {
-    return {
-      status: 'unverified',
-      reason: '缺少 DOI / arXiv / PMID，为保护未发表正文未向外部检索，请补充标识符或使用 BibTeX。',
-      canonical: null,
-    };
+    return { status: 'unverified', reason: '缺少 DOI / arXiv / PMID，为保护未发表正文未向外部检索，请补充标识符或使用 BibTeX。', canonical: null };
   }
   const badSyntaxDoi = Boolean(entry.doi) && (!VALID_DOI_RE.test(entry.doi) || SYNTHETIC_DOI_RE.test(entry.doi));
-  if (badSyntaxDoi) {
-    return { status: 'fabricated_doi', reason: `DOI 格式非法或为占位合成 DOI：${entry.doi}`, canonical: null };
-  }
-  if (lookupResult?.transportError) {
-    return { status: 'unverified', reason: '检索服务暂时不可用，未能核验此条引用。', canonical: null };
-  }
+  if (badSyntaxDoi) return { status: 'fabricated_doi', reason: `DOI 格式非法或为占位合成 DOI：${entry.doi}`, canonical: null };
+  if (lookupResult?.transportError) return { status: 'unverified', reason: '检索服务暂时不可用，未能核验此条引用。', canonical: null };
   const rawHit = lookupResult?.hit ?? null;
   const pubInfo = rawHit ? inferPublishedVersion(entry, rawHit) : { isPeerReviewed: false, publishedDoi: '', clearPreprintMeta: false };
   const hit = rawHit && hitMatchesEntry(entry, rawHit, pubInfo) ? rawHit : null;
@@ -531,31 +501,33 @@ function classifyAuditEntry(entry, lookupResult) {
       canonical: null,
     };
   }
+  if (hit.structured_fields?.is_retracted === true || hit.retracted === true || hit.publication_status === 'retracted') {
+    const retDoi = trimBalancedDoi(hit.doi ?? hit.identifiers?.doi ?? entry.doi ?? '');
+    return {
+      status: 'retracted',
+      retracted: true,
+      issues: ['retracted_paper'],
+      note: '警告：官方数据库标记该文献已被撤稿（Retracted），请勿作为有效证据直接引用。',
+      reason: `撤稿告警：官方记录显示该文献已被撤稿${retDoi ? `（DOI: ${retDoi}）` : ''}，请核查撤稿声明并移除或替换引用。`,
+      canonical: { ...hit, publication_status: 'retracted' },
+    };
+  }
 
   const entryDoiLower = trimBalancedDoi(entry.doi || '').toLowerCase();
   const isEntryPreprint = Boolean(entry.arxiv) || PREPRINT_DOI_RE.test(entryDoiLower);
   if (isEntryPreprint && pubInfo.isPeerReviewed && pubInfo.publishedDoi && pubInfo.publishedDoi.toLowerCase() !== entryDoiLower) {
     const cleanHit = {
-      ...hit,
-      doi: pubInfo.publishedDoi,
-      published_doi: pubInfo.publishedDoi,
-      publication_status: 'peer_reviewed',
-      preprint_upgraded: true,
+      ...hit, doi: pubInfo.publishedDoi, published_doi: pubInfo.publishedDoi,
+      publication_status: 'peer_reviewed', preprint_upgraded: true,
       ...(pubInfo.clearPreprintMeta ? { venue: '', year: null } : {}),
     };
     return {
-      status: 'preprint_superseded',
+      status: 'preprint_superseded', canonical: cleanHit,
       reason: `该预印本已有正式同行评审发表版（DOI: ${pubInfo.publishedDoi}${cleanHit.venue ? ` · ${cleanHit.venue}` : ''}${cleanHit.year ? ` · ${cleanHit.year}` : ''}）。`,
-      canonical: cleanHit,
     };
   }
-
   if (entry.title && hit.title && titleTokens(entry.title).length >= 4 && titleOverlap(entry.title, hit.title) < 0.35) {
-    return {
-      status: 'title_mismatch',
-      reason: `检索命中论文题名与稿件不一致：实际为「${cleanText(stripOuterBraces(hit.title)).slice(0, 90)}」。`,
-      canonical: hit,
-    };
+    return { status: 'title_mismatch', reason: `检索命中论文题名与稿件不一致：实际为「${cleanText(stripOuterBraces(hit.title)).slice(0, 90)}」。`, canonical: hit };
   }
 
   const claimedSurnames = surnameTokens(entry.author);
@@ -615,7 +587,7 @@ function finalizeBatchAuditSize(audit, maxBytes = 7400) {
   }
   if (fits()) return audit;
   const issueBibs = audit.items
-    .filter(i => i.status !== 'verified' && i.canonical?.doi)
+    .filter(i => i.status !== 'verified' && i.status !== 'retracted' && i.canonical?.doi)
     .map(i => formatBibtexEntry({ key: i.key, entryType: 'article' }, i.canonical));
   audit.corrected_bibtex = joinBibEntriesWithinLimit(issueBibs, 1800);
   if (fits()) return audit;
@@ -725,7 +697,7 @@ export async function auditManuscriptCitations({ draft, sourceFormat = 'auto', l
     if (!row) continue;
     const { entry, verdict } = row;
     const canonical = verdict.canonical;
-    const correctedBibtex = canonical ? formatBibtexEntry(entry, canonical, usedKeys) : '';
+    const correctedBibtex = canonical && !verdict.retracted ? formatBibtexEntry(entry, canonical, usedKeys) : '';
     if (correctedBibtex) correctedEntries.push(correctedBibtex);
     const resolvedDoi = trimBalancedDoi(canonical?.published_doi || canonical?.doi || '');
     const resolvedUrl = (resolvedDoi && VALID_DOI_RE.test(resolvedDoi))
@@ -737,6 +709,7 @@ export async function auditManuscriptCitations({ draft, sourceFormat = 'auto', l
       claimed: { title: entry.title, author: entry.author, year: entry.year, doi: entry.doi, arxiv: entry.arxiv, pmid: entry.pmid },
       status: verdict.status,
       reason: verdict.reason,
+      ...(verdict.retracted ? { retracted: true, issues: verdict.issues, note: verdict.note } : {}),
       canonical: canonical ? {
         title: cleanText(stripOuterBraces(canonical.title)).slice(0, 160),
         authors: (canonical.authors ?? []).slice(0, 3),
@@ -755,6 +728,7 @@ export async function auditManuscriptCitations({ draft, sourceFormat = 'auto', l
   const fabricatedDoi = count('fabricated_doi');
   const mismatch = count('author_year_mismatch') + count('title_mismatch');
   const unverified = count('unverified');
+  const retracted = count('retracted');
   const verified = count('verified');
   const summary = {
     total: items.length,
@@ -762,37 +736,26 @@ export async function auditManuscriptCitations({ draft, sourceFormat = 'auto', l
     truncated_entries: Math.max(0, totalDetected - parsed.length),
     unprocessed: parsed.length - items.length,
     verified,
-    issues: preprintSuperseded + fabricatedDoi + mismatch + unverified,
+    issues: preprintSuperseded + fabricatedDoi + mismatch + unverified + retracted,
     preprint_superseded: preprintSuperseded,
     fabricated_doi: fabricatedDoi,
     mismatch,
     unverified,
+    ...(retracted > 0 ? { retracted } : {}),
   };
 
+  const baseOut = {
+    format: 'crosscheck.batch_audit.v1', draft_key: digest(draft),
+    source_format: detectedFormat, summary, items, corrected_bibtex: correctedEntries.join('\n\n'),
+  };
   if (aborted || signal?.aborted) {
     return finalizeBatchAuditSize({
-      ok: false,
-      status: 'cancelled',
-      error: 'Citation audit cancelled.',
-      format: 'crosscheck.batch_audit.v1',
-      draft_key: digest(draft),
-      id: digest([draft, items.map(i => [i.key, i.status])]),
-      source_format: detectedFormat,
-      summary,
-      items,
-      corrected_bibtex: correctedEntries.join('\n\n'),
+      ok: false, status: 'cancelled', error: 'Citation audit cancelled.',
+      id: digest([draft, items.map(i => [i.key, i.status])]), ...baseOut,
     });
   }
-
   return finalizeBatchAuditSize({
-    ok: true,
-    status: timedOut ? 'partial' : 'completed',
-    format: 'crosscheck.batch_audit.v1',
-    draft_key: digest(draft),
-    id: digest([draft, items.map(i => [i.key, i.status, i.canonical?.doi])]),
-    source_format: detectedFormat,
-    summary,
-    items,
-    corrected_bibtex: correctedEntries.join('\n\n'),
+    ok: true, status: timedOut ? 'partial' : 'completed',
+    id: digest([draft, items.map(i => [i.key, i.status, i.canonical?.doi])]), ...baseOut,
   });
 }

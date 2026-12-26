@@ -508,19 +508,27 @@ test('[Bohr 3.7.0] CLI transport maxSearchesPerRun=1 并发原子占坑，且 ru
       },
     });
     const fakeAgent = { session: { deriveMessages: () => [{ role: 'user', content: 'turn 1' }] } };
-    await Promise.all([
+    const [implicitA, implicitB] = await Promise.all([
       rt.search({ query: 'gap parallel query alpha' }, { ownerId: 'rt-u1', callId: 'c1', agent: fakeAgent }),
       rt.search({ query: 'gap parallel query beta' }, { ownerId: 'rt-u1', callId: 'c2', agent: fakeAgent }),
     ]);
-    assert.equal(bohrPosts, 1, 'concurrent gap_or_deep searches in same turn must emit at most 1 Bohr POST');
+    assert.equal(bohrPosts, 0, 'default gap_or_deep without depth:deep/evidence_gap/use_advanced must not silently emit Bohr POST');
+    assert.equal(implicitA.session_context.suggest_advanced, true, 'must suggest advanced search when free citable hits < 2');
+    assert.equal(implicitB.session_context.suggest_advanced, true);
 
-    // Sequential check: first call hits open source cleanly (no Bohr used), second sequential call falls back to Bohr
+    await Promise.all([
+      rt.search({ query: 'deep parallel query alpha', depth: 'deep' }, { ownerId: 'rt-u1', callId: 'c3', agent: fakeAgent }),
+      rt.search({ query: 'deep parallel query beta', depth: 'deep' }, { ownerId: 'rt-u1', callId: 'c4', agent: fakeAgent }),
+    ]);
+    assert.equal(bohrPosts, 1, 'concurrent depth:deep gap_or_deep searches in same turn must emit at most 1 automatic Bohr POST');
+
+    // Sequential check: first call hits open source cleanly (no Bohr used), second call with explicit evidence_gap / use_advanced invokes Bohr
     const rtSeq = createCrossCheckRuntime({
       rawConfig: { retrieval: { tier: 'paid', bohr: { policy: 'gap_or_deep', base_url: baseUrl, poll_interval_ms: 50, timeout_ms: 2000 } } },
       resolveCredential: id => (id === 'BEAR_BOHRIUM_ACCESS_KEY' ? 'ak-rt-seq' : ''),
       stateDir,
       federatedSearch: async (params, opts) => {
-        if (params.query.includes('open-first')) {
+        if (params.query.includes('open-first') || !opts.providers.includes('bohr_paid')) {
           return { ok: true, status: 'completed', transport_status: 'completed', query: params.query, results: [{ hit_id: 'cr1', provider: 'crossref', title: 'Open Paper', identifiers: { doi: '10.1000/open1' }, canonical_url: 'https://doi.org/10.1000/open1', summary: 'S'.repeat(120), citable: true, claim_scope: 'abstract' }], providers_queried: ['crossref'], diagnostics: [] };
         }
         const b = await searchBohr(params.query, { apiKey: opts.bohrApiKey, ...opts.bohr, runScope: opts.runScope, stateRoot: opts.stateRoot });
@@ -529,10 +537,14 @@ test('[Bohr 3.7.0] CLI transport maxSearchesPerRun=1 并发原子占坑，且 ru
     });
     const seqAgent = { session: { deriveMessages: () => [{ role: 'user', content: 'turn seq' }] } };
     const s1 = await rtSeq.search({ query: 'open-first sufficient' }, { ownerId: 'rt-u2', callId: 's1', agent: seqAgent });
+    assert.equal(s1.providers_queried.includes('bohr_paid'), false);
+    assert.equal(s1.session_context.suggest_advanced, true);
     assert.equal(s1.session_context.auto_bohr_remaining_in_turn, 1);
-    const s2 = await rtSeq.search({ query: 'follow-up gap fallback' }, { ownerId: 'rt-u2', callId: 's2', agent: seqAgent });
+    const s2 = await rtSeq.search({ query: 'follow-up gap fallback', evidence_gap: 'missing independent replication cohort' }, { ownerId: 'rt-u2', callId: 's2', agent: seqAgent });
     assert.equal(s2.providers_queried.includes('bohr_paid'), true);
     assert.equal(s2.session_context.auto_bohr_remaining_in_turn, 0);
+    const s3 = await rtSeq.search({ query: 'explicit advanced follow-up', use_advanced: true }, { ownerId: 'rt-u2', callId: 's3', agent: seqAgent });
+    assert.equal(s3.providers_queried.includes('bohr_paid'), true);
   } finally {
     srv.close();
     await rm(tmpDir, { recursive: true, force: true });

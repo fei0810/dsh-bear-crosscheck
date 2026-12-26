@@ -1,7 +1,7 @@
 import { createS2Fetch, searchS2 } from './s2-search.mjs';
 import { getBohrCircuitState, resetBohrState, searchBohr } from './bohr-search.mjs';
 import { reusablePaper } from './session-papers.mjs';
-import { matchesRequestedWork } from './corpus-query.mjs';
+import { matchesRequestedWork, normalizeDoi as normalizeCanonicalDoi } from './corpus-query.mjs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -15,7 +15,6 @@ import {
   academicDomainsForMode,
   discoverParallelWeb,
   extractEmbeddedIdentifiers,
-  getFirecrawlCircuitState,
   getParallelMcpCircuitState,
   getParallelPaidCircuitState,
   isNoiseOrBlockedDomain,
@@ -29,7 +28,7 @@ export { ACADEMIC_DOMAIN_PROFILES, NOISE_UGC_DOMAINS, academicDomainsForMode, is
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const s2RequestQueues = new WeakMap();
 const POLITE_USER_AGENT = 'bear-harness/1.0';
-const politeContactEmail = () => process.env.BEAR_POLITE_CONTACT?.trim() || '';
+const politeContactEmail = (explicit = '') => String(explicit || process.env.BEAR_POLITE_CONTACT || process.env.BEAR_CONTACT_EMAIL || '').trim();
 const DEFAULT_ANCHOR_DB_CONTAINER = '/opt/harness/data/methodology-anchors.sqlite';
 const DEFAULT_ANCHOR_DB_LOCAL = resolve(__dirname, '../../data/methodology-anchors.sqlite');
 
@@ -198,18 +197,7 @@ export function isSyntheticDoi(value) {
 
 function normalizeDoi(value) {
   if (!value) return null;
-  let cleaned = String(value)
-    .trim()
-    .replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, '')
-    .replace(/^doi:\s*/i, '');
-  try {
-    if (/%2f/i.test(cleaned)) cleaned = decodeURIComponent(cleaned);
-  } catch {}
-  cleaned = cleaned.replace(/[.,;:\]}>]+$/, '');
-  while (cleaned.endsWith(')') && (cleaned.match(/\)/g)?.length ?? 0) > (cleaned.match(/\(/g)?.length ?? 0)) {
-    cleaned = cleaned.slice(0, -1).replace(/[.,;:\]}>]+$/, '');
-  }
-  const normalized = literatureDoi(cleaned);
+  const normalized = normalizeCanonicalDoi(String(value));
   if (!normalized || SYNTHETIC_DOI_RE.test(normalized)) return null;
   return normalized;
 }
@@ -306,6 +294,14 @@ const BUCKET_CONFIGS = {
 
 const providerStates = new Map();
 const searchQueryCache = new Map();
+const requestCacheIds = new WeakMap();
+let nextRequestCacheId = 1;
+function requestCacheTag(req) {
+  if (!req || req === fetch) return 0;
+  let id = requestCacheIds.get(req);
+  if (!id) { id = nextRequestCacheId++; requestCacheIds.set(req, id); }
+  return id;
+}
 const searchTimingStorage = new AsyncLocalStorage();
 const exaPriorityKeyStates = {
   disabled: new Set(),
@@ -546,7 +542,6 @@ export function getFederatedCircuitSnapshot() {
   out.bohr_paid_internal = getBohrCircuitState();
   out.parallel_mcp_internal = getParallelMcpCircuitState();
   out.parallel_paid_internal = getParallelPaidCircuitState();
-  out.firecrawl_internal = getFirecrawlCircuitState();
   return out;
 }
 
@@ -575,6 +570,7 @@ function mergeWaitIntervalsMs(intervals) {
 
 async function guardedJsonOrTextFetch(provider, rawUrl, {
   signal,
+  earlyExitSignal = null,
   request = fetch,
   timeoutMs = 9000,
   maxBytes = 1536 * 1024,
@@ -589,6 +585,9 @@ async function guardedJsonOrTextFetch(provider, rawUrl, {
   const safeDiagUrl = sanitizeDiagnosticUrl(rawUrl);
   if (!isSafePublicUrl(rawUrl)) {
     return { ok: false, status: 'blocked_unsafe_url', url: safeDiagUrl };
+  }
+  if (earlyExitSignal?.aborted && !signal?.aborted) {
+    return { ok: false, status: 'early_exit_cancelled', url: safeDiagUrl };
   }
 
   const slot = acquireProviderSlot(provider, { maxWaitMs: maxBucketWaitMs });
@@ -608,86 +607,112 @@ async function guardedJsonOrTextFetch(provider, rawUrl, {
     if (activeTiming) activeTiming.slot_waits.push({ start: slotWaitStart, end: slotWaitEnd });
   }
 
-  const httpResult = await withOutboundHttpPermit(async () => {
-    const callSignal = AbortSignal.any([
-      ...(signal ? [signal] : []),
-      AbortSignal.timeout(Math.max(400, Math.min(25000, timeoutMs))),
-    ]);
-    let response;
-    try {
-      response = await request(rawUrl, {
-        method,
-        redirect,
-        signal: callSignal,
-        headers: {
-          'user-agent': POLITE_USER_AGENT,
-          accept: parseJson ? 'application/json' : 'application/xml, text/xml, text/plain, */*',
-          ...headers,
-        },
-        ...(body !== undefined ? { body } : {}),
-      });
-    } catch {
-      if (callSignal.aborted || signal?.aborted) recordProviderTimeout(provider);
-      else recordProviderNetworkError(provider);
-      return {
-        ok: false,
-        status: callSignal.aborted || signal?.aborted ? `${provider}_timeout` : `${provider}_network_error`,
-        url: safeDiagUrl,
-      };
-    }
+  let targetHost = null;
+  try { targetHost = new URL(rawUrl).hostname; } catch {}
+  const permitSignal = earlyExitSignal
+    ? (signal ? AbortSignal.any([signal, earlyExitSignal]) : earlyExitSignal)
+    : signal;
 
-    if (!response.ok) {
-      let errPreview = '';
+  let httpResult;
+  try {
+    httpResult = await withOutboundHttpPermit(async () => {
+      const timeoutSig = AbortSignal.timeout(Math.max(400, Math.min(25000, timeoutMs)));
+      const callSignal = AbortSignal.any([
+        ...(signal ? [signal] : []),
+        ...(earlyExitSignal ? [earlyExitSignal] : []),
+        timeoutSig,
+      ]);
+      let response;
       try {
-        const errBytes = await readPublicBytes(response, 8192);
-        errPreview = errBytes ? errBytes.toString('utf8') : '';
+        response = await request(rawUrl, {
+          method,
+          redirect,
+          signal: callSignal,
+          headers: {
+            'user-agent': POLITE_USER_AGENT,
+            accept: parseJson ? 'application/json' : 'application/xml, text/xml, text/plain, */*',
+            ...headers,
+          },
+          ...(body !== undefined ? { body } : {}),
+        });
       } catch {
-        await response.body?.cancel?.().catch(() => {});
-      }
-      const isKeyAuthOrQuota = response.status === 401
-        || response.status === 402
-        || response.status === 403
-        || (
-          response.status === 429
-          && (
-            response.headers?.get?.('x-ratelimit-remaining-usd') === '0'
-            || /(?:quota\s+exceeded|daily\s+limit|monthly\s+limit|insufficient_quota|billing|payment\s+required|account\s+required)/i.test(errPreview)
-          )
-        );
-      if (suppressQuotaCircuitOnAuth && isKeyAuthOrQuota) {
+        // Early-exit cancellation from a faster sibling must NEVER trip provider timeout/error circuit breakers.
+        if (earlyExitSignal?.aborted && !signal?.aborted && !timeoutSig.aborted) {
+          return { ok: false, status: 'early_exit_cancelled', url: safeDiagUrl };
+        }
+        if (callSignal.aborted || signal?.aborted) recordProviderTimeout(provider);
+        else recordProviderNetworkError(provider);
         return {
           ok: false,
-          status: `${provider}_key_quota_or_auth`,
-          http_status: response.status,
-          key_auth_or_quota: true,
+          status: callSignal.aborted || signal?.aborted ? `${provider}_timeout` : `${provider}_network_error`,
           url: safeDiagUrl,
         };
       }
-      const recorded = recordProviderHttpOutcome(provider, response, errPreview);
-      return {
-        ok: false,
-        status: `${provider}_${recorded.status}`,
-        http_status: response.status,
-        url: safeDiagUrl,
-        ...(recorded.retry_after_ms ? { retry_after_ms: recorded.retry_after_ms } : {}),
-      };
-    }
 
-    recordProviderHttpOutcome(provider, response, '');
-    const bytes = await readPublicBytes(response, maxBytes);
-    if (!bytes) {
-      return { ok: false, status: `${provider}_response_too_large`, url: safeDiagUrl };
-    }
-    return { ok: true, bytes };
-  }, {
-    maxConcurrent: 8,
-    signal,
-    onPermitWait: ({ waitMs, waitStart, waitEnd }) => {
-      if (activeTiming && waitMs > 0 && waitEnd > waitStart) {
-        activeTiming.permit_waits.push({ start: waitStart, end: waitEnd });
+      if (!response.ok) {
+        let errPreview = '';
+        try {
+          const errBytes = await readPublicBytes(response, 8192);
+          errPreview = errBytes ? errBytes.toString('utf8') : '';
+        } catch {
+          await response.body?.cancel?.().catch(() => {});
+        }
+        const isKeyAuthOrQuota = response.status === 401
+          || response.status === 402
+          || response.status === 403
+          || (
+            response.status === 429
+            && (
+              response.headers?.get?.('x-ratelimit-remaining-usd') === '0'
+              || /(?:quota\s+exceeded|daily\s+limit|monthly\s+limit|insufficient_quota|billing|payment\s+required|account\s+required)/i.test(errPreview)
+            )
+          );
+        if (suppressQuotaCircuitOnAuth && isKeyAuthOrQuota) {
+          return {
+            ok: false,
+            status: `${provider}_key_quota_or_auth`,
+            http_status: response.status,
+            key_auth_or_quota: true,
+            url: safeDiagUrl,
+          };
+        }
+        const recorded = recordProviderHttpOutcome(provider, response, errPreview);
+        return {
+          ok: false,
+          status: `${provider}_${recorded.status}`,
+          http_status: response.status,
+          url: safeDiagUrl,
+          ...(recorded.retry_after_ms ? { retry_after_ms: recorded.retry_after_ms } : {}),
+        };
       }
-    },
-  });
+
+      recordProviderHttpOutcome(provider, response, '');
+      const bytes = await readPublicBytes(response, maxBytes);
+      if (!bytes) {
+        return { ok: false, status: `${provider}_response_too_large`, url: safeDiagUrl };
+      }
+      return { ok: true, bytes };
+    }, {
+      maxConcurrent: 24,
+      host: targetHost,
+      maxPerHost: 4,
+      signal: permitSignal,
+      onPermitWait: ({ waitMs, waitStart, waitEnd }) => {
+        if (activeTiming && waitMs > 0 && waitEnd > waitStart) {
+          activeTiming.permit_waits.push({ start: waitStart, end: waitEnd });
+        }
+      },
+    });
+  } catch {
+    if (earlyExitSignal?.aborted && !signal?.aborted) {
+      return { ok: false, status: 'early_exit_cancelled', url: safeDiagUrl };
+    }
+    return {
+      ok: false,
+      status: signal?.aborted ? `${provider}_timeout` : `${provider}_network_error`,
+      url: safeDiagUrl,
+    };
+  }
   if (!httpResult.ok) return httpResult;
   const text = httpResult.bytes.toString('utf8');
   if (!parseJson) {
@@ -796,9 +821,11 @@ export function normalizeCanonicalHit(partial = {}, fallbackIndex = 1) {
       .filter(s => typeof s === 'string' && s.trim()),
   )];
 
+  const wasMetadataScopeDemoted = acquisitionLevel === 'bibliographic_metadata'
+    && partial.evidence_scope === 'metadata_only_do_not_cite_claims';
   const citable = Boolean(
     acquisitionLevel !== 'discovery_only' &&
-    partial.citable !== false &&
+    (partial.citable !== false || wasMetadataScopeDemoted) &&
     title &&
     canonicalUrl &&
     !isWikipediaOrBlockedSource(canonicalUrl) &&
@@ -810,13 +837,15 @@ export function normalizeCanonicalHit(partial = {}, fallbackIndex = 1) {
     ? partial.hit_id.trim()
     : 'hit_' + createHash('sha256').update(idSeed).digest('hex').slice(0, 12);
 
-  const evidenceScope = acquisitionLevel === 'bibliographic_abstract'
-    ? 'abstract_only'
-    : acquisitionLevel === 'structured_registry'
-      ? 'structured_registry_only'
-      : acquisitionLevel === 'bibliographic_metadata'
-        ? 'metadata_only_do_not_cite_claims'
-        : 'discovery_only_do_not_cite';
+  const evidenceScope = !citable
+    ? 'discovery_only_do_not_cite'
+    : acquisitionLevel === 'bibliographic_abstract'
+      ? 'abstract_only'
+      : acquisitionLevel === 'structured_registry'
+        ? 'structured_registry_only'
+        : acquisitionLevel === 'bibliographic_metadata'
+          ? 'metadata_only_do_not_cite_claims'
+          : 'discovery_only_do_not_cite';
 
   const fulltextList = [...fulltextMap.values()];
   const pickOaFetchUrl = () => {
@@ -987,11 +1016,14 @@ export function mergeCanonicalHits(rawHits = []) {
     const maxUpstreamScore = upstreamScores.length ? Math.max(...upstreamScores) : undefined;
 
     const effectiveLevel = bestLevelHit.acquisition_level;
+    const hasMetadataCitableMember = group.some(
+      h => h.acquisition_level === 'bibliographic_metadata' && h.evidence_scope === 'metadata_only_do_not_cite_claims',
+    );
 
     mergedOut.push(normalizeCanonicalHit({
       kind: bestKindHit.kind,
       acquisition_level: effectiveLevel,
-      citable: group.some(h => h.citable),
+      citable: group.some(h => h.citable) || hasMetadataCitableMember,
       title,
       authors,
       year,
@@ -1275,11 +1307,12 @@ function extractOpenAlexOaUrls(row) {
   return fulltextUrls;
 }
 
-async function fetchOpenAlexWithKeylessFallback(provider, urlHref, { openalexApiKey = '', signal, request, timeoutMs } = {}) {
+async function fetchOpenAlexWithKeylessFallback(provider, urlHref, { openalexApiKey = '', signal, earlyExitSignal = null, request, timeoutMs } = {}) {
   const oaKey = pickPooledApiKey('openalex', openalexApiKey) ?? '';
   if (oaKey) {
     const res = await guardedJsonOrTextFetch(provider, urlHref, {
       signal,
+      earlyExitSignal,
       request,
       timeoutMs,
       headers: { authorization: `Bearer ${oaKey}` },
@@ -1288,9 +1321,10 @@ async function fetchOpenAlexWithKeylessFallback(provider, urlHref, { openalexApi
     if (res.ok) return res;
     if (res.key_auth_or_quota) {
       markPooledKeyCooldown('openalex', oaKey, 0, { openCircuit: true });
-      if (signal?.aborted) return res;
+      if (signal?.aborted || earlyExitSignal?.aborted) return res;
       return guardedJsonOrTextFetch(provider, urlHref, {
         signal,
+        earlyExitSignal,
         request,
         timeoutMs,
         headers: {},
@@ -1304,6 +1338,7 @@ async function fetchOpenAlexWithKeylessFallback(provider, urlHref, { openalexApi
   }
   return guardedJsonOrTextFetch(provider, urlHref, {
     signal,
+    earlyExitSignal,
     request,
     timeoutMs,
     headers: {},
@@ -1315,14 +1350,14 @@ const PREPRINT_SOURCES = { bioRxiv: 'S4306402567', medRxiv: 'S3005729997' };
 function preprintFields(server) {
   return { is_preprint: true, ...(Object.hasOwn(PREPRINT_SOURCES, server) ? { preprint_server: server } : {}) };
 }
-async function adapterOpenAlex(query, { from, to, preprintServer, limit = 6, openalexApiKey = '', signal, request, timeoutMs }) {
+async function adapterOpenAlex(query, { from, to, preprintServer, limit = 6, openalexApiKey = '', contactEmail = '', signal, request, timeoutMs }) {
   const select = 'id,doi,ids,title,publication_date,publication_year,type,authorships,primary_location,open_access,best_oa_location,locations,abstract_inverted_index,is_retracted,cited_by_count';
   const filters = [
     preprintServer ? `primary_location.source.id:${PREPRINT_SOURCES[preprintServer]}` : null,
     from ? `from_publication_date:${from}` : null,
     to ? `to_publication_date:${to}` : null,
   ].filter(Boolean).join(',');
-  const mailto = politeContactEmail();
+  const mailto = politeContactEmail(contactEmail);
   const url = new URL('https://api.openalex.org/works');
   url.search = new URLSearchParams({
     search: query,
@@ -1444,12 +1479,12 @@ function parseCrossrefItem(item) {
   });
 }
 
-async function adapterCrossref(query, { from, to, exactTitle, limit = 6, signal, request, timeoutMs }) {
+async function adapterCrossref(query, { from, to, exactTitle, limit = 6, contactEmail = '', signal, request, timeoutMs }) {
   const filters = [
     from ? `from-pub-date:${from}` : null,
     to ? `until-pub-date:${to}` : null,
   ].filter(Boolean).join(',');
-  const mailto = politeContactEmail();
+  const mailto = politeContactEmail(contactEmail);
   const url = new URL('https://api.crossref.org/works');
   url.search = new URLSearchParams({
     [exactTitle ? 'query.bibliographic' : 'query']: query,
@@ -1469,82 +1504,164 @@ async function adapterCrossref(query, { from, to, exactTitle, limit = 6, signal,
   };
 }
 
-async function lookupCrossrefDois(dois, { signal, request, timeoutMs = 7500 }) {
-  const uniqueDois = [...new Set(dois.map(normalizeDoi).filter(Boolean))].slice(0, 16);
-  if (!uniqueDois.length) return [];
-  const mailto = politeContactEmail();
-  const url = new URL('https://api.crossref.org/works');
-  url.search = new URLSearchParams({
-    filter: uniqueDois.map(d => `doi:${d}`).join(','),
-    rows: String(uniqueDois.length),
-    ...(mailto ? { mailto } : {}),
-  });
-  const batchRes = await guardedJsonOrTextFetch('crossref', url.href, { signal, request, timeoutMs });
-  if (batchRes.ok && Array.isArray(batchRes.payload?.message?.items) && batchRes.payload.message.items.length > 0) {
-    return batchRes.payload.message.items.map(parseCrossrefItem).filter(Boolean);
+const SIMPLE_BATCH_DOI_RE = /^[a-z0-9./_-]+$/i;
+
+function chunkRegularDois(dois, { maxCount = 20, maxEncodedChars = 1500, itemOverhead = 18 } = {}) {
+  const batches = [];
+  let cur = [];
+  let curLen = 0;
+  for (const d of dois) {
+    const est = encodeURIComponent(d).length + itemOverhead;
+    if (cur.length >= maxCount || (cur.length > 0 && curLen + est > maxEncodedChars)) {
+      batches.push(cur);
+      cur = [];
+      curLen = 0;
+    }
+    cur.push(d);
+    curLen += est;
   }
-  // Fallback for mocked single-DOI test adapters (/works/<encoded_doi>)
-  const settled = await Promise.allSettled(uniqueDois.slice(0, 8).map(async doi => {
-    const encoded = encodeURIComponent(doi);
-    const singleUrl = new URL(`https://api.crossref.org/works/${encoded}`);
+  if (cur.length) batches.push(cur);
+  return batches;
+}
+
+function parseOpenAlexWorkRow(row, { includeRetracted = false } = {}) {
+  if (!row || typeof row.title !== 'string' || !row.title.trim()) return null;
+  if (row.is_retracted === true && !includeRetracted) return null;
+  const doi = normalizeDoi(row.doi ?? row.ids?.doi);
+  if (!doi) return null;
+  const pmid = normalizePmid(row.ids?.pmid);
+  const pmcid = normalizePmcid(row.ids?.pmcid);
+  const arxiv = normalizeArxiv(row.ids?.arxiv);
+  const abstract = reconstructOpenAlexAbstract(row.abstract_inverted_index);
+  const fulltextUrls = extractOpenAlexOaUrls(row);
+  const hit = normalizeCanonicalHit({
+    kind: 'scholarly_work',
+    acquisition_level: abstract.length >= 80 ? 'bibliographic_abstract' : 'bibliographic_metadata',
+    citable: true,
+    ...(abstract.length < 80 ? { metadata_only: true } : {}),
+    open_access: Boolean(row.open_access?.is_oa || fulltextUrls.length || pmcid),
+    title: row.title,
+    authors: (Array.isArray(row.authorships) ? row.authorships : []).map(a => a?.author?.display_name).filter(Boolean),
+    year: row.publication_year,
+    venue: row.primary_location?.source?.display_name ?? null,
+    identifiers: { doi, pmid, pmcid, arxiv },
+    canonical_url: `https://doi.org/${doi}`,
+    fulltext_urls: fulltextUrls,
+    summary: abstract.length >= 80 ? abstract : '',
+    structured_fields: {
+      ...(row.type === 'preprint' ? preprintFields(row.primary_location?.source?.display_name) : {}),
+      ...(row.is_retracted === true ? { is_retracted: true } : {}),
+      openalex_id: row.id ?? null,
+      cited_by_count: Number.isInteger(row.cited_by_count) ? row.cited_by_count : null,
+    },
+    sources_matched: ['openalex'],
+  });
+  return row.is_retracted === true ? { ...hit, retracted: true } : hit;
+}
+
+async function lookupCrossrefDois(dois, { signal, earlyExitSignal = null, request, timeoutMs = 7500, contactEmail = '', maxDois = 25, batchSize = 20 } = {}) {
+  const uniqueDois = [...new Set(dois.map(normalizeDoi).filter(Boolean))].slice(0, maxDois);
+  if (!uniqueDois.length) return [];
+  const mailto = politeContactEmail(contactEmail);
+  const regular = uniqueDois.filter(d => SIMPLE_BATCH_DOI_RE.test(d));
+  const special = uniqueDois.filter(d => !SIMPLE_BATCH_DOI_RE.test(d));
+  const hits = [];
+
+  const fetchSingle = async doi => {
+    const singleUrl = new URL(`https://api.crossref.org/works/${encodeURIComponent(doi)}`);
     if (mailto) singleUrl.search = new URLSearchParams({ mailto });
     const res = await guardedJsonOrTextFetch('crossref', singleUrl.href, {
       signal,
+      earlyExitSignal,
       request,
       timeoutMs,
     });
     if (!res.ok || !res.payload?.message) return null;
     return parseCrossrefItem(res.payload.message);
-  }));
-  return settled.filter(s => s.status === 'fulfilled' && s.value).map(s => s.value);
+  };
+
+  const batches = chunkRegularDois(regular, { maxCount: batchSize, maxEncodedChars: 1400, itemOverhead: 6 });
+  const batchPromises = batches.map(async batch => {
+    const url = new URL('https://api.crossref.org/works');
+    url.search = new URLSearchParams({
+      filter: batch.map(d => `doi:${d}`).join(','),
+      rows: String(Math.min(50, batch.length * 2)),
+      ...(mailto ? { mailto } : {}),
+    });
+    const batchRes = await guardedJsonOrTextFetch('crossref', url.href, { signal, earlyExitSignal, request, timeoutMs });
+    if (batchRes.ok && Array.isArray(batchRes.payload?.message?.items) && batchRes.payload.message.items.length > 0) {
+      return batchRes.payload.message.items.map(parseCrossrefItem).filter(Boolean);
+    }
+    if (batch.length <= 8 && !signal?.aborted && !earlyExitSignal?.aborted && batchRes.status !== 'early_exit_cancelled') {
+      const settled = await Promise.allSettled(batch.map(fetchSingle));
+      return settled.filter(s => s.status === 'fulfilled' && s.value).map(s => s.value);
+    }
+    return [];
+  });
+  const specialPromises = special.map(fetchSingle);
+  const settledAll = await Promise.allSettled([...batchPromises, ...specialPromises]);
+  for (const s of settledAll) {
+    if (s.status !== 'fulfilled' || !s.value) continue;
+    if (Array.isArray(s.value)) hits.push(...s.value);
+    else hits.push(s.value);
+  }
+  return hits;
 }
 
-async function lookupOpenAlexDois(dois, { openalexApiKey = '', signal, request, timeoutMs = 7500 }) {
-  const uniqueDois = [...new Set(dois.map(normalizeDoi).filter(Boolean))].slice(0, 16);
+async function lookupOpenAlexDois(dois, { openalexApiKey = '', signal, earlyExitSignal = null, request, timeoutMs = 7500, contactEmail = '', includeRetracted = false, maxDois = 25, batchSize = 20 } = {}) {
+  const uniqueDois = [...new Set(dois.map(normalizeDoi).filter(Boolean))].slice(0, maxDois);
   if (!uniqueDois.length) return [];
   const select = 'id,doi,ids,title,publication_date,publication_year,type,authorships,primary_location,open_access,best_oa_location,locations,abstract_inverted_index,is_retracted,cited_by_count';
-  const filterVal = uniqueDois.map(d => `https://doi.org/${d}`).join('|');
-  const mailto = politeContactEmail();
-  const url = new URL('https://api.openalex.org/works');
-  url.search = new URLSearchParams({
-    filter: `doi:${filterVal}`,
-    per_page: String(uniqueDois.length),
-    select,
-    ...(mailto ? { mailto } : {}),
-  });
-  const res = await fetchOpenAlexWithKeylessFallback('openalex_lookup', url.href, {
-    openalexApiKey,
-    signal,
-    request,
-    timeoutMs,
-  });
-  if (!res.ok || !Array.isArray(res.payload?.results)) return [];
-  return res.payload.results.map(row => {
-    if (!row || typeof row.title !== 'string' || !row.title.trim() || row.is_retracted === true) return null;
-    const doi = normalizeDoi(row.doi ?? row.ids?.doi);
-    if (!doi) return null;
-    const pmid = normalizePmid(row.ids?.pmid);
-    const pmcid = normalizePmcid(row.ids?.pmcid);
-    const arxiv = normalizeArxiv(row.ids?.arxiv);
-    const abstract = reconstructOpenAlexAbstract(row.abstract_inverted_index);
-    const fulltextUrls = extractOpenAlexOaUrls(row);
-    return normalizeCanonicalHit({
-      kind: 'scholarly_work',
-      acquisition_level: abstract.length >= 80 ? 'bibliographic_abstract' : 'bibliographic_metadata',
-      citable: true,
-      ...(abstract.length < 80 ? { metadata_only: true } : {}),
-      open_access: Boolean(row.open_access?.is_oa || fulltextUrls.length || pmcid),
-      title: row.title,
-      authors: (Array.isArray(row.authorships) ? row.authorships : []).map(a => a?.author?.display_name).filter(Boolean),
-      year: row.publication_year,
-      venue: row.primary_location?.source?.display_name ?? null,
-      identifiers: { doi, pmid, pmcid, arxiv },
-      canonical_url: `https://doi.org/${doi}`,
-      fulltext_urls: fulltextUrls,
-      summary: abstract.length >= 80 ? abstract : '',
-      sources_matched: ['openalex'],
+  const mailto = politeContactEmail(contactEmail);
+  const regular = uniqueDois.filter(d => SIMPLE_BATCH_DOI_RE.test(d));
+  const special = uniqueDois.filter(d => !SIMPLE_BATCH_DOI_RE.test(d));
+  const hits = [];
+
+  const batches = chunkRegularDois(regular, { maxCount: batchSize, maxEncodedChars: 1500, itemOverhead: 20 });
+  const batchPromises = batches.map(async batch => {
+    const filterVal = batch.map(d => `https://doi.org/${d}`).join('|');
+    const url = new URL('https://api.openalex.org/works');
+    url.search = new URLSearchParams({
+      filter: `doi:${filterVal}`,
+      per_page: String(Math.min(50, batch.length * 2)),
+      select,
+      ...(mailto ? { mailto } : {}),
     });
-  }).filter(Boolean);
+    const res = await fetchOpenAlexWithKeylessFallback('openalex_lookup', url.href, {
+      openalexApiKey,
+      signal,
+      earlyExitSignal,
+      request,
+      timeoutMs,
+    });
+    if (!res.ok || !Array.isArray(res.payload?.results)) return [];
+    return res.payload.results.map(row => parseOpenAlexWorkRow(row, { includeRetracted })).filter(Boolean);
+  });
+
+  const specialPromises = special.map(async doi => {
+    const url = new URL(`https://api.openalex.org/works/https://doi.org/${encodeURIComponent(doi)}`);
+    url.search = new URLSearchParams({
+      select,
+      ...(mailto ? { mailto } : {}),
+    });
+    const res = await fetchOpenAlexWithKeylessFallback('openalex_lookup', url.href, {
+      openalexApiKey,
+      signal,
+      earlyExitSignal,
+      request,
+      timeoutMs,
+    });
+    if (!res.ok || !res.payload || typeof res.payload !== 'object') return null;
+    return parseOpenAlexWorkRow(res.payload, { includeRetracted });
+  });
+
+  const settledAll = await Promise.allSettled([...batchPromises, ...specialPromises]);
+  for (const s of settledAll) {
+    if (s.status !== 'fulfilled' || !s.value) continue;
+    if (Array.isArray(s.value)) hits.push(...s.value);
+    else hits.push(s.value);
+  }
+  return hits;
 }
 
 async function lookupEuropePmcDois(dois, { signal, request, timeoutMs = 6000 }) {
@@ -1706,12 +1823,12 @@ export function compactPubmedQuery(query) {
   return compact && compact.toLowerCase() !== raw.toLowerCase() ? compact : null;
 }
 
-async function adapterNcbiEutils(query, { from, to, ncbiApiKey, limit = 6, pmids = [], signal, request, timeoutMs }) {
+async function adapterNcbiEutils(query, { from, to, ncbiApiKey, contactEmail: explicitContactEmail = '', limit = 6, pmids = [], signal, request, timeoutMs }) {
   const base = 'https://eutils.ncbi.nlm.nih.gov/entrez/eutils';
   let idList = [...new Set(pmids.map(normalizePmid).filter(Boolean))].slice(0, 8);
   let searchDiagUrl = '';
 
-  const contactEmail = politeContactEmail();
+  const contactEmail = politeContactEmail(explicitContactEmail);
   if (!idList.length) {
     const runEsearch = async term => {
       const searchUrl = new URL(`${base}/esearch.fcgi`);
@@ -2068,10 +2185,28 @@ async function adapterHal(query, { limit = 5, signal, request, timeoutMs }) {
   return { provider: 'hal', status: hits.length ? 'completed' : 'empty', url: res.url, hits };
 }
 
+function sanitizeClinicalTrialsEssieQuery(rawQuery) {
+  const raw = String(rawQuery ?? '');
+  const ncts = [...new Set((raw.match(/\bNCT\d{8}\b/gi) ?? []).map(s => s.toUpperCase()))];
+  const withoutNct = raw.replace(/\bNCT\d{8}\b/gi, ' ');
+  const cleaned = withoutNct
+    .replace(/[()[\]{}:/\\?"'`~^!*<>|;=&+,]+/g, ' ')
+    .replace(/\b(?:AND|OR|NOT)\b/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 240);
+  return { ncts, term: cleaned };
+}
+
 async function adapterClinicalTrials(query, { limit = 5, signal, request, timeoutMs }) {
+  const { ncts, term } = sanitizeClinicalTrialsEssieQuery(query);
+  if (!ncts.length && !term) {
+    return { provider: 'clinicaltrials_v2', status: 'empty', url: 'https://clinicaltrials.gov/api/v2/studies', hits: [] };
+  }
   const url = new URL('https://clinicaltrials.gov/api/v2/studies');
   url.search = new URLSearchParams({
-    'query.term': query,
+    ...(ncts.length ? { 'filter.ids': ncts.slice(0, 10).join(',') } : {}),
+    ...(!ncts.length && term ? { 'query.term': term } : {}),
     pageSize: String(Math.min(8, Math.max(2, limit))),
     format: 'json',
   });
@@ -2823,6 +2958,7 @@ export async function enrichOpenAccessLinks(doisOrHits, {
   timeoutMs = 7000,
   openalexApiKey = process.env.OPENALEX_API_KEYS?.trim() || process.env.OPENALEX_API_KEY?.trim() || '',
   s2ApiKey = process.env.S2_API_KEYS?.trim() || process.env.S2_API_KEY?.trim() || '',
+  contactEmail = '',
   allowedProviders = null,
 } = {}) {
   const allowSet = Array.isArray(allowedProviders) ? new Set(allowedProviders) : null;
@@ -2853,7 +2989,7 @@ export async function enrichOpenAccessLinks(doisOrHits, {
   // Tier 1: Paid OpenAlex batch DOI lookup (harvests locations + ids.pmcid/arxiv first when authorized)
   if (openalexApiKey && canUse('openalex') && uniqueDois.length && !signal?.aborted) {
     try {
-      const oaHits = await lookupOpenAlexDois(uniqueDois, { openalexApiKey, signal, request, timeoutMs });
+      const oaHits = await lookupOpenAlexDois(uniqueDois, { openalexApiKey, contactEmail, signal, request, timeoutMs });
       for (const h of oaHits) {
         const d = h?.identifiers?.doi;
         if (d && Array.isArray(h.fulltext_urls) && h.fulltext_urls.length) {
@@ -2865,7 +3001,7 @@ export async function enrichOpenAccessLinks(doisOrHits, {
   }
 
   // Tier 2: Polite-email Unpaywall for DOIs still lacking a direct PDF link
-  const unpaywallEmail = politeContactEmail();
+  const unpaywallEmail = politeContactEmail(contactEmail);
   const doisNeedingUnpaywall = (!allowSet || allowSet.has('unpaywall'))
     ? uniqueDois.filter(d => !(linksByDoi[d] ?? []).some(u => u.format === 'pdf'))
     : [];
@@ -3124,8 +3260,13 @@ function queryTerms(text) {
 
 function identifierQueries(query) {
   const text = String(query ?? '');
+  const directDoi = normalizeDoi(text);
+  const rawDois = (text.match(/(?:https?:\/\/(?:dx\.)?doi\.org\/|doi(?:\s*:|\s+))?10\.\d{4,9}\/\S+/gi) ?? [])
+    .map(v => normalizeDoi(v))
+    .filter(Boolean);
   const values = [
-    ...(text.match(/10\.\d{4,9}\/[A-Za-z0-9._;()/:+-]+/g) ?? []),
+    ...(directDoi ? [directDoi] : []),
+    ...rawDois,
     ...(text.match(/\bNCT\d{8}\b/gi) ?? []),
     ...(text.match(/\bPMID\s*:?\s*\d{1,9}\b/gi) ?? []),
     ...(text.match(/\b(?:arxiv:)?\d{4}\.\d{4,5}(?:v\d+)?\b/gi) ?? []),
@@ -3156,7 +3297,11 @@ export function buildRetrievalQueryPlan({ query, mode = 'auto', depth = 'standar
   const coreTerms = uniqueBounded([...translated, ...existingLatin, ...queryTerms(remainder)], 12);
   const englishCore = uniqueBounded(translated, 12).join(' ');
   const ids = identifierQueries(clean);
-  const review = /\b(?:review|meta[- ]analysis|systematic|survey|landscape|state\s+of\s+the\s+art)\b|综述|荟萃|元分析|比较|对比|进展|挑战/i.test(clean);
+  const isPureIdentifier = Boolean(
+    normalizeDoi(clean)
+    || /^(?:PMID\s*[:#]?\s*[1-9]\d{0,8}|NCT\d{8}|(?:arXiv:\s*)?\d{4}\.\d{4,5}(?:v\d+)?)$/i.test(clean),
+  );
+  const review = /\b(?:systematic\s+review|meta[- ]analysis|literature\s+review|scoping\s+review|umbrella\s+review|state\s+of\s+the\s+art)\b|综述|荟萃|元分析|系统评价/i.test(clean);
   const numeric = /\b(?:how\s+much|how\s+many|percentage|percent|rate|ratio|number|value)\b|多少|数值|比例|百分比|增长率|吞吐量|含量/i.test(clean);
   const intent = review ? 'review' : numeric ? 'fact' : 'exploratory';
   const facets = [{ id: 'core', label: '核心概念', terms: coreTerms, required: true }];
@@ -3172,24 +3317,30 @@ export function buildRetrievalQueryPlan({ query, mode = 'auto', depth = 'standar
   const core = coreTerms.length ? coreTerms.join(' ') : clean;
   const intentTerm = review ? 'review' : numeric ? 'evidence' : 'research';
   const candidates = [];
-  if (englishCore && englishCore.toLowerCase() !== clean.toLowerCase()) candidates.push(englishCore);
-  if (core.toLowerCase() !== clean.toLowerCase()) candidates.push(core);
-  candidates.push(`${core} ${intentTerm}`);
-  if (ids.length) candidates.push(ids.join(' '));
-  candidates.push(`${core} evidence`);
-  if (coreTerms.length > 3) {
-    const middle = Math.ceil(coreTerms.length / 2);
-    candidates.push(coreTerms.slice(0, middle).join(' '));
-    candidates.push(coreTerms.slice(middle).join(' '));
+  if (!isPureIdentifier) {
+    if (englishCore && englishCore.toLowerCase() !== clean.toLowerCase()) candidates.push(englishCore);
+    if (core.toLowerCase() !== clean.toLowerCase()) candidates.push(core);
+    candidates.push(`${core} ${intentTerm}`);
+    if (ids.length) candidates.push(ids.join(' '));
+    candidates.push(`${core} evidence`);
+    if (coreTerms.length > 3) {
+      const middle = Math.ceil(coreTerms.length / 2);
+      candidates.push(coreTerms.slice(0, middle).join(' '));
+      candidates.push(coreTerms.slice(middle).join(' '));
+    }
   }
-  const variants = uniqueBounded(candidates, policy.variants)
-    .filter(value => value.toLowerCase() !== clean.toLowerCase())
-    .slice(0, policy.variants);
-  while (variants.length < 2) {
-    const suffix = variants.length === 0 ? intentTerm : 'evidence';
-    const candidate = `${clean} ${suffix}`;
-    if (variants.some(value => value.toLowerCase() === candidate.toLowerCase())) break;
-    variants.push(candidate.slice(0, 1200));
+  const variants = isPureIdentifier
+    ? []
+    : uniqueBounded(candidates, policy.variants)
+        .filter(value => value.toLowerCase() !== clean.toLowerCase())
+        .slice(0, policy.variants);
+  if (!isPureIdentifier) {
+    while (variants.length < 2) {
+      const suffix = variants.length === 0 ? intentTerm : 'evidence';
+      const candidate = `${clean} ${suffix}`;
+      if (variants.some(value => value.toLowerCase() === candidate.toLowerCase())) break;
+      variants.push(candidate.slice(0, 1200));
+    }
   }
   return {
     original_query: original,
@@ -3211,7 +3362,7 @@ export function buildRetrievalQueryPlan({ query, mode = 'auto', depth = 'standar
 }
 
 /** Normalize claim scope and make citable/claim_ready mechanically consistent. */
-export function normalizeHitClaimScope(hit = {}) {
+export function normalizeHitClaimScope(hit = {}, { allowMetadataCitable = false } = {}) {
   const inferred = hit?.citable === false
     ? 'discovery_only'
     : String(hit?.summary ?? '').trim().length >= 120 ? 'abstract' : 'metadata_only';
@@ -3224,8 +3375,14 @@ export function normalizeHitClaimScope(hit = {}) {
   const claimScope = candidates.sort((a, b) => CLAIM_SCOPE_RANK[a] - CLAIM_SCOPE_RANK[b])[0] ?? 'discovery_only';
   const identifiers = hit?.identifiers ?? {};
   const hasIdentity = Boolean(hit?.title && (hit?.canonical_url || identifiers.doi || identifiers.pmid || identifiers.arxiv || identifiers.nct));
-  const citable = ['fulltext', 'abstract', 'structured_registry'].includes(claimScope)
-    && hit?.citable !== false
+  const citableByScope = ['fulltext', 'abstract', 'structured_registry'].includes(claimScope)
+    || (allowMetadataCitable && claimScope === 'metadata_only');
+  const allowScopePromotion = allowMetadataCitable
+    && claimScope === 'metadata_only'
+    && hit?.acquisition_level === 'bibliographic_metadata'
+    && hit?.evidence_scope === 'metadata_only_do_not_cite_claims';
+  const citable = citableByScope
+    && (hit?.citable !== false || allowScopePromotion)
     && hit?.kind !== 'web_discovery'
     && hasIdentity;
   return {
@@ -3286,7 +3443,6 @@ function hitRelevance(hit, queryPlan) {
 export function retrievalThresholds(queryPlan) {
   const depth = queryPlan?.depth ?? 'standard';
   const review = queryPlan?.intent === 'review';
-  const numeric = queryPlan?.intent === 'fact';
   const table = review
     ? {
         quick: { relevant: 3, substantive: 2, independent: 3, source_families: 2 },
@@ -3301,7 +3457,6 @@ export function retrievalThresholds(queryPlan) {
   return {
     ...table[depth],
     facets: (queryPlan?.facets ?? []).filter(facet => facet.required).length || 1,
-    ...(numeric ? { claim_ready: 1 } : {}),
   };
 }
 
@@ -3346,9 +3501,9 @@ function uniqueDegradations(rows) {
 }
 
 /** Assess relevance, scope, provider health and the no-local-corpus evidence floor. */
-export function assessRetrieval({ queryPlan, results = [], diagnostics = [], providersQueried = [], degradations = [], transportStatus = 'completed', filterRelevance = true } = {}) {
+export function assessRetrieval({ queryPlan, results = [], diagnostics = [], providersQueried = [], degradations = [], transportStatus = 'completed', filterRelevance = true, exactIdentity = false } = {}) {
   const plan = queryPlan ?? buildRetrievalQueryPlan({ query: 'retrieval', depth: 'standard' });
-  const normalized = (Array.isArray(results) ? results : []).map(normalizeHitClaimScope);
+  const normalized = (Array.isArray(results) ? results : []).map(hit => normalizeHitClaimScope(hit, { allowMetadataCitable: exactIdentity }));
   const scored = normalized.map(hit => ({ hit, relevance: hitRelevance(hit, plan) }));
   const relevant = filterRelevance ? scored.filter(row => row.relevance.relevant) : scored;
   const excluded = filterRelevance ? scored.filter(row => !row.relevance.relevant) : [];
@@ -3360,7 +3515,7 @@ export function assessRetrieval({ queryPlan, results = [], diagnostics = [], pro
   const sourceResults = (Array.isArray(diagnostics) ? diagnostics : []).map(diagnostic => {
     const provider = safeReasonCode(diagnostic.provider, 'provider');
     const status = safeReasonCode(diagnostic.status, 'unknown');
-    const successful = status === 'completed' || status === 'empty';
+    const successful = status === 'completed' || status === 'empty' || status === 'early_exit_cancelled';
     const matched = relevantHits.filter(hit => (hit.sources_matched ?? []).includes(provider));
     const relevantCount = matched.length || (providersQueried.length === 1 && provider === providersQueried[0] ? relevantHits.length : 0);
     return {
@@ -3388,11 +3543,13 @@ export function assessRetrieval({ queryPlan, results = [], diagnostics = [], pro
   const contributingProviders = [...new Set(sourceResults.filter(row => row.relevant_count > 0).map(row => row.provider))];
   const matchedSources = [...new Set(relevantHits.flatMap(hit => hit.sources_matched ?? []))];
   const sourceFamilies = contributingProviders.length || matchedSources.length || (relevantHits.length ? 1 : 0);
+  const substantiveHits = relevantHits.filter(hit => hit.citable && ['fulltext', 'abstract', 'structured_registry'].includes(hit.claim_scope)).length;
   const counts = {
     total_hits: normalized.length,
     returned_hits: relevantHits.length,
     relevant_hits: relevantHits.length,
     citable_hits: relevantHits.filter(hit => hit.citable).length,
+    substantive_hits: substantiveHits,
     claim_ready_hits: relevantHits.filter(hit => hit.claim_ready).length,
     abstract_hits: relevantHits.filter(hit => hit.claim_scope === 'abstract').length,
     fulltext_hits: relevantHits.filter(hit => hit.claim_scope === 'fulltext').length,
@@ -3419,10 +3576,16 @@ export function assessRetrieval({ queryPlan, results = [], diagnostics = [], pro
   });
   counts.facets_covered = facetCoverage.filter(facet => facet.required && facet.covered).length;
   counts.facets_required = facetCoverage.filter(facet => facet.required).length || 1;
-  const thresholds = retrievalThresholds(plan);
+  const baseThresholds = retrievalThresholds(plan);
+  const thresholds = exactIdentity
+    ? { relevant: 1, substantive: 1, independent: 1, source_families: 1, facets: 1 }
+    : baseThresholds;
   const missing = [];
   if (counts.relevant_hits < thresholds.relevant) missing.push('relevant_hits');
-  if (counts.citable_hits < thresholds.substantive) missing.push('substantive_evidence');
+  // Ordinary searches require substantive evidence (abstract/fulltext/registry), never metadata_only;
+  // exact identity lookups (DOI/exact_title) accept authoritative metadata identity hits.
+  const effectiveSubstantive = exactIdentity ? counts.citable_hits : substantiveHits;
+  if (effectiveSubstantive < thresholds.substantive) missing.push('substantive_evidence');
   if (counts.independent_evidence < thresholds.independent) missing.push('independent_evidence');
   if (counts.source_families < thresholds.source_families) missing.push('source_families');
   if (counts.facets_covered < thresholds.facets) missing.push('facet_coverage');
@@ -3433,7 +3596,7 @@ export function assessRetrieval({ queryPlan, results = [], diagnostics = [], pro
   else if (transportStatus === 'cancelled') status = 'cancelled';
   else if (transportStatus === 'failed' || (failedProviders.length > 0 && successfulProviders.length === 0 && relevantHits.length === 0)) status = 'failed';
   else if (counts.relevant_hits === 0 || counts.citable_hits === 0) status = 'insufficient';
-  else if (missing.length > 0 || providerDegradations.length > 0) status = 'partial';
+  else if (missing.length > 0) status = 'partial';
   const reasons = [];
   if (counts.relevant_hits === 0) reasons.push('no_relevant_hits');
   if (counts.citable_hits === 0) reasons.push('no_citable_hits');
@@ -3893,6 +4056,7 @@ export async function federatedSearch(params = {}, options = {}) {
     exaKeyCooldownMs = 25000,
     useAdvanced: optionUseAdvanced = false,
     bohr: bohrOptions = {},
+    contactEmail = '',
     stateRoot = null,
     runScope = 'default',
   } = options ?? {};
@@ -3902,7 +4066,7 @@ export async function federatedSearch(params = {}, options = {}) {
   const paperSession = options.paperSession;
   const preprintServer = options.preprintServer;
   if (preprintServer && !Object.hasOwn(PREPRINT_SOURCES, preprintServer)) throw new Error('Unknown preprint server');
-  const useCache = cacheEnabled && !paperSession;
+  const useCache = Boolean(cacheEnabled);
   const depth = optionDepth ?? paramDepth ?? 'standard';
   if (!RETRIEVAL_DEPTHS.includes(depth)) throw new Error(`Invalid retrieval depth "${depth}"`);
   const queryPlan = optionQueryPlan ?? paramQueryPlan ?? buildRetrievalQueryPlan({ query, mode, depth });
@@ -3910,6 +4074,8 @@ export async function federatedSearch(params = {}, options = {}) {
     throw new Error('Invalid retrieval query plan');
   }
   const cleanQuery = queryPlan.effective_query ?? query.trim();
+  const effectiveRequestedDoi = normalizeDoi(requestedDoi) ?? normalizeDoi(cleanQuery);
+  const exactIdentity = Boolean(effectiveRequestedDoi || exactTitle);
 
   if (Array.isArray(explicitProviders) && explicitProviders.length === 0) {
     const diagnostic = { provider: 'retrieval', status: 'rejected', reason_code: 'empty_provider_set', hit_count: 0 };
@@ -3935,51 +4101,13 @@ export async function federatedSearch(params = {}, options = {}) {
 
   const workCandidates = rawHits => {
     const hits = preprintServer ? rawHits.filter(hit => hit.structured_fields?.preprint_server === preprintServer) : rawHits;
-    if (requestedDoi) return hits.filter(hit => normalizeDoi(hit.identifiers?.doi ?? hit.doi) === requestedDoi);
+    if (effectiveRequestedDoi) return hits.filter(hit => normalizeDoi(hit.identifiers?.doi ?? hit.doi) === effectiveRequestedDoi);
     if (exactTitle) return hits.filter(hit => matchesRequestedWork(hit, query, from, to));
     return hits;
   };
-  const cacheKey = JSON.stringify({
-    exactTitle, requestedDoi, preprintServer,
-    q: cleanQuery.toLowerCase(),
-    mode,
-    depth,
-    queries: queryPlan.queries,
-    discipline: discipline ?? null,
-    from: from ?? null,
-    to: to ?? null,
-    limit: boundedLimit,
-    enrichOa: Boolean(enrichOa),
-    explicitProviders: explicitProviders ?? null,
-    initialProviderLimit: options.initialProviderLimit ?? null,
-    paidFallback: Boolean(options.paidFallback), evidenceGap: options.evidenceGap ?? null,
-    useAdvanced,
-    bohrPolicy,
-    enableMethodologyAnchors: Boolean(enableMethodologyAnchors),
-    dbPath: dbPath ?? null,
-  });
 
   const searchTiming = { slot_waits: [], permit_waits: [], jitter_ms: 0, start_ms: Date.now() };
   return await searchTimingStorage.run(searchTiming, async () => {
-  if (useCache && searchQueryCache.has(cacheKey)) {
-    const entry = searchQueryCache.get(cacheKey);
-    if (entry && entry.expiresAt > Date.now()) {
-      return enforcePayloadCharBudget({
-        ...entry.payload,
-        cached: true,
-        timing: {
-          provider_slot_wait_ms: 0,
-          global_permit_wait_ms: 0,
-          queue_wait_ms: 0,
-          jitter_ms: 0,
-          elapsed_ms: Math.max(0, Date.now() - searchTiming.start_ms),
-        },
-        ...(entry.payload.total_hits === 0 ? { negative_cached: true } : {}),
-      });
-    }
-    searchQueryCache.delete(cacheKey);
-  }
-
   if (enableJitter && !signal?.aborted) {
     const maxInitialJitter = Math.max(0, Math.min(500, Number(jitterMaxMs) || 500));
     const delayMs = !initialJitterDone && maxInitialJitter > 0
@@ -4032,6 +4160,7 @@ export async function federatedSearch(params = {}, options = {}) {
     signal: effectiveSignal,
     request,
     timeoutMs: effectiveProviderTimeoutMs,
+    contactEmail: politeContactEmail(contactEmail),
     openalexApiKey: String(openalexApiKey ?? '').trim(),
     bohrApiKey: String(bohrApiKey ?? '').trim(),
     bohr: bohrOptions,
@@ -4054,33 +4183,6 @@ export async function federatedSearch(params = {}, options = {}) {
   // order comes from the domain route intersected with the caller's allow set;
   // an empty intersection is handled before this function and never falls back.
   let providerTasks = [];
-  const anchorsConfiguredAvailable = Boolean(enableMethodologyAnchors === true && typeof dbPath === 'string' && dbPath.trim() && existsSync(dbPath));
-  if (mode === 'methodology' || explicitAnchor) {
-    if (anchorsConfiguredAvailable) {
-      const inferredDiscipline = discipline ?? DISCIPLINE_ALIASES[effectiveMode] ?? undefined;
-      providersQueried.push('methodology_anchors');
-      providerTasks.push({
-        provider: 'methodology_anchors',
-        query: cleanQuery,
-        promise: searchMethodologyAnchors(cleanQuery, {
-          dbPath,
-          discipline: inferredDiscipline,
-          limit: mode === 'methodology'
-            ? (boundedLimit >= 4 ? Math.min(Math.max(4, Math.ceil(boundedLimit * 0.6)), boundedLimit - 2, 8) : boundedLimit)
-            : Math.min(4, boundedLimit),
-          signal: effectiveSignal,
-        }).then(hits => ({
-          provider: 'methodology_anchors',
-          status: hits.length ? 'completed' : 'empty',
-          url: 'sqlite://methodology-anchors',
-          hits,
-        })),
-      });
-    } else {
-      providerDiagnostics.push({ provider: 'methodology_anchors', status: 'unavailable', reason_code: 'local_sqlite_unavailable', hit_count: 0 });
-    }
-  }
-
   const depthPolicy = DEPTH_POLICY[depth];
   const routedProviders = [...new Set([...plan.primary, ...plan.fallback])].filter(provider => provider !== 'methodology_anchors');
   const healthyProviders = routedProviders.filter(provider => !isProviderCooledDown(provider));
@@ -4104,8 +4206,51 @@ export async function federatedSearch(params = {}, options = {}) {
   const parallelPaidWithExa = initialProviders.includes('exa_paid')
     && initialProviders.includes('parallel_paid')
     && !isProviderCooledDown('exa_paid');
+
+  const canUseBaseCache = useCache && !initialProviders.some(isAdvancedProvider);
+  const baseCacheKey = JSON.stringify({
+    reqTag: requestCacheTag(request),
+    exactTitle,
+    requestedDoi: effectiveRequestedDoi,
+    preprintServer: preprintServer ?? null,
+    q: cleanQuery.toLowerCase(),
+    mode,
+    depth,
+    queries: queryPlan.queries,
+    discipline: discipline ?? null,
+    from: from ?? null,
+    to: to ?? null,
+    limit: boundedLimit,
+    freeQueue: providerQueue.filter(p => !isAdvancedProvider(p)),
+    initialProviderLimit: options.initialProviderLimit ?? null,
+    enableMethodologyAnchors: Boolean(enableMethodologyAnchors),
+    dbPath: dbPath ?? null,
+  });
+
+  let usedBaseCache = false;
+  let usedBaseCacheStep3Done = false;
+  if (canUseBaseCache && searchQueryCache.has(baseCacheKey)) {
+    const cachedEntry = searchQueryCache.get(baseCacheKey);
+    if (cachedEntry && cachedEntry.expiresAt > Date.now()) {
+      collectedHits.push(...cachedEntry.hits.map(h => ({ ...h })));
+      providerDiagnostics.push(...cachedEntry.diagnostics.map(d => ({ ...d })));
+      providersQueried.push(...cachedEntry.providersQueried);
+      for (const [k, vals] of cachedEntry.discoveries) discoveries.set(k, new Set(vals));
+      harvestedSeeds = {
+        dois: [...(cachedEntry.harvestedSeeds?.dois ?? [])],
+        pmids: [...(cachedEntry.harvestedSeeds?.pmids ?? [])],
+        rfcs: [...(cachedEntry.harvestedSeeds?.rfcs ?? [])],
+      };
+      usedBaseCache = true;
+      usedBaseCacheStep3Done = Boolean(cachedEntry.step3Done);
+    } else {
+      searchQueryCache.delete(baseCacheKey);
+    }
+  }
+
   let taskIndex = 0;
-  const queryForTask = () => queryPlan.queries[taskIndex++ % queryPlan.queries.length];
+  const keepExactQuery = Boolean(effectiveRequestedDoi || exactTitle || (queryPlan.identifiers?.length > 0));
+  const queryForTask = () => (keepExactQuery ? cleanQuery : queryPlan.queries[taskIndex++ % queryPlan.queries.length]);
   const addProviderTask = (provider, fallback = false) => {
     const providerQuery = provider === 'bohr_paid'
       ? (queryPlan.original_query?.trim() || cleanQuery)
@@ -4125,7 +4270,6 @@ export async function federatedSearch(params = {}, options = {}) {
     }
     providerTasks.push({ provider, query: providerQuery, promise, fallback });
   };
-  for (const provider of initialProviders) addProviderTask(provider);
 
   const settleProviderTasks = async tasks => {
     const settled = await Promise.allSettled(tasks.map(task => task.promise));
@@ -4180,61 +4324,162 @@ export async function federatedSearch(params = {}, options = {}) {
     }
   };
 
-  await settleProviderTasks(providerTasks);
-  const remainingProviders = providerQueue.filter(provider => !initialProviders.includes(provider));
-  const abstractRichProviders = ['openalex', 'ncbi_eutils', 'europe_pmc', 'arxiv', 'crossref', 'openaire', 'hal', 'datacite'];
-  let gapRounds = 0;
-  let extraVariantRounds = 0;
-  while (gapRounds < depthPolicy.max_rounds && !effectiveSignal?.aborted) {
-    const interim = assessRetrieval({
-      queryPlan,
-      results: workCandidates(collectedHits),
-      diagnostics: providerDiagnostics,
-      providersQueried: [...new Set(providersQueried)],
-      transportStatus: 'completed',
-    });
-    if (interim.assessment.sufficiency.missing.length === 0) break;
-    providerTasks = [];
-    if (remainingProviders.length) {
-      const missing = interim.assessment.sufficiency.missing;
-      const preferAbstract = missing.includes('substantive_evidence') || missing.includes('claim_ready_evidence');
-      remainingProviders.sort((a, b) => {
-        if (preferAbstract) {
-          const aRank = abstractRichProviders.indexOf(a);
-          const bRank = abstractRichProviders.indexOf(b);
-          if ((aRank >= 0) !== (bRank >= 0)) return aRank >= 0 ? -1 : 1;
-          if (aRank >= 0 && bRank >= 0 && aRank !== bRank) return aRank - bRank;
-        }
-        return Number(isProviderCooledDown(a)) - Number(isProviderCooledDown(b));
-      });
-      const batch = remainingProviders.splice(0, depthPolicy.batch_size);
-      for (const provider of batch) addProviderTask(provider, true);
-    } else if (extraVariantRounds < depthPolicy.max_rounds && queryPlan.variants.length) {
-      const provider = initialProviders.find(candidate => candidate !== 'mediawiki_seed' && candidate !== 'methodology_anchors' && !isAdvancedProvider(candidate));
-      if (!provider) break;
-      addProviderTask(provider, true);
-      extraVariantRounds++;
-    } else {
-      break;
+  if (!usedBaseCache) {
+    const anchorsConfiguredAvailable = Boolean(enableMethodologyAnchors === true && typeof dbPath === 'string' && dbPath.trim() && existsSync(dbPath));
+    if (mode === 'methodology' || explicitAnchor) {
+      if (anchorsConfiguredAvailable) {
+        const inferredDiscipline = discipline ?? DISCIPLINE_ALIASES[effectiveMode] ?? undefined;
+        providersQueried.push('methodology_anchors');
+        providerTasks.push({
+          provider: 'methodology_anchors',
+          query: cleanQuery,
+          promise: searchMethodologyAnchors(cleanQuery, {
+            dbPath,
+            discipline: inferredDiscipline,
+            limit: mode === 'methodology'
+              ? (boundedLimit >= 4 ? Math.min(Math.max(4, Math.ceil(boundedLimit * 0.6)), boundedLimit - 2, 8) : boundedLimit)
+              : Math.min(4, boundedLimit),
+            signal: effectiveSignal,
+          }).then(hits => ({
+            provider: 'methodology_anchors',
+            status: hits.length ? 'completed' : 'empty',
+            url: 'sqlite://methodology-anchors',
+            hits,
+          })),
+        });
+      } else {
+        providerDiagnostics.push({ provider: 'methodology_anchors', status: 'unavailable', reason_code: 'local_sqlite_unavailable', hit_count: 0 });
+      }
     }
-    if (!providerTasks.length) break;
-    await settleProviderTasks(providerTasks);
-    gapRounds++;
+
+    // Exact DOI fast path: resolve via direct DOI filter / works/{doi} with non-tripping early exit.
+    let ranExactDoiFastPath = false;
+    if (effectiveRequestedDoi && !preprintServer) {
+      const exactProviders = ['openalex', 'crossref'].filter(p => providerQueue.includes(p));
+      if (exactProviders.length > 0) {
+        ranExactDoiFastPath = true;
+        const earlyExitCtrl = new AbortController();
+        let graceTimer = null;
+        const triggerEarlyExit = hitList => {
+          if (!Array.isArray(hitList) || !hitList.length || earlyExitCtrl.signal.aborted) return;
+          const hasAbstract = hitList.some(h => typeof h.summary === 'string' && h.summary.trim().length >= 80);
+          if (hasAbstract) {
+            if (graceTimer) clearTimeout(graceTimer);
+            earlyExitCtrl.abort();
+          } else if (!graceTimer) {
+            graceTimer = setTimeout(() => { earlyExitCtrl.abort(); }, 350);
+          }
+        };
+        const fastTasks = exactProviders.map(provider => {
+          providersQueried.push(provider);
+          const lookupPromise = (provider === 'openalex'
+            ? lookupOpenAlexDois([effectiveRequestedDoi], { ...ctx, earlyExitSignal: earlyExitCtrl.signal, maxDois: 1 })
+            : lookupCrossrefDois([effectiveRequestedDoi], { ...ctx, earlyExitSignal: earlyExitCtrl.signal, maxDois: 1 }))
+            .then(hits => {
+              const matched = hits.filter(h => normalizeDoi(h?.identifiers?.doi ?? h?.doi) === effectiveRequestedDoi);
+              if (matched.length) triggerEarlyExit(matched);
+              return { provider, status: matched.length ? 'completed' : (earlyExitCtrl.signal.aborted ? 'early_exit_cancelled' : 'empty'), hits: matched };
+            });
+          return { provider, query: effectiveRequestedDoi, promise: lookupPromise, fallback: false };
+        });
+        try {
+          await settleProviderTasks(fastTasks);
+        } finally {
+          if (graceTimer) clearTimeout(graceTimer);
+        }
+      }
+    }
+
+    if (!ranExactDoiFastPath) {
+      for (const provider of initialProviders) addProviderTask(provider);
+      await settleProviderTasks(providerTasks);
+    }
+
+    const queriedInitialSet = new Set(ranExactDoiFastPath ? ['openalex', 'crossref'].filter(p => providerQueue.includes(p)) : initialProviders);
+    const remainingProviders = providerQueue.filter(provider => !queriedInitialSet.has(provider));
+    const abstractRichProviders = ['openalex', 'ncbi_eutils', 'europe_pmc', 'arxiv', 'crossref', 'openaire', 'hal', 'datacite'];
+    let gapRounds = 0;
+    let extraVariantRounds = 0;
+    while (gapRounds < depthPolicy.max_rounds && !effectiveSignal?.aborted) {
+      const interim = assessRetrieval({
+        queryPlan,
+        results: workCandidates(collectedHits),
+        diagnostics: providerDiagnostics,
+        providersQueried: [...new Set(providersQueried)],
+        transportStatus: 'completed',
+        exactIdentity,
+      });
+      if (interim.assessment.sufficiency.missing.length === 0) break;
+      providerTasks = [];
+      if (remainingProviders.length) {
+        const missing = interim.assessment.sufficiency.missing;
+        const preferAbstract = missing.includes('substantive_evidence') || missing.includes('claim_ready_evidence');
+        remainingProviders.sort((a, b) => {
+          if (preferAbstract) {
+            const aRank = abstractRichProviders.indexOf(a);
+            const bRank = abstractRichProviders.indexOf(b);
+            if ((aRank >= 0) !== (bRank >= 0)) return aRank >= 0 ? -1 : 1;
+            if (aRank >= 0 && bRank >= 0 && aRank !== bRank) return aRank - bRank;
+          }
+          return Number(isProviderCooledDown(a)) - Number(isProviderCooledDown(b));
+        });
+        const batch = remainingProviders.splice(0, depthPolicy.batch_size);
+        for (const provider of batch) addProviderTask(provider, true);
+      } else if (!keepExactQuery && extraVariantRounds < depthPolicy.max_rounds && queryPlan.variants.length) {
+        const provider = initialProviders.find(candidate => candidate !== 'mediawiki_seed' && candidate !== 'methodology_anchors' && !isAdvancedProvider(candidate));
+        if (!provider) break;
+        addProviderTask(provider, true);
+        extraVariantRounds++;
+      } else {
+        break;
+      }
+      if (!providerTasks.length) break;
+      await settleProviderTasks(providerTasks);
+      gapRounds++;
+    }
+
+    // Cache ONLY pure free-source base discovery hits (before paperSession/paid merge) with 10-min TTL.
+    if (canUseBaseCache && !effectiveSignal?.aborted) {
+      const liveDiagnostics = providerDiagnostics.filter(d => !(d.provider === 'methodology_anchors' && d.status === 'unavailable'));
+      const hasTransientIssue = liveDiagnostics.some(d =>
+        /cooldown|429|timeout|error|busy|aborted|rejected|invalid|401|402|403|quota|auth|5\d\d/i.test(String(d.status ?? ''))
+      );
+      const allCleanEmpty = collectedHits.length === 0
+        && liveDiagnostics.length > 0
+        && !hasTransientIssue
+        && liveDiagnostics.every(d => d.status === 'completed' || d.status === 'empty' || d.status === 'early_exit_cancelled');
+      const ttlMs = collectedHits.length > 0 ? 600_000 : (allCleanEmpty ? 300_000 : 20_000);
+      if (searchQueryCache.size >= 96) {
+        searchQueryCache.delete(searchQueryCache.keys().next().value);
+      }
+      searchQueryCache.set(baseCacheKey, {
+        hits: collectedHits.map(h => ({ ...h })),
+        diagnostics: providerDiagnostics.map(d => ({ ...d })),
+        providersQueried: [...providersQueried],
+        discoveries: [...discoveries.entries()].map(([k, s]) => [k, [...s]]),
+        harvestedSeeds: {
+          dois: [...(harvestedSeeds.dois ?? [])],
+          pmids: [...(harvestedSeeds.pmids ?? [])],
+          rfcs: [...(harvestedSeeds.rfcs ?? [])],
+        },
+        expiresAt: Date.now() + ttlMs,
+      });
+    }
   }
 
   // Public indexes get the first opportunity for every query, even when paid
   // credentials exist. Never buy another copy of an already identified paper.
-  const matchParams = { query, exactTitle, requestedDoi, from, to, preprintServer, providers: orderedProviders };
+  const matchParams = { query, exactTitle, requestedDoi: effectiveRequestedDoi, from, to, preprintServer, providers: orderedProviders };
   let reused = [];
   const paidAttempts = [];
   const skippedRepeat = [];
   const nearCandidates = () => {
-    if (!exactTitle || requestedDoi || !options.paidFallback || workCandidates(collectedHits).length) return [];
+    if (!exactTitle || effectiveRequestedDoi || !options.paidFallback || workCandidates(collectedHits).length) return [];
     return mergeCanonicalHits(collectedHits.filter(hit => reusablePaper(hit, matchParams))).slice(0, 3);
   };
   const finishDiscovery = async () => {
     reused = paperSession?.matching(matchParams) ?? [];
-    if (options.evidenceGap && !exactTitle && !requestedDoi) reused = [];
+    if (options.evidenceGap && !exactTitle && !effectiveRequestedDoi) reused = [];
     for (const hit of reused) {
       collectedHits.push(hit);
       for (const key of identityKeysForHit(hit)) {
@@ -4246,11 +4491,11 @@ export async function federatedSearch(params = {}, options = {}) {
     for (const provider of deferredPaid) {
       if (effectiveSignal?.aborted) break;
       const candidates = workCandidates(collectedHits);
-      if ((exactTitle || requestedDoi) && candidates.length && !useAdvanced) break;
+      if ((exactTitle || effectiveRequestedDoi) && candidates.length && !useAdvanced) break;
       if (!hasEvidenceGap && !useAdvanced && nearCandidates().length === 1) break;
       const mergedCandidates = mergeCanonicalHits(candidates);
       const { assessment } = assessRetrieval({ queryPlan, results: mergedCandidates, diagnostics: providerDiagnostics,
-        providersQueried, transportStatus: 'completed' });
+        providersQueried, transportStatus: 'completed', exactIdentity });
       const citableWithAbstractCount = mergedCandidates.filter(h =>
         h.citable && ['abstract', 'fulltext', 'structured_registry'].includes(h.claim_scope) && String(h.summary ?? '').trim().length >= 80
       ).length;
@@ -4287,7 +4532,12 @@ export async function federatedSearch(params = {}, options = {}) {
   if (paperSession && deferredPaid.length) await paperSession.beforePaid(finishDiscovery);
   else await finishDiscovery();
   // 3. Bibliographic verification / upgrade pass for embedded DOIs/PMIDs from web_discovery or partial paid hits (missing year/authors) first, then MediaWiki seeds
-  const hasCompleteBib = h => Boolean(h?.citable && Number.isInteger(h?.year) && Array.isArray(h?.authors) && h.authors.length > 0);
+  const hasCompleteBib = h => Boolean(
+    (h?.citable || (exactIdentity && h?.evidence_scope === 'metadata_only_do_not_cite_claims'))
+    && Number.isInteger(h?.year)
+    && Array.isArray(h?.authors)
+    && h.authors.length > 0,
+  );
   const knownVerifiedDois = new Set(
     collectedHits.filter(h => hasCompleteBib(h) && h.identifiers.doi).map(h => h.identifiers.doi),
   );
@@ -4308,7 +4558,7 @@ export async function federatedSearch(params = {}, options = {}) {
     ...harvestedSeeds.pmids,
   ])].filter(p => p && !knownVerifiedPmids.has(p));
 
-  if ((candidateDoisToVerify.length > 0 || candidatePmidsToVerify.length > 0) && !effectiveSignal?.aborted) {
+  if (!(usedBaseCacheStep3Done && reused.length === 0 && paidAttempts.length === 0) && (candidateDoisToVerify.length > 0 || candidatePmidsToVerify.length > 0) && !effectiveSignal?.aborted) {
     const allowedUpgradeProviders = Array.isArray(explicitProviders) ? new Set(explicitProviders) : null;
     const canUpgradeWith = p => !allowedUpgradeProviders || allowedUpgradeProviders.has(p);
     const upgradeTasks = [];
@@ -4388,7 +4638,7 @@ export async function federatedSearch(params = {}, options = {}) {
         .trim();
       const words = (cleanTitle.toLowerCase().match(/[a-z0-9]{4,}/g) ?? []).filter(w => !/^(?:study|analysis|based|using|with|from|into|effect|effects)$/.test(w));
       if (words.length < 3) return null;
-      const mailto = politeContactEmail();
+      const mailto = politeContactEmail(ctx.contactEmail);
       const oaUrl = new URL('https://api.openalex.org/works');
       oaUrl.search = new URLSearchParams({
         search: cleanTitle.slice(0, 180),
@@ -4441,6 +4691,18 @@ export async function federatedSearch(params = {}, options = {}) {
     }
   }
 
+  if (!usedBaseCache && canUseBaseCache && reused.length === 0 && paidAttempts.length === 0 && !effectiveSignal?.aborted && searchQueryCache.has(baseCacheKey)) {
+    const existing = searchQueryCache.get(baseCacheKey);
+    if (existing) {
+      searchQueryCache.set(baseCacheKey, {
+        ...existing,
+        hits: collectedHits.map(h => ({ ...h })),
+        diagnostics: providerDiagnostics.map(d => ({ ...d })),
+        step3Done: true,
+      });
+    }
+  }
+
   // 4. Cross-source deduplication, claim-scope normalization and relevance filtering.
   const candidatePool = exactTitle
     ? collectedHits
@@ -4457,6 +4719,7 @@ export async function federatedSearch(params = {}, options = {}) {
     diagnostics: providerDiagnostics,
     providersQueried: [...new Set(providersQueried)],
     transportStatus,
+    exactIdentity,
   });
   const isProtocolDoi = h => /^10\.17504\/protocols\.io\./i.test(String(h?.identifiers?.doi ?? ''));
   const rankedResults = [...assessed.normalized_results].sort((a, b) => {
@@ -4489,6 +4752,7 @@ export async function federatedSearch(params = {}, options = {}) {
       timeoutMs: 6500,
       openalexApiKey,
       s2ApiKey: ctx.s2ApiKey,
+      contactEmail: ctx.contactEmail,
       allowedProviders: explicitProviders,
     });
     if (Array.isArray(enriched.results)) {
@@ -4528,6 +4792,7 @@ export async function federatedSearch(params = {}, options = {}) {
     mode,
     effective_mode: effectiveMode,
     query: cleanQuery,
+    ...(usedBaseCache && paidAttempts.length === 0 ? { cached: true } : {}),
     ...(paidAttempts.length ? { paid_attempts: paidAttempts } : {}),
     ...(skippedRepeat.length ? { paid_repeat_skipped: skippedRepeat } : {}),
     ...(titleCandidates.length ? { title_candidates: titleCandidates.map(hit => ({ ...hit, summary: hit.summary.slice(0, 512), fulltext_urls: hit.fulltext_urls.slice(0, 2) })) } : {}),
@@ -4558,25 +4823,235 @@ export async function federatedSearch(params = {}, options = {}) {
     };
   }
 
-  if (useCache) {
-    const liveDiagnostics = providerDiagnostics.filter(d => !(d.provider === 'methodology_anchors' && d.status === 'unavailable'));
-    const hasTransientIssue = liveDiagnostics.some(d =>
-      /cooldown|429|timeout|error|busy|aborted|rejected|invalid|401|402|403|quota|auth|5\d\d/i.test(String(d.status ?? ''))
-    );
-    const allCleanEmpty = finalHits.length === 0
-      && liveDiagnostics.length > 0
-      && !hasTransientIssue
-      && liveDiagnostics.every(d => d.status === 'completed' || d.status === 'empty');
-    const negativeTtlMs = allCleanEmpty ? 300000 : 20000;
-    if (searchQueryCache.size >= 96) {
-      searchQueryCache.delete(searchQueryCache.keys().next().value);
-    }
-    searchQueryCache.set(cacheKey, {
-      payload: responsePayload,
-      expiresAt: finalHits.length > 0 ? Number.POSITIVE_INFINITY : Date.now() + negativeTtlMs,
-    });
-  }
-
   return responsePayload;
   });
+}
+
+/**
+ * Batch citation verification lookup over OpenAlex, Crossref, arXiv (id_list), and NCBI efetch.
+ * Respects allowedProviders, isolates special-char DOIs (e.g. Wiley SICI) onto single-DOI endpoints,
+ * and explicitly preserves OpenAlex retracted records (structured_fields.is_retracted = true).
+ */
+export async function batchLookupCitationsFromProviders(entries = [], {
+  allowedProviders = null,
+  openalexApiKey = process.env.OPENALEX_API_KEYS?.trim() || process.env.OPENALEX_API_KEY?.trim() || '',
+  ncbiApiKey = process.env.NCBI_API_KEY?.trim() || '',
+  contactEmail = '',
+  signal,
+  request = fetch,
+  timeoutMs = 8000,
+} = {}) {
+  const list = Array.isArray(entries) ? entries : [];
+  const byDoi = new Map();
+  const byArxiv = new Map();
+  const byPmid = new Map();
+  const byIndex = new Array(list.length).fill(null);
+  const providersUsed = [];
+  const allowSet = Array.isArray(allowedProviders) ? new Set(allowedProviders) : null;
+  const canUse = p => !allowSet || allowSet.has(p);
+  if (!list.length || (allowSet && allowSet.size === 0) || signal?.aborted) {
+    return { byIndex, byDoi, byArxiv, byPmid, providersUsed };
+  }
+
+  const stripArxiv = raw => String(raw ?? '').trim().replace(/^arXiv:\s*/i, '').replace(/v\d+$/i, '').toLowerCase();
+  const dois = [];
+  const arxivIds = [];
+  const pmids = [];
+  const seenDoi = new Set();
+  const seenArxiv = new Set();
+  const seenPmid = new Set();
+
+  for (const entry of list) {
+    if (!entry || entry.unresolvedCiteKey || entry.unresolvedNoId) continue;
+    const d = normalizeDoi(entry.doi);
+    if (d && !seenDoi.has(d)) { seenDoi.add(d); dois.push(d); }
+    const ax = stripArxiv(entry.arxiv);
+    if (ax && /^(?:\d{4}\.\d{4,5}|[a-z][a-z.-]+\/\d{7})$/i.test(ax) && !seenArxiv.has(ax)) {
+      seenArxiv.add(ax);
+      arxivIds.push(ax);
+    }
+    const pm = normalizePmid(entry.pmid);
+    if (pm && !seenPmid.has(pm)) { seenPmid.add(pm); pmids.push(pm); }
+  }
+
+  const resolvedEmail = politeContactEmail(contactEmail);
+  const tasks = [];
+
+  if (dois.length > 0 && canUse('openalex')) {
+    providersUsed.push('openalex');
+    tasks.push(
+      lookupOpenAlexDois(dois, {
+        openalexApiKey,
+        signal,
+        request,
+        timeoutMs,
+        contactEmail: resolvedEmail,
+        includeRetracted: true,
+        maxDois: 25,
+        batchSize: 25,
+      }).then(hits => ({ kind: 'doi', provider: 'openalex', hits })).catch(() => ({ kind: 'doi', provider: 'openalex', hits: [] })),
+    );
+  }
+  if (dois.length > 0 && canUse('crossref')) {
+    providersUsed.push('crossref');
+    tasks.push(
+      lookupCrossrefDois(dois, {
+        signal,
+        request,
+        timeoutMs,
+        contactEmail: resolvedEmail,
+        maxDois: 25,
+        batchSize: 25,
+      }).then(hits => ({ kind: 'doi', provider: 'crossref', hits })).catch(() => ({ kind: 'doi', provider: 'crossref', hits: [] })),
+    );
+  }
+  if (arxivIds.length > 0 && canUse('arxiv')) {
+    providersUsed.push('arxiv');
+    const arxivUrl = new URL('https://export.arxiv.org/api/query');
+    arxivUrl.search = new URLSearchParams({
+      id_list: arxivIds.slice(0, 25).join(','),
+      max_results: String(Math.min(25, arxivIds.length)),
+    });
+    tasks.push(
+      guardedJsonOrTextFetch('arxiv', arxivUrl.href, { signal, request, timeoutMs, parseJson: false })
+        .then(res => {
+          if (!res.ok) return { kind: 'arxiv', provider: 'arxiv', hits: [] };
+          const parsed = parseArxivAtomEntries(res.text).map(hit => {
+            const pubDoi = hit.identifiers?.doi;
+            const isPub = Boolean(pubDoi && !/^(?:10\.1101\/|10\.48550\/arxiv\.)/i.test(pubDoi));
+            const existingRels = Array.isArray(hit.structured_fields?.related_versions) ? hit.structured_fields.related_versions : [];
+            return {
+              ...hit,
+              doi: pubDoi ?? null,
+              ...(isPub ? {
+                published_doi: pubDoi,
+                publication_status: 'peer_reviewed',
+                structured_fields: {
+                  ...hit.structured_fields,
+                  is_preprint: true,
+                  published_doi: pubDoi,
+                  related_versions: [...existingRels, { kind: 'is-preprint-of', doi: pubDoi }],
+                },
+              } : {
+                structured_fields: { ...hit.structured_fields, is_preprint: true },
+              }),
+            };
+          });
+          return { kind: 'arxiv', provider: 'arxiv', hits: parsed };
+        })
+        .catch(() => ({ kind: 'arxiv', provider: 'arxiv', hits: [] })),
+    );
+  }
+  if (pmids.length > 0 && (canUse('ncbi_eutils') || canUse('pubmed'))) {
+    providersUsed.push('ncbi_eutils');
+    const fetchUrl = new URL('https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi');
+    fetchUrl.search = new URLSearchParams({
+      db: 'pubmed',
+      id: pmids.slice(0, 25).join(','),
+      retmode: 'xml',
+      tool: 'bear_harness',
+      ...(ncbiApiKey ? { api_key: ncbiApiKey } : {}),
+      ...(resolvedEmail ? { email: resolvedEmail } : {}),
+    });
+    tasks.push(
+      guardedJsonOrTextFetch('ncbi_eutils', fetchUrl.href, { signal, request, timeoutMs, maxBucketWaitMs: 420, parseJson: false })
+        .then(res => ({ kind: 'pmid', provider: 'ncbi_eutils', hits: res.ok ? parsePubmedXmlArticles(res.text) : [] }))
+        .catch(() => ({ kind: 'pmid', provider: 'ncbi_eutils', hits: [] })),
+    );
+  }
+
+  const outcomes = await Promise.all(tasks);
+  const mergeCitationHit = (existing, incoming) => {
+    if (!existing) {
+      return {
+        ...incoming,
+        doi: incoming.identifiers?.doi ?? incoming.doi ?? null,
+        url: incoming.canonical_url ?? incoming.url ?? null,
+      };
+    }
+    const isCrossref = (incoming.sources_matched ?? []).includes('crossref');
+    const retracted = Boolean(
+      existing.retracted || existing.structured_fields?.is_retracted
+      || incoming.retracted || incoming.structured_fields?.is_retracted,
+    );
+    const rels = [
+      ...(Array.isArray(existing.structured_fields?.related_versions) ? existing.structured_fields.related_versions : []),
+      ...(Array.isArray(incoming.structured_fields?.related_versions) ? incoming.structured_fields.related_versions : []),
+    ];
+    const seenRel = new Set();
+    const mergedRels = rels.filter(r => {
+      const k = `${r?.kind || ''}:${String(r?.doi || '').toLowerCase()}`;
+      if (seenRel.has(k)) return false;
+      seenRel.add(k);
+      return true;
+    });
+    const merged = {
+      ...existing,
+      title: (isCrossref && incoming.title) ? incoming.title : (existing.title || incoming.title),
+      authors: (isCrossref && incoming.authors?.length) ? incoming.authors : (existing.authors?.length >= (incoming.authors?.length ?? 0) ? existing.authors : incoming.authors),
+      year: (isCrossref && incoming.year) ? incoming.year : (existing.year ?? incoming.year),
+      venue: (isCrossref && incoming.venue) ? incoming.venue : (existing.venue || incoming.venue),
+      summary: (existing.summary?.length ?? 0) >= (incoming.summary?.length ?? 0) ? existing.summary : incoming.summary,
+      identifiers: {
+        doi: existing.identifiers?.doi ?? incoming.identifiers?.doi ?? null,
+        pmid: existing.identifiers?.pmid ?? incoming.identifiers?.pmid ?? null,
+        pmcid: existing.identifiers?.pmcid ?? incoming.identifiers?.pmcid ?? null,
+        arxiv: existing.identifiers?.arxiv ?? incoming.identifiers?.arxiv ?? null,
+        nct: existing.identifiers?.nct ?? incoming.identifiers?.nct ?? null,
+      },
+      sources_matched: [...new Set([...(existing.sources_matched ?? []), ...(incoming.sources_matched ?? [])])],
+      structured_fields: {
+        ...(existing.structured_fields ?? {}),
+        ...(incoming.structured_fields ?? {}),
+        ...(mergedRels.length ? { related_versions: mergedRels } : {}),
+        ...(retracted ? { is_retracted: true } : {}),
+      },
+      ...(retracted ? { retracted: true } : {}),
+      ...((existing.published_doi || incoming.published_doi) ? { published_doi: existing.published_doi || incoming.published_doi } : {}),
+    };
+    merged.doi = merged.identifiers.doi ?? merged.doi ?? null;
+    merged.url = merged.canonical_url ?? merged.url ?? (merged.doi ? `https://doi.org/${merged.doi}` : null);
+    return merged;
+  };
+
+  for (const out of outcomes) {
+    for (const hit of out.hits ?? []) {
+      const d = normalizeDoi(hit?.identifiers?.doi ?? hit?.doi);
+      const ax = stripArxiv(hit?.identifiers?.arxiv);
+      const pm = normalizePmid(hit?.identifiers?.pmid);
+      if (d) byDoi.set(d, mergeCitationHit(byDoi.get(d), hit));
+      if (ax) byArxiv.set(ax, mergeCitationHit(byArxiv.get(ax), hit));
+      if (pm) byPmid.set(pm, mergeCitationHit(byPmid.get(pm), hit));
+    }
+  }
+
+  const confirmedMissingDois = new Set();
+  if (canUse('crossref') && !signal?.aborted) {
+    const unresolvedDois = dois.filter(d => !byDoi.has(d)).slice(0, 8);
+    if (unresolvedDois.length > 0) {
+      await Promise.allSettled(unresolvedDois.map(async d => {
+        const handleSig = signal ? AbortSignal.any([signal, AbortSignal.timeout(3500)]) : AbortSignal.timeout(3500);
+        const res = await request(`https://doi.org/api/handles/${encodeURIComponent(d)}`, {
+          headers: { accept: 'application/json' },
+          signal: handleSig,
+        });
+        if (!res.ok && res.status !== 404) return;
+        const data = await res.json().catch(() => null);
+        if (data?.responseCode === 100) confirmedMissingDois.add(d);
+      }));
+    }
+  }
+
+  for (let i = 0; i < list.length; i++) {
+    const entry = list[i];
+    if (!entry || entry.unresolvedCiteKey || entry.unresolvedNoId) continue;
+    const d = normalizeDoi(entry.doi);
+    const ax = stripArxiv(entry.arxiv);
+    const pm = normalizePmid(entry.pmid);
+    const hit = (d && byDoi.get(d)) || (ax && byArxiv.get(ax)) || (pm && byPmid.get(pm)) || null;
+    if (hit) byIndex[i] = { hit, authoritativeMiss: false };
+    else if (d && confirmedMissingDois.has(d)) byIndex[i] = { hit: null, authoritativeMiss: true };
+  }
+
+  return { byIndex, byDoi, byArxiv, byPmid, providersUsed };
 }

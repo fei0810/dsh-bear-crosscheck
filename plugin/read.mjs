@@ -1,28 +1,12 @@
-import { passageUrl, pdfPageCards } from './passage-link.mjs';
+import { passageUrl, pdfPageCards, rescueTableAndDesignPassages } from './passage-link.mjs';
 import { selectReadSource, ReadArgumentError } from './read-selector.mjs';
-/**
- * @fileoverview Unified local/OA reading and bounded evidence cards for bear_read.
- *
- * This module is deliberately transport-free. Local reads go through the injected
- * corpus service; explicit DOI/URL reads go through the injected open-access
- * adapter. A local miss never falls through to the network, and this module never
- * tries alternate URLs, publisher bypasses, credentials, or paywall workarounds.
- */
 import { createHash } from 'node:crypto';
 import { canonicalJson } from '../src/core/corpus-schema.mjs';
 import { normalizeDoi } from '../src/search/corpus-query.mjs';
 
 export const READ_LIMITS = Object.freeze({
-  maxChars: 12_000,
-  contextChars: 600,
-  quoteChars: 12_000,
-  abstractChars: 12_000,
-  passages: 8,
-  anchors: 8,
-  candidates: 10,
-  evidenceCards: 8,
-  degradations: 20,
-  authors: 50,
+  maxChars: 12_000, contextChars: 600, quoteChars: 12_000, abstractChars: 12_000,
+  passages: 8, anchors: 8, candidates: 10, evidenceCards: 8, degradations: 20, authors: 50,
 });
 
 const HASH_RE = /^[a-f0-9]{64}$/;
@@ -59,25 +43,15 @@ function emptyCache() {
 }
 function emptyResult(status = 'unavailable', degradations = []) {
   return {
-    ok: false,
-    status,
-    source: null,
-    passages: [],
-    anchors: [],
-    candidates: [],
-    next: null,
-    cache: emptyCache(),
-    degradations: normalizeDegradations(degradations),
-    evidence_cards: [],
+    ok: false, status, source: null, passages: [], anchors: [], candidates: [],
+    next: null, cache: emptyCache(), degradations: normalizeDegradations(degradations), evidence_cards: [],
   };
 }
 function cancelledResult(degradations = []) {
-  return {
-    ...emptyResult('cancelled', [
-      ...degradations,
-      degradation('read', 'cancelled', 'The read was cancelled before a complete result was returned', true),
-    ]),
-  };
+  return emptyResult('cancelled', [
+    ...degradations,
+    degradation('read', 'cancelled', 'The read was cancelled before a complete result was returned', true),
+  ]);
 }
 function abortError(signal) {
   if (signal?.reason instanceof Error) return signal.reason;
@@ -517,19 +491,9 @@ function abstractPassage(source, maxChars) {
   if (typeof abstract !== 'string' || !abstract.trim()) return null;
   const value = abstract.slice(0, maxChars);
   return {
-    passage_id: `${source?.source_id ?? 'abstract'}:abstract`,
-    text: value,
-    start: null,
-    end: null,
-    offset_unit: 'utf16',
-    pdf_page: null,
-    pdf_page_end: null,
-    printed_page: null,
-    block_ids: [],
-    context_before: '',
-    context_after: '',
-    truncated: value.length < abstract.length,
-    candidate_only: false,
+    passage_id: `${source?.source_id ?? 'abstract'}:abstract`, text: value, start: null, end: null,
+    offset_unit: 'utf16', pdf_page: null, pdf_page_end: null, printed_page: null, block_ids: [],
+    context_before: '', context_after: '', truncated: value.length < abstract.length, candidate_only: false,
   };
 }
 function readScope({ status, source, passages, next, normalized, artifact }) {
@@ -556,16 +520,6 @@ function statusOf(result) {
   return aliases[raw] ?? raw;
 }
 
-/**
- * Read a local corpus document or an explicitly requested external OA source.
- *
- * @param {object} options
- * @param {object} options.args One local selector (doc_id/path/query) or external selector (doi/url).
- * @param {{search?: Function, read?: Function}} [options.corpus]
- * @param {{readOpenAccess?: Function}} [options.external]
- * @param {AbortSignal} [options.signal]
- * @returns {Promise<{ok:boolean,status:string,source:object|null,passages:array,anchors:array,candidates:array,next:object|null,cache:object,degradations:array,evidence_cards:array}>}
- */
 export async function runRead({ args, corpus, external, signal } = {}) {
   let normalized;
   try {
@@ -639,7 +593,17 @@ export async function runRead({ args, corpus, external, signal } = {}) {
     if (rawSource?.paywall === true || rawSource?.access_status === 'paywall') sourceFlags.push('paywall');
   }
 
-  let selected = normalizePassages(raw.passages, { maxChars: normalized.maxChars, contextChars: normalized.contextChars, sourceId: source?.source_id });
+  const rescuedPassages = (!['abstract_only', 'unavailable', 'not_found', 'not_indexed', 'cancelled', 'invalid_request', 'needs_selection'].includes(status)
+    && raw.artifact?.full_text && normalized.selector.query && !normalized.quote && normalized.offset === undefined)
+    ? rescueTableAndDesignPassages(raw.passages, raw.artifact, {
+        query: normalized.selector.query,
+        qualifier_query: normalized.selector.qualifier_query,
+        pages: normalized.pages,
+        max_chars: normalized.maxChars,
+        context_chars: normalized.contextChars,
+      })
+    : raw.passages;
+  let selected = normalizePassages(rescuedPassages, { maxChars: normalized.maxChars, contextChars: normalized.contextChars, sourceId: source?.source_id });
   const anchored = normalizeAnchors(raw.anchors, { maxChars: normalized.maxChars, contextChars: normalized.contextChars });
   const candidatesResult = normalizeCandidates(raw.candidates);
   const providedCards = Array.isArray(raw.evidence_cards) ? raw.evidence_cards : [];
@@ -771,6 +735,7 @@ export async function runRead({ args, corpus, external, signal } = {}) {
   return {
     ok,
     status,
+    ...(raw.page_verified === false ? { page_verified: false } : {}),
     source: source.source_id || source.title || source.doi || source.url ? source : null,
     ...(normalized.selector.qualifier_query ? { wording_check: {
       finding_candidates: evidenceCards.filter(card => card.search_roles?.includes('finding')).length,

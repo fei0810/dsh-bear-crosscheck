@@ -35,12 +35,13 @@ function formatPagedPdfText(rawPages, totalPages, maxChars = 180000) {
   return { text: parts.join('\n\n'), truncated };
 }
 
-export async function inspectPdf(path, { maxExtractChars = 180000, bytes: passedBytes = null } = {}) {
+export async function inspectPdf(path, { maxExtractChars = 400_000, maxChars = undefined, bytes: passedBytes = null } = {}) {
+  const effectiveMaxChars = Number.isSafeInteger(maxChars) && maxChars > 0 ? maxChars : maxExtractChars;
   const bytes = passedBytes ?? await readFile(path);
   if (bytes.subarray(0, 5).toString() !== '%PDF-') throw new Error('Invalid PDF magic');
   const fileSha = sha256(bytes);
   const cached = pdfExtractionCache.get(fileSha);
-  if (cached) {
+  if (cached && (!cached.truncated || (cached._maxChars ?? 0) >= effectiveMaxChars)) {
     return { path, bytes: bytes.length, sha256: fileSha, ...cached };
   }
 
@@ -54,10 +55,10 @@ export async function inspectPdf(path, { maxExtractChars = 180000, bytes: passed
   let parsedArtifact = null;
 
   try {
-    parsedArtifact = await parsePdfBytes(bytes, { maxChars: maxExtractChars });
+    parsedArtifact = await parsePdfBytes(bytes, { maxChars: effectiveMaxChars });
     pages = parsedArtifact.page_count;
     const rawPages = parsedArtifact.pages.map(p => p.text ?? parsedArtifact.full_text.slice(p.start, p.end));
-    const formatted = formatPagedPdfText(rawPages, pages, maxExtractChars);
+    const formatted = formatPagedPdfText(rawPages, pages, effectiveMaxChars);
     extractedText = formatted.text;
     truncated = formatted.truncated || Boolean(parsedArtifact.truncated);
     header = sanitizeExtractedText(rawPages.slice(0, 2).join('\n')).slice(0, 2000);
@@ -89,7 +90,7 @@ export async function inspectPdf(path, { maxExtractChars = 180000, bytes: passed
         const { stdout } = await exec('pdftotext', ['-layout', path, '-'], { timeout: 12000, maxBuffer: 16 * 1024 * 1024 });
         const rawPages = String(stdout ?? '').split('\f');
         if (rawPages.length > pages && rawPages.at(-1)?.trim() === '') rawPages.pop();
-        const formatted = formatPagedPdfText(rawPages, pages, maxExtractChars);
+        const formatted = formatPagedPdfText(rawPages, pages, effectiveMaxChars);
         extractedText = formatted.text;
         truncated = formatted.truncated;
         header = sanitizeExtractedText(rawPages.slice(0, 2).join('\n')).slice(0, 2000);
@@ -119,6 +120,8 @@ export async function inspectPdf(path, { maxExtractChars = 180000, bytes: passed
     text_sha256: textSha,
     extracted_chars: extractedText.length,
     truncated,
+    _maxChars: effectiveMaxChars,
+    ...(parsedArtifact ? { _parsed: parsedArtifact } : {}),
   };
   if (pdfExtractionCache.size >= 64) pdfExtractionCache.delete(pdfExtractionCache.keys().next().value);
   pdfExtractionCache.set(fileSha, cachePayload);
@@ -127,7 +130,6 @@ export async function inspectPdf(path, { maxExtractChars = 180000, bytes: passed
     bytes: bytes.length,
     sha256: fileSha,
     ...cachePayload,
-    ...(parsedArtifact ? { _parsed: parsedArtifact } : {}),
   };
 }
 
@@ -144,7 +146,7 @@ async function prepareSafeAcquisitionDir(directory) {
   return realDir;
 }
 
-export async function acquirePdf(url, directory, signal, maxBytes = 50331648, { request = fetch, maxConcurrent = 16, maxPerHost = 4 } = {}) {
+export async function acquirePdf(url, directory, signal, maxBytes = 50331648, { request = fetch, maxConcurrent = 16, maxPerHost = 4, maxChars = 400_000 } = {}) {
   if (!isSafePublicUrl(url)) throw new Error('Refusing unsafe or non-public PDF URL');
   const realDir = await prepareSafeAcquisitionDir(directory);
   let currentUrl = new URL(url.trim()).href;
@@ -223,8 +225,8 @@ export async function acquirePdf(url, directory, signal, maxBytes = 50331648, { 
   try { await rename(tmpPdf, path); } catch (err) { await rm(tmpPdf, { force: true }).catch(() => {}); throw err; }
   const origCleanUrl = sanitizeDiagnosticUrl(url);
   const finalCleanUrl = sanitizeDiagnosticUrl(finalUrl);
-  const inspected = await inspectPdf(path, { bytes });
-  const { text: extractedBody, _parsed, ...metaFields } = inspected;
+  const inspected = await inspectPdf(path, { bytes, maxChars });
+  const { text: extractedBody, _parsed, _maxChars, ...metaFields } = inspected;
   const identity = {
     ...metaFields,
     url: finalCleanUrl,

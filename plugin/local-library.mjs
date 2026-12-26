@@ -3,8 +3,8 @@
  *
  * 零宿主依赖、零新增第三方包；仅在调用 bear_read 时惰性解析 PDF 全文并缓存至 stateRoot。
  */
-import { createHash } from 'node:crypto';
-import { mkdir, readdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, extname, join, sep } from 'node:path';
 import { canonicalJson } from '../src/core/corpus-schema.mjs';
 import { normalizeDoi, normalizeTitle } from '../src/search/corpus-query.mjs';
@@ -12,11 +12,20 @@ import { buildAllowedRoots, expandHome, normalizeLocalBasename, parseBibAttachme
 import { surnameTokens } from './manuscript-audit.mjs';
 import { hasSampleCounts } from './passage-link.mjs';
 
-const CACHE_SCHEMA_VERSION = 2;
+const CACHE_SCHEMA_VERSION = 3;
+const INDEX_SCHEMA_VERSION = 2;
+const SYNC_SHORT_CIRCUIT_MS = 30_000;
 const MAX_SCAN_DEPTH = 5;
 const STOP_WORDS = new Set(['the', 'and', 'for', 'with', 'from', 'that', 'this', 'into', 'using', 'based', 'study', 'analysis']);
 
 const sha256 = v => createHash('sha256').update(v).digest('hex');
+
+async function atomicWriteJson(filePath, payload) {
+  await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
+  const tmp = `${filePath}.${randomUUID().slice(0, 8)}.tmp`;
+  await writeFile(tmp, JSON.stringify(payload), { encoding: 'utf8', mode: 0o600 });
+  try { await rename(tmp, filePath); } catch (err) { await rm(tmp, { force: true }).catch(() => {}); throw err; }
+}
 
 let pdfParserPromise;
 function loadPdfParser() {
@@ -144,7 +153,11 @@ async function walkPdfFiles(rootDir, realRoot, maxFiles, depth = 0, seen = new S
 export function createLocalLibrary({ getConfig, stateRoot }) {
   const indexPath = join(stateRoot, 'local-library-index.json');
   const cacheDir = join(stateRoot, 'local-library-cache');
+  const artifactLru = new Map();
   let memoryIndex = null;
+  let lastSyncAt = 0;
+  let lastSettingsSig = '';
+  let lastDirMtimes = null;
   let lastOutOfRootCount = 0;
 
   function settings() {
@@ -172,28 +185,93 @@ export function createLocalLibrary({ getConfig, stateRoot }) {
     };
   }
 
+  function hydrateLocalCache(parsed) {
+    if (!parsed || parsed.version !== CACHE_SCHEMA_VERSION || typeof parsed.full_text !== 'string' || !Array.isArray(parsed.pages)) {
+      return null;
+    }
+    const fullText = parsed.full_text;
+    return {
+      ...parsed,
+      pages: parsed.pages.map(p => {
+        const pageNum = p.page ?? p.pdf_page;
+        return { ...p, page: pageNum, pdf_page: pageNum, text: fullText.slice(p.start, p.end) };
+      }),
+      blocks: (parsed.blocks ?? []).map(b => ({
+        ...b,
+        text: fullText.slice(b.start, b.end),
+      })),
+    };
+  }
+
+  function rememberArtifactLru(fileSha, hydrated) {
+    artifactLru.delete(fileSha);
+    artifactLru.set(fileSha, hydrated);
+    if (artifactLru.size > 16) artifactLru.delete(artifactLru.keys().next().value);
+  }
+
   async function readArtifactCache(fileSha) {
     if (!fileSha) return null;
+    if (artifactLru.has(fileSha)) {
+      const hit = artifactLru.get(fileSha);
+      artifactLru.delete(fileSha);
+      artifactLru.set(fileSha, hit);
+      return hit;
+    }
     const p = join(cacheDir, `${fileSha}.json`);
     const raw = await readFile(p, 'utf8').catch(() => null);
     if (!raw) return null;
     try {
-      const parsed = JSON.parse(raw);
-      if (parsed?.version !== CACHE_SCHEMA_VERSION || !Array.isArray(parsed?.pages)) return null;
-      return parsed;
+      const hydrated = hydrateLocalCache(JSON.parse(raw));
+      if (!hydrated) return null;
+      rememberArtifactLru(fileSha, hydrated);
+      return hydrated;
     } catch { return null; }
+  }
+
+  async function snapshotDirMtimes(dirs) {
+    const sigs = {};
+    for (const d of dirs) {
+      const st = await stat(d).catch(() => null);
+      sigs[d] = st?.isDirectory() ? `${st.mtimeMs}` : 'missing';
+    }
+    return sigs;
+  }
+
+  async function persistIndex() {
+    if (!memoryIndex) return;
+    await atomicWriteJson(indexPath, memoryIndex);
   }
 
   async function syncIndex(signal) {
     const s = settings();
-    lastOutOfRootCount = 0;
     if (!s.enabled || (!s.dirs.length && !s.zoteroBib)) return [];
+    const settingsSig = JSON.stringify([s.enabled, s.dirs, s.attachmentRoots, s.zoteroBib, s.maxFiles]);
     if (!memoryIndex) {
       const disk = await readFile(indexPath, 'utf8').catch(() => null);
       if (disk) {
-        try { memoryIndex = JSON.parse(disk); } catch { memoryIndex = null; }
+        try {
+          const loaded = JSON.parse(disk);
+          if (loaded?.version === INDEX_SCHEMA_VERSION && Array.isArray(loaded.docs)) memoryIndex = loaded;
+        } catch { memoryIndex = null; }
       }
     }
+
+    // 30s mtime short-circuit: skip directory walk and .bib re-parse when config, .bib sig, and dir mtimes are unchanged.
+    if (memoryIndex && settingsSig === lastSettingsSig && lastDirMtimes && Date.now() - lastSyncAt < SYNC_SHORT_CIRCUIT_MS) {
+      let bibUnchanged = true;
+      if (s.zoteroBib) {
+        const bst = await stat(s.zoteroBib).catch(() => null);
+        const curBibSig = bst?.isFile() ? `${bst.size}:${bst.mtimeMs}` : '';
+        bibUnchanged = curBibSig === (memoryIndex.bibSig ?? '');
+      }
+      if (bibUnchanged) {
+        const curDirMtimes = await snapshotDirMtimes(s.dirs);
+        const dirsUnchanged = s.dirs.every(d => curDirMtimes[d] === lastDirMtimes[d]);
+        if (dirsUnchanged) return memoryIndex.docs;
+      }
+    }
+
+    lastOutOfRootCount = 0;
     const prevByPath = new Map((memoryIndex?.docs ?? []).map(d => [d.path, d]));
     const { allowedRoots, realBibPath, realBibDir } = await buildAllowedRoots(s);
     const bibByReal = new Map();
@@ -243,7 +321,8 @@ export function createLocalLibrary({ getConfig, stateRoot }) {
         fileSha = sha256(bytes);
       }
       const bibMeta = bibByReal.get(info.real) ?? bibByReal.get(candPath) ?? null;
-      const cachedParse = prev?.sha256 === fileSha && prev?.extracted ? prev.extracted : null;
+      const sameHash = prev?.sha256 === fileSha;
+      const cachedParse = sameHash && prev?.extracted ? prev.extracted : null;
       const docId = `loc_${fileSha.slice(0, 16)}`;
       nextDocs.push({
         source_id: docId,
@@ -258,6 +337,10 @@ export function createLocalLibrary({ getConfig, stateRoot }) {
         venue: bibMeta?.venue || cachedParse?.venue || null,
         doi: bibMeta?.doi || cachedParse?.doi || null,
         abstract: bibMeta?.abstract || '',
+        text_head_4k: sameHash && typeof prev?.text_head_4k === 'string' ? prev.text_head_4k : '',
+        parsed: Boolean(sameHash && prev?.parsed),
+        artifact_sha256: sameHash ? (prev?.artifact_sha256 ?? null) : null,
+        parser: sameHash ? (prev?.parser ?? null) : null,
         extracted: cachedParse,
       });
     };
@@ -265,15 +348,20 @@ export function createLocalLibrary({ getConfig, stateRoot }) {
     for (const f of candidateFiles) await addFile(f, false);
     for (const bibPdf of bibByReal.keys()) await addFile(bibPdf, true);
 
+    lastDirMtimes = await snapshotDirMtimes(s.dirs);
+    lastSettingsSig = settingsSig;
+    lastSyncAt = Date.now();
+
     if (dirty || nextDocs.length !== (memoryIndex?.docs?.length ?? 0)) {
-      memoryIndex = { version: 1, bibSig, updated_at: new Date().toISOString(), docs: nextDocs };
-      await mkdir(stateRoot, { recursive: true, mode: 0o700 });
-      await writeFile(indexPath, JSON.stringify(memoryIndex), { encoding: 'utf8', mode: 0o600 });
+      memoryIndex = { version: INDEX_SCHEMA_VERSION, bibSig, updated_at: new Date().toISOString(), docs: nextDocs };
+      await persistIndex();
+    } else if (memoryIndex) {
+      memoryIndex.docs = nextDocs;
     }
     return nextDocs;
   }
 
-  function scoreDoc(doc, query, wantDoi, exactTitle, cachedText = '') {
+  function scoreDoc(doc, query, wantDoi, exactTitle) {
     const qNorm = normalizeTitle(query);
     const titleNorm = normalizeTitle(doc.title);
     if (wantDoi && doc.doi === wantDoi) return { score: 2.0, matched_fields: ['doi'] };
@@ -288,7 +376,7 @@ export function createLocalLibrary({ getConfig, stateRoot }) {
     let hits = 0;
     const titleWords = new Set(queryTokens(doc.title));
     const authorWords = new Set((doc.authors ?? []).flatMap(a => surnameTokens(a)));
-    const absWords = new Set(queryTokens(`${doc.abstract} ${doc.venue || ''} ${normalizeLocalBasename(doc.path)} ${cachedText.slice(0, 8000)}`));
+    const absWords = new Set(queryTokens(`${doc.abstract} ${doc.venue || ''} ${normalizeLocalBasename(doc.path)} ${doc.text_head_4k || ''}`));
     for (const t of qToks) {
       if (titleWords.has(t)) { hits += 2; matched.add('title'); }
       else if (authorWords.has(t)) { hits += 1.5; matched.add('authors'); }
@@ -299,11 +387,10 @@ export function createLocalLibrary({ getConfig, stateRoot }) {
     return { score, matched_fields: [...matched] };
   }
 
-  async function toCandidate(doc, score, matchedFields) {
-    const cached = await readArtifactCache(doc.sha256);
-    const artifact = cached ? {
-      full_text: cached.full_text,
-      sha256: cached.artifact_sha256,
+  function toCandidate(doc, score, matchedFields) {
+    const artifact = doc.parsed || doc.text_head_4k ? {
+      full_text: doc.text_head_4k || '',
+      sha256: doc.artifact_sha256 ?? null,
     } : null;
     return {
       document: {
@@ -319,7 +406,7 @@ export function createLocalLibrary({ getConfig, stateRoot }) {
           doi: doc.doi,
           abstract: doc.abstract,
         },
-        ...(artifact ? { parse: { state: 'parsed', parser: cached.parser, artifact } } : {}),
+        ...(artifact ? { parse: { state: 'parsed', parser: doc.parser ?? null, artifact } } : {}),
       },
       score,
       matched_fields: matchedFields,
@@ -332,17 +419,13 @@ export function createLocalLibrary({ getConfig, stateRoot }) {
     const wantDoi = normalizeDoi(doi ?? query);
     const scored = [];
     for (const doc of docs) {
-      const cached = await readArtifactCache(doc.sha256);
-      const { score, matched_fields } = scoreDoc(doc, query, wantDoi, exactTitle, cached?.full_text || '');
+      const { score, matched_fields } = scoreDoc(doc, query, wantDoi, exactTitle);
       if (score >= 0.2 || matched_fields.includes('doi') || matched_fields.includes('title_exact')) {
         scored.push({ doc, score, matched_fields });
       }
     }
     scored.sort((a, b) => b.score - a.score);
-    const candidates = [];
-    for (const item of scored.slice(0, limit)) {
-      candidates.push(await toCandidate(item.doc, Number(item.score.toFixed(3)), item.matched_fields));
-    }
+    const candidates = scored.slice(0, limit).map(item => toCandidate(item.doc, Number(item.score.toFixed(3)), item.matched_fields));
     return { status: candidates.length ? 'completed' : 'empty', candidates, indexed_count: docs.length, ...(lastOutOfRootCount > 0 ? { out_of_root_skipped: lastOutOfRootCount } : {}) };
   }
 
@@ -538,19 +621,42 @@ export function createLocalLibrary({ getConfig, stateRoot }) {
       const bytes = await readFile(verified.real);
       const { parsePdfBytes } = await loadPdfParser();
       const extracted = await parsePdfBytes(bytes, { signal: req.signal });
-      const artifact_sha256 = sha256(canonicalJson({ full_text: extracted.full_text, pages: extracted.pages }));
-      cached = {
+      const dehydratedPages = extracted.pages.map(p => ({
+        page: p.pdf_page ?? p.page,
+        pdf_page: p.pdf_page ?? p.page,
+        start: p.start,
+        end: p.end,
+      }));
+      const dehydratedBlocks = (extracted.blocks ?? []).map(b => ({
+        block_id: b.block_id,
+        kind: b.kind ?? 'paragraph',
+        page: b.page,
+        start: b.start,
+        end: b.end ?? (b.start + (b.text?.length ?? 0)),
+      }));
+      const artifact_sha256 = sha256(canonicalJson({ full_text: extracted.full_text, pages: dehydratedPages }));
+      const diskPayload = {
         version: CACHE_SCHEMA_VERSION,
         source_sha256: target.sha256,
         artifact_sha256,
         parser: extracted.parser,
         page_count: extracted.page_count,
         full_text: extracted.full_text,
-        pages: extracted.pages.map(p => ({ page: p.pdf_page ?? p.page, pdf_page: p.pdf_page ?? p.page, start: p.start, end: p.end, text: p.text ?? extracted.full_text.slice(p.start, p.end) })),
-        blocks: (extracted.blocks ?? []).map(b => ({ page: b.page, start: b.start, text: b.text })),
+        pages: dehydratedPages,
+        blocks: dehydratedBlocks,
       };
-      await mkdir(cacheDir, { recursive: true, mode: 0o700 });
-      await writeFile(join(cacheDir, `${target.sha256}.json`), JSON.stringify(cached), { encoding: 'utf8', mode: 0o600 });
+      await atomicWriteJson(join(cacheDir, `${target.sha256}.json`), diskPayload);
+      cached = hydrateLocalCache(diskPayload);
+      rememberArtifactLru(target.sha256, cached);
+    }
+
+    const head4k = cached.full_text.slice(0, 4000);
+    if (target.text_head_4k !== head4k || !target.parsed || target.artifact_sha256 !== cached.artifact_sha256) {
+      target.text_head_4k = head4k;
+      target.parsed = true;
+      target.artifact_sha256 = cached.artifact_sha256;
+      target.parser = cached.parser;
+      await persistIndex().catch(() => {});
     }
 
     const doiInText = target.doi || normalizeDoi(/\b10\.\d{4,9}\/[^\s<>"']+/i.exec(cached.full_text.slice(0, 6000))?.[0] || '');

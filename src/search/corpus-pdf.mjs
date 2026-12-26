@@ -11,7 +11,7 @@ import {
   GlobalWorkerOptions,
   version as pdfjsVersion,
 } from 'pdfjs-dist/legacy/build/pdf.mjs';
-import { attachScript, readableRun, splitVisualRuns } from './pdf-layout.mjs';
+import { attachScript, isStatisticalTableCell, readableRun, splitVisualRuns } from './pdf-layout.mjs';
 import { sha256 } from '../core/identity.mjs';
 
 const DEFAULT_MAX_PAGES = 200;
@@ -235,9 +235,43 @@ function lineText(items) {
   return text;
 }
 
-function detectColumnBoundary(lines, pageWidth) {
+const TABLE_CAPTION_RE = /^\s*(?:table|tbl\.?)\s+[A-Za-z0-9]+(?:[.:)\s]|$)|^\s*表\s*[0-9一二三四五六七八九十]+/i;
+const STAT_SIGNAL_RE = /\bn\s*[=:]\s*\d|[±%]|\bp\s*[<≤>≥=]\s*0?\.\d|\d+\s*\(\s*\d+(?:\.\d+)?%?\s*\)/i;
+
+function detectTableLineFlags(lines) {
+  const flags = lines.map(line => {
+    const runs = splitVisualRuns(line.items);
+    if (runs.length >= 3) return true;
+    if (runs.length === 2) {
+      const texts = runs.map(lineText);
+      if (texts.some(t => isStatisticalTableCell(t) || STAT_SIGNAL_RE.test(t))) return true;
+      if (texts.every(t => t.length <= 28)) return true;
+    }
+    return false;
+  });
+  // Extend table region below a "Table N" caption across aligned multi-run / numeric rows.
+  for (let i = 0; i < lines.length; i++) {
+    const full = lineText(lines[i].items);
+    if (!TABLE_CAPTION_RE.test(full)) continue;
+    let misses = 0;
+    for (let j = i + 1; j < lines.length && misses < 2; j++) {
+      const runs = splitVisualRuns(lines[j].items);
+      const rowStr = lineText(lines[j].items);
+      if (runs.length >= 2 || STAT_SIGNAL_RE.test(rowStr) || rowStr.length <= 60) {
+        flags[j] = true;
+        misses = 0;
+      } else {
+        misses++;
+      }
+    }
+  }
+  return flags;
+}
+
+function detectColumnBoundary(lines, pageWidth, tableFlags = []) {
   const candidates = [];
   for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
+    if (tableFlags[lineIndex]) continue;
     const line = lines[lineIndex];
     for (let index = 1; index < line.items.length; index++) {
       const left = line.items[index - 1];
@@ -249,6 +283,7 @@ function detectColumnBoundary(lines, pageWidth) {
       const leftText = lineText(line.items.slice(0, index));
       const rightText = lineText(line.items.slice(index));
       if (!leftText || !rightText) continue;
+      if (isStatisticalTableCell(leftText) || isStatisticalTableCell(rightText)) continue;
       candidates.push({ lineIndex, midpoint, gap, leftText, rightText });
     }
   }
@@ -307,14 +342,24 @@ function splitLineIntoColumns(line, boundary, pageWidth) {
   }];
 }
 
-function orderColumnRuns(lines, boundary, pageWidth) {
+function orderColumnRuns(lines, boundary, pageWidth, tableFlags = []) {
   const entries = [];
-  for (const line of lines) {
+  for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
+    const line = lines[lineIndex];
+    if (tableFlags[lineIndex]) {
+      const cells = splitVisualRuns(line.items);
+      const cellTexts = cells.map(lineText).filter(Boolean);
+      const text = cellTexts.join(' | ');
+      const bbox = line.items.reduce((box, item) => unionBBox(box, item.bbox), null);
+      const readable = cells.every((cellItems, idx) => readableRun(cellItems, cellTexts[idx] ?? lineText(cellItems)));
+      entries.push({ column: null, items: line.items, confidence: 0.96, line: { ...line, bbox }, text, readable, isTableRow: true });
+      continue;
+    }
     for (const run of splitLineIntoColumns(line, boundary, pageWidth)) {
       for (const items of splitVisualRuns(run.items)) {
         const text = lineText(items);
         const bbox = items.reduce((box, item) => unionBBox(box, item.bbox), null);
-        entries.push({ ...run, items, line: { ...line, bbox }, text, readable: readableRun(items, text) });
+        entries.push({ ...run, items, line: { ...line, bbox }, text, readable: readableRun(items, text), isTableRow: false });
       }
     }
   }
@@ -351,14 +396,17 @@ function entriesToPageBlocks(entries, pdfPage) {
     if (!entry.text) continue;
     const verticalGap = previous ? previous.line.y - entry.line.y : Infinity;
     const paragraphThreshold = previous
-      ? Math.max(2.5, Math.max(previous.line.height, entry.line.height) * 1.75)
+      ? Math.max(2.5, Math.max(previous.line.height, entry.line.height) * (entry.isTableRow ? 2.6 : 1.75))
       : Infinity;
-    const sameParagraph = current
+    const sameTable = Boolean(current && current.kind === 'table' && entry.isTableRow && verticalGap <= paragraphThreshold && verticalGap >= -entry.line.height);
+    const sameParagraph = !entry.isTableRow
+      && current
+      && current.kind === 'paragraph'
       && current.column === entry.column
       && verticalGap <= paragraphThreshold;
-    if (!sameParagraph) {
+    if (!sameTable && !sameParagraph) {
       current = {
-        kind: 'paragraph',
+        kind: entry.isTableRow ? 'table' : 'paragraph',
         text: entry.text,
         lines: [entry.text],
         bbox: entry.line.bbox ? [...entry.line.bbox] : null,
@@ -369,17 +417,20 @@ function entriesToPageBlocks(entries, pdfPage) {
       blocks.push(current);
     } else {
       current.lines.push(entry.text);
-      current.text = joinWrappedLines(current.text, entry.text);
+      current.text = sameTable ? `${current.text}\n${entry.text}` : joinWrappedLines(current.text, entry.text);
       current.bbox = unionBBox(current.bbox, entry.line.bbox);
       current.order_confidence = Math.min(current.order_confidence, entry.confidence);
     }
     const end = current.text.length;
     const start = end - entry.text.length;
     const prevSpan = current.spans?.at(-1);
-    const sameFlow = prevSpan?.readable && entry.readable && previous &&
-      previous.items.at(-1).last + 1 === entry.items[0].first &&
-      verticalGap > entry.line.height * .6 && verticalGap < paragraphThreshold &&
-      Math.abs(previous.line.bbox[0] - entry.line.bbox[0]) < entry.line.height * 2.5;
+    const sameFlow = prevSpan?.readable && entry.readable && previous && (
+      sameTable || (
+        previous.items.at(-1).last + 1 === entry.items[0].first &&
+        verticalGap > entry.line.height * .6 && verticalGap < paragraphThreshold &&
+        Math.abs(previous.line.bbox[0] - entry.line.bbox[0]) < entry.line.height * 2.5
+      )
+    );
     if (sameFlow) {
       prevSpan.end = end;
       prevSpan.bbox = unionBBox(prevSpan.bbox, entry.line.bbox);
@@ -549,8 +600,9 @@ export async function parsePdfBytes(bytes, options = {}) {
       throwIfAborted(signal);
       const viewport = page.getViewport({ scale: 1 });
       const lines = groupItemsIntoLines(textContent.items, signal);
-      const boundary = detectColumnBoundary(lines, viewport.width);
-      const entries = orderColumnRuns(lines, boundary, viewport.width);
+      const tableFlags = detectTableLineFlags(lines);
+      const boundary = detectColumnBoundary(lines, viewport.width, tableFlags);
+      const entries = orderColumnRuns(lines, boundary, viewport.width, tableFlags);
       const structured = entriesToPageBlocks(entries, pdfPage);
       const pageText = structured.text;
       if (pageText.replace(/\s/gu, '').length) sawExtractableText = true;

@@ -43,15 +43,25 @@ export function splitVisualRuns(items) {
   return parts;
 }
 
+const STAT_CELL_RE = /^(?:(?:[nN]\s*[=:]\s*|[pPzZtTfFrRdD]\s*[<≤>≥=]\s*|(?:BF|HR|OR|RR|SD|SE|SEM|IQR|CI|CV|R2|R²|df)\s*[=:]?\s*)?[+-−]?\d[\d,]*(?:\.\d+)?%?(?:\s*(?:±|\+\/-|[–—−-]|to|vs\.?|\/)\s*[+-−]?\d[\d,]*(?:\.\d+)?%?)*(?:\s*\([^()]{1,36}\))?|[nN]\s*[=:]\s*[\p{L}\p{N}_-]+|[\p{L}]{1,6}\s*[=<>≤≥±]\s*[\p{L}\p{N}.%+-]+)$/iu;
+
+export function isStatisticalTableCell(text) {
+  const trimmed = String(text ?? '').trim();
+  return Boolean(trimmed && trimmed.length <= 64 && STAT_CELL_RE.test(trimmed));
+}
+
 export function readableRun(items, text) {
-  const base = items.reduce((a,b) => a.height >= b.height ? a : b);
-  return items.every((item,i) => !item.unsafe && item.bbox &&
+  const base = items.reduce((a, b) => a.height >= b.height ? a : b);
+  const geometrySafe = items.every((item, i) => !item.unsafe && item.bbox &&
     Math.abs(item.y - base.y) <= Math.max(.65, base.height * .09) &&
-    (!i || item.x >= items[i-1].right - base.height * .16)) &&
+    (!i || item.x >= items[i - 1].right - base.height * .16)) &&
     !/[\uFFFD\uE000-\uF8FF]/u.test(text) &&
-    // Isolated mathematical rows can encode fractions, paired scripts and limits
-    // by vertical position alone. Keep them available as a page region.
-    (/\p{L}{3,}/u.test(text) || /\p{Script=Han}{2}/u.test(text)) &&
-    !/[∫∑∏√⎧⎨⎩]/u.test(text) &&
+    !/[∫∑∏√⎧⎨⎩]/u.test(text);
+  if (!geometrySafe) return false;
+  if (isStatisticalTableCell(text)) return true;
+  if (/\b(?:n|p|r2|r²|bf|hr|or|rr|ci|sd|se|sem|cv)\s*[=<>≤≥:]/i.test(text) && /\d/.test(text)) return true;
+  // Isolated mathematical rows can encode fractions, paired scripts and limits
+  // by vertical position alone. Keep them available as a page region.
+  return (/\p{L}{3,}/u.test(text) || /\p{Script=Han}{2}/u.test(text)) &&
     (!/[=±≤≥]/u.test(text) || (text.match(/\p{L}{3,}/gu) ?? []).length >= 2);
 }

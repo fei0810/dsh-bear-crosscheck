@@ -11,14 +11,11 @@ import {
   validateParseArtifact,
 } from '../core/corpus-schema.mjs';
 
-const DOI_PREFIX_RE = /^(?:https?:\/\/(?:dx\.)?doi\.org\/|doi\s*:\s*)/i;
-const DOI_IN_TEXT_RE = /\b10\.\d{4,9}\/[^\s<>"']+/gi;
-const PMID_IN_TEXT_RE = /\bPMID\s*[:：]?\s*([1-9]\d{0,14})\b/gi;
+const DOI_PREFIX_RE = /^(?:https?:\/\/(?:dx\.)?doi\.org\/|doi\s*:\s*|doi\s+(?=10\.\d{4,9}\/))/i;
 const WORD_RE = /[\p{L}\p{N}]+/gu;
 const CONTROL_RE = /[\x00-\x1f\x7f]/;
 
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
-const metadataOf = document => isObject(document?.metadata) ? document.metadata : (document ?? {});
 const textOfArtifact = artifact => typeof artifact?.full_text === 'string' ? artifact.full_text : (typeof artifact?.text === 'string' ? artifact.text : '');
 
 function decodeEntities(value) {
@@ -55,43 +52,47 @@ export function matchesRequestedWork(hit, title, from, to) {
     && (!to || hit.year <= Number(to.slice(0, 4)));
 }
 
-/** Canonical lowercase DOI, accepting doi.org URLs and doi: prefixes; null when invalid. */
+/** Canonical lowercase DOI, accepting doi.org URLs, doi:/DOI prefixes, and paired brackets (e.g. Wiley SICI). */
 export function normalizeDoi(doi) {
   if (typeof doi !== 'string') return null;
   let value = decodeEntities(doi).trim();
   if (!value) return null;
+  value = value.replace(/^[`"']+/, '').replace(/[`"',.;:。，；]+$/, '').trim();
+  if ((value.startsWith('<') && value.endsWith('>'))
+      || (value.startsWith('(') && value.endsWith(')'))
+      || (value.startsWith('[') && value.endsWith(']'))) {
+    const inner = value.slice(1, -1).trim();
+    if (/^(?:https?:\/\/(?:dx\.)?doi\.org\/|doi(?:\s*:|\s+))?10\.\d{4,9}\//i.test(inner)) {
+      value = inner;
+    }
+  }
   const url = /^https?:\/\/(?:dx\.)?doi\.org\/(.+)$/i.exec(value);
   if (url) {
     try { value = decodeURIComponent(url[1].split(/[?#]/)[0]); }
     catch { return null; }
-  } else value = value.replace(DOI_PREFIX_RE, '');
-  value = value.trim().replace(/^<|>$/g, '').trim();
-  value = value.replace(/[.,;]+$/g, '');
-  for (const [open, close] of [['(', ')'], ['[', ']'], ['{', '}']]) {
-    while (value.endsWith(close)) {
-      const opens = value.split(open).length - 1;
-      const closes = value.split(close).length - 1;
-      if (closes <= opens) break;
-      value = value.slice(0, -1);
-    }
+  } else {
+    value = value.replace(DOI_PREFIX_RE, '');
   }
   value = value.trim();
+  if (value.startsWith('<') && value.endsWith('>')) {
+    value = value.slice(1, -1).trim();
+  }
+  let prev = '';
+  while (value !== prev) {
+    prev = value;
+    value = value.replace(/[`"',.;:。，；]+$/g, '');
+    for (const [open, close] of [['(', ')'], ['[', ']'], ['{', '}'], ['<', '>']]) {
+      while (value.endsWith(close)) {
+        const opens = value.split(open).length - 1;
+        const closes = value.split(close).length - 1;
+        if (closes <= opens) break;
+        value = value.slice(0, -1);
+      }
+    }
+    value = value.trim();
+  }
   if (!/^10\.\d{4,9}\/\S+$/i.test(value) || CONTROL_RE.test(value)) return null;
   return value.toLowerCase();
-}
-
-/** Canonical PMID digits; null when invalid. */
-export function normalizePmid(pmid) {
-  if (typeof pmid === 'number') pmid = String(pmid);
-  if (typeof pmid !== 'string') return null;
-  let value = pmid.trim();
-  const url = /^https?:\/\/pubmed\.ncbi\.nlm\.nih\.gov\/(\d+)\/?(?:[?#].*)?$/i.exec(value);
-  if (url) value = url[1];
-  const match = /^(?:pmid\s*[:：]?\s*)?(\d{1,15})$/i.exec(value);
-  if (!match) return null;
-  const digits = match[1].replace(/^0+(?=\d)/, '');
-  if (!/^[1-9]\d*$/.test(digits) || !Number.isSafeInteger(Number(digits))) return null;
-  return digits;
 }
 
 function tokens(value) {
@@ -175,140 +176,6 @@ function bigramSimilarity(a, b) {
   let overlap = 0;
   for (const gram of left) if (right.has(gram)) overlap += 1;
   return (2 * overlap) / (left.size + right.size);
-}
-
-function parseQuery(query) {
-  if (typeof query === 'string') {
-    const raw = query.trim();
-    if (!raw) return { title: '', doi: null, pmid: null, identifierOnly: false, keywords: '', abstract: '' };
-    let doi = normalizeDoi(raw);
-    let pmid = normalizePmid(raw);
-    if (!doi) doi = normalizeDoi(raw.match(DOI_IN_TEXT_RE)?.[0] ?? '');
-    if (!pmid) pmid = normalizePmid(raw.match(PMID_IN_TEXT_RE)?.[0] ?? '');
-    const identifierOnly = Boolean((doi && doi === normalizeDoi(raw)) || (pmid && pmid === normalizePmid(raw)));
-    let title = raw;
-    if (identifierOnly) title = '';
-    else {
-      title = title.replace(DOI_IN_TEXT_RE, ' ').replace(PMID_IN_TEXT_RE, ' ')
-        .replace(/^(?:doi|pmid)\s*[:：]?\s*/i, '').trim();
-    }
-    return { title, doi, pmid, identifierOnly, keywords: '', abstract: '' };
-  }
-  if (!isObject(query)) return { title: '', doi: null, pmid: null, identifierOnly: false, keywords: '', abstract: '' };
-  const title = typeof query.title === 'string' ? query.title.trim() : '';
-  const doi = normalizeDoi(query.doi ?? query.DOI);
-  const pmid = normalizePmid(query.pmid ?? query.PMID);
-  const keywords = typeof query.keywords === 'string' ? query.keywords
-    : (Array.isArray(query.keywords) ? query.keywords.filter(item => typeof item === 'string').join(' ') : '');
-  const abstract = typeof query.abstract === 'string' ? query.abstract : '';
-  return { title, doi, pmid, identifierOnly: !title && Boolean(doi || pmid), keywords, abstract };
-}
-
-function rankCore(documents, query, { limit = 10 } = {}) {
-  if (!Number.isSafeInteger(limit) || limit < 0) throw new TypeError('limit must be a non-negative safe integer');
-  const parsed = parseQuery(query);
-  if (!parsed.title && !parsed.doi && !parsed.pmid && !parsed.keywords && !parsed.abstract) return [];
-  const queryTokens = tokens(parsed.title);
-  const queryCompact = compact(parsed.title);
-  const results = [];
-
-  for (const document of documents) {
-    const metadata = metadataOf(document);
-    const doi = normalizeDoi(metadata.doi);
-    const pmid = normalizePmid(metadata.pmid);
-    const matched = [];
-    let score = 0;
-    let exactIdentifier = false;
-    let candidateOnly = false;
-
-    if (parsed.doi && doi === parsed.doi) { score += 1000; matched.push('doi'); exactIdentifier = true; }
-    if (parsed.pmid && pmid === parsed.pmid) { score += 950; matched.push('pmid'); exactIdentifier = true; }
-    if (parsed.identifierOnly && !exactIdentifier) continue;
-
-    const title = typeof metadata.title === 'string' ? metadata.title : '';
-    const normalizedTitle = normalizeTitle(title);
-    if (queryCompact && compact(title) === queryCompact) {
-      score += 800;
-      matched.push('title');
-    } else if (queryTokens.length) {
-      const coverage = tokenCoverage(queryTokens, title);
-      if (coverage > 0.8) {
-        score += 450 + coverage * 100;
-        matched.push('title_tokens');
-      }
-    }
-
-    const keywords = Array.isArray(metadata.keywords) ? metadata.keywords.join(' ') : (metadata.keywords ?? '');
-    const abstract = typeof metadata.abstract === 'string' ? metadata.abstract : '';
-    for (const [field, value, base] of [['keywords_tokens', keywords, 160], ['abstract_tokens', abstract, 110]]) {
-      const fieldQuery = parsed.keywords || parsed.abstract || parsed.title;
-      const coverage = tokenCoverage(tokens(fieldQuery), value);
-      if (coverage > 0 && (coverage >= 0.5 || normalizeTitle(value).includes(normalizeTitle(fieldQuery)))) {
-        score += base + coverage * 120;
-        matched.push(field);
-      }
-    }
-
-    if (!matched.length && queryCompact && !parsed.identifierOnly) {
-      const maxDistance = Math.max(1, Math.floor(queryCompact.length * 0.18));
-      const distance = levenshteinWithin(queryCompact, compact(title), maxDistance);
-      const editSimilarity = distance <= maxDistance ? 1 - distance / Math.max(queryCompact.length, compact(title).length) : 0;
-      const gramSimilarity = bigramSimilarity(queryCompact, compact(title));
-      const similarity = Math.max(editSimilarity, gramSimilarity);
-      if (queryCompact.length >= 6 && similarity >= 0.72) {
-        score = 10 + similarity * 70;
-        matched.push('title_fuzzy');
-        candidateOnly = true;
-      }
-    }
-
-    if (!matched.length) continue;
-    const result = {
-      source_id: document.source_id,
-      score: Number(score.toFixed(3)),
-      matched_fields: matched,
-      document,
-    };
-    if (candidateOnly) result.candidate_only = true;
-    results.push(result);
-  }
-
-  results.sort((a, b) => {
-    if (Boolean(a.candidate_only) !== Boolean(b.candidate_only)) return a.candidate_only ? 1 : -1;
-    if (b.score !== a.score) return b.score - a.score;
-    const aTitle = compact(metadataOf(a.document).title);
-    const bTitle = compact(metadataOf(b.document).title);
-    if (aTitle !== bTitle) return aTitle < bTitle ? -1 : 1;
-    const aPath = String(a.document.path ?? '');
-    const bPath = String(b.document.path ?? '');
-    if (aPath !== bPath) return aPath < bPath ? -1 : 1;
-    return String(a.source_id).localeCompare(String(b.source_id));
-  });
-  return results.slice(0, limit);
-}
-
-/** Rank already-built candidates without mutating the input. */
-export function rankDocuments(candidates, query, options = {}) {
-  if (query !== undefined) {
-    const documents = Array.isArray(candidates) ? candidates : Object.values(candidates ?? {});
-    return rankCore(documents, query, options);
-  }
-  if (!Array.isArray(candidates)) throw new TypeError('rankDocuments expects an array');
-  return [...candidates].sort((a, b) => {
-    if (Boolean(a?.candidate_only) !== Boolean(b?.candidate_only)) return a.candidate_only ? 1 : -1;
-    if ((b?.score ?? 0) !== (a?.score ?? 0)) return (b?.score ?? 0) - (a?.score ?? 0);
-    const aTitle = compact(metadataOf(a?.document ?? a).title);
-    const bTitle = compact(metadataOf(b?.document ?? b).title);
-    if (aTitle !== bTitle) return aTitle < bTitle ? -1 : 1;
-    return String(a?.source_id ?? '').localeCompare(String(b?.source_id ?? ''));
-  });
-}
-
-/** Search metadata only; parse state is intentionally irrelevant. Bad/empty indexes return []. */
-export function searchDocuments(index, query, options = {}) {
-  const documents = isObject(index?.documents) ? Object.values(index.documents) : [];
-  if (!documents.length) return [];
-  return rankDocuments(documents, query, options);
 }
 
 function pageForOffset(artifact, offset) {

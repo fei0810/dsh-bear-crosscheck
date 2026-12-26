@@ -157,6 +157,7 @@ window.__ModuleLoader__.load({
     }
     const auditStatusLabel = {
       verified: '已核验',
+      retracted: '已撤稿告警',
       fabricated_doi: '疑似编造 DOI',
       author_year_mismatch: '作者或年份不符',
       title_mismatch: '题名不符',
@@ -179,7 +180,7 @@ window.__ModuleLoader__.load({
       ].filter(Boolean);
       const lines = [
         '# 有据可查 · 参考文献批量核对记录',
-        `总计 ${s.total ?? audit.items?.length ?? 0} 条：已核验 ${s.verified ?? 0}，发现问题 ${s.issues ?? 0}（编造 DOI ${s.fabricated_doi ?? 0}，作者/年份/题名不符 ${s.mismatch ?? 0}，预印本已正式发表 ${s.preprint_superseded ?? 0}，待核实 ${s.unverified ?? 0}）。`,
+        `总计 ${s.total ?? audit.items?.length ?? 0} 条：已核验 ${s.verified ?? 0}，发现问题 ${s.issues ?? 0}（编造 DOI ${s.fabricated_doi ?? 0}，作者/年份/题名不符 ${s.mismatch ?? 0}，预印本已正式发表 ${s.preprint_superseded ?? 0}${s.retracted ? `，已撤稿 ${s.retracted}` : ''}，待核实 ${s.unverified ?? 0}）。`,
         ...(warnParts.length ? [`注意：${warnParts.join('；')}。`] : []),
       ];
       for (const [i, item] of (audit.items || []).entries()) {
@@ -229,7 +230,7 @@ window.__ModuleLoader__.load({
       return h('article', { className: 'bear-review', 'aria-label': '稿句核对' }, h('style', null, css),
         h('h3', null, '稿句核对'), h('small', null, '已采纳 ' + accepted + ' / ' + review.items.length + ' 句'),
         review.items.map((item, i) => {
-          const state = states[i] || {}, editable = Boolean(item.revision);
+          const state = states[i] || {}, editable = item.decision !== 'unverified' && Boolean(item.revision);
           const editing = state.edit != null, dirty = editing && state.edit !== item.revision;
           const follow = '请重新核对这句稿件：「' + (state.edit ?? item.original) + '」。论文来源：' +
             (state.source || item.evidence.map(r => safeHttpsUrl(r.url) || ('本地文献：' + (r.title || place(r)))).join('、') || '（请补充 DOI 或论文链接）');

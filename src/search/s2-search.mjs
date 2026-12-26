@@ -1,7 +1,6 @@
 import { setTimeout as wait } from 'node:timers/promises';
 import {
   literatureDoi,
-  literatureIdentifier,
   markPooledKeyCooldown,
   parseApiKeyPool,
   publicationWindow,
@@ -143,34 +142,4 @@ export async function searchS2(query, { from, to, ...options }) {
   if (!Array.isArray(payload?.data)) return { status: status === 'completed' ? 's2_invalid_response' : status, results: [] };
   return { status, results: payload.data.slice(0, 8).map(paperRecord).filter(row => row &&
     (!row.publication_date || ((!from || row.publication_date >= from) && (!to || row.publication_date <= to)))) };
-}
-
-function lookupId(raw) {
-  if (typeof raw !== 'string') return null;
-  const value = raw.trim();
-  const arxiv = arxivPattern.exec(value);
-  // The graph can resolve a work, but cannot certify a requested arXiv revision.
-  if (arxiv && !arxiv[2]) return { kind: 'arxiv', value: arxiv[1].toLowerCase(), api: 'ARXIV:' + arxiv[1] };
-  const id = literatureIdentifier(value.replace(/^DOI:\s*/i, '').replace(/^PMCID:\s*/i, ''));
-  if (!id) return null;
-  return { ...id, api: id.kind.toUpperCase() + ':' + id.value };
-}
-
-export async function lookupS2(identifiers, options) {
-  if (!Array.isArray(identifiers) || !identifiers.length || identifiers.length > 12)
-    throw new Error('Provide 1 to 12 DOI, PMID, PMCID or unversioned arXiv identifiers');
-  const ids = identifiers.map(lookupId);
-  if (ids.some(id => !id)) throw new Error('Provide valid DOI, PMID, PMCID or unversioned arXiv identifiers');
-  const unique = [...new Map(ids.map(id => [id.api, id])).values()];
-  const { status, payload } = await callS2('/graph/v1/paper/batch', {}, options, unique.map(id => id.api));
-  if (!Array.isArray(payload) || payload.length !== unique.length)
-    return { status: status === 'completed' ? 's2_invalid_response' : status, results: [], lookups: [] };
-  const results = [], lookups = [];
-  for (const [index, id] of unique.entries()) {
-    const row = paperRecord(payload[index]);
-    const matched = row && String(row[id.kind] ?? '').toLowerCase() === id.value.toLowerCase();
-    lookups.push({ identifier: id.api, status: matched ? 'matched' : payload[index] === null ? 'not_found' : 'identifier_mismatch' });
-    if (matched) results.push({ ...row, matched_identifier: id.api });
-  }
-  return { status, results, lookups };
 }

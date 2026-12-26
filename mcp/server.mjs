@@ -9,7 +9,7 @@
  */
 import { createHash } from 'node:crypto';
 import { TOOL_CONTRACTS } from '../plugin/contracts.mjs';
-import { QA_GUIDANCE, presentRead, summarizeSearch } from '../plugin/qa-presentation.mjs';
+import { QA_GUIDANCE, presentRead, presentReview, summarizeSearch } from '../plugin/qa-presentation.mjs';
 
 export const MCP_VERSION = '3.7.1';
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2025-03-26', '2024-11-05']);
@@ -237,16 +237,27 @@ export function createMcpServer({
               raw = await runtime.review(args, { ownerId, sessionMessages: null, signal: ac.signal });
             }
             if (raw?.ok && Array.isArray(raw.items)) {
+              let hasSubstantiveRevision = false;
               for (const item of raw.items) {
-                if (item?.revision) trackReviewText(item.revision);
+                if (item?.decision === 'revise' && item.revision && item.revision !== item.original) {
+                  trackReviewText(item.revision);
+                  hasSubstantiveRevision = true;
+                }
               }
-              trackReviewText(raw.items.map(it => it.revision || it.original).filter(Boolean).join(' '));
+              if (hasSubstantiveRevision) {
+                const combined = raw.items
+                  .map(it => (it?.decision === 'revise' && it.revision ? it.revision : it?.original))
+                  .filter(Boolean)
+                  .join(' ');
+                if (combined.replace(/\s+/gu, ' ').trim() !== draftNorm) {
+                  trackReviewText(combined);
+                }
+              }
             }
-            rendered = raw;
+            rendered = presentReview(raw);
           }
           const isError = Boolean(raw?.ok === false && (raw?.error || raw?.status === 'cancelled'));
-          const pretty = JSON.stringify(rendered, null, 2);
-          const text = Buffer.byteLength(pretty) <= 7400 ? pretty : JSON.stringify(rendered);
+          const text = JSON.stringify(rendered);
           send(jsonRpcResult(id, {
             content: [{ type: 'text', text }],
             isError,

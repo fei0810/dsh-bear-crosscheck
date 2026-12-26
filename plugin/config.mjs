@@ -298,7 +298,13 @@ export async function resolveRetrievalPlan(config, resolveCredential) {
 
   let contactEmail = '';
   if (config.retrieval.contact_email && resolveCredential) {
-    contactEmail = (await resolveCredential(credentialRef(config, 'contact_email'))) ?? '';
+    contactEmail = String((await resolveCredential(credentialRef(config, 'contact_email'))) ?? '').trim();
+  }
+  if (!contactEmail && config.retrieval.contact_email && process.env.BEAR_CONTACT_EMAIL) {
+    contactEmail = String(process.env.BEAR_CONTACT_EMAIL).trim();
+  }
+  if (contactEmail && !process.env.BEAR_POLITE_CONTACT) {
+    process.env.BEAR_POLITE_CONTACT = contactEmail;
   }
 
   const bh = config.retrieval.bohr ?? DEFAULT_CONFIG.retrieval.bohr;
@@ -313,6 +319,7 @@ export async function resolveRetrievalPlan(config, resolveCredential) {
     },
     contactEmail,
     searchOptions: {
+      ...(contactEmail ? { contactEmail } : {}),
       openalexApiKey: keys.openalex ?? '',
       s2ApiKey: keys.s2 ?? '',
       ncbiApiKey: keys.ncbi ?? '',
@@ -347,7 +354,10 @@ export function fromEnvConfig(env = process.env) {
   const s2Key = (env.BEAR_S2_API_KEYS || env.S2_API_KEYS || env.S2_API_KEY || '').trim();
   const openalexKey = (env.BEAR_OPENALEX_API_KEYS || env.OPENALEX_API_KEYS || env.OPENALEX_API_KEY || '').trim();
   const ncbiKey = (env.BEAR_NCBI_API_KEY || env.NCBI_API_KEY || '').trim();
-  const contactEmail = (env.BEAR_CONTACT_EMAIL || '').trim();
+  const contactEmail = (env.BEAR_CONTACT_EMAIL || env.BEAR_POLITE_CONTACT || '').trim();
+  if (contactEmail && env === process.env && !process.env.BEAR_POLITE_CONTACT) {
+    process.env.BEAR_POLITE_CONTACT = contactEmail;
+  }
 
   const rawBudget = Number(env.BEAR_PAID_BUDGET_CNY ?? 0);
   const budgetCny = Number.isFinite(rawBudget) && rawBudget > 0 ? rawBudget : 0;

@@ -1,14 +1,9 @@
-import { literatureDoi, markPooledKeyCooldown, readPublicBytes, resetApiKeyPoolState, selectPooledApiKey, withOutboundHttpPermit } from './public-literature.mjs';
+import { literatureDoi, readPublicBytes, resetApiKeyPoolState, withOutboundHttpPermit } from './public-literature.mjs';
 import { currentPaidRuntime, paidSearchDenial, reservePaidSearch, settlePaidSearch } from './paid-budget.mjs';
 
 const PARALLEL_MCP_ENDPOINT = 'https://mcp.parallel.ai/mcp';
 const PARALLEL_API_ORIGIN = 'https://api.parallel.ai';
 const PARALLEL_SEARCH_ENDPOINT = `${PARALLEL_API_ORIGIN}/v1/search`;
-const PARALLEL_EXTRACT_ENDPOINT = `${PARALLEL_API_ORIGIN}/v1beta/extract`;
-const PARALLEL_BETA_HEADER = 'search-extract-2025-10-10';
-const FIRECRAWL_API_ORIGIN = 'https://api.firecrawl.dev';
-const FIRECRAWL_SCRAPE_ENDPOINT = `${FIRECRAWL_API_ORIGIN}/v2/scrape`;
-const FIRECRAWL_MAX_CONCURRENT = 2;
 const USER_AGENT = 'bear-harness/1.0';
 
 const SCHOLARLY_MARKET_NEWS_DOMAINS = [
@@ -37,11 +32,6 @@ function isMarketNewsAggregatorDomain(urlStr) {
 export function resolveParallelApiKey(apiKey = undefined) {
   if (apiKey !== undefined) return typeof apiKey === 'string' ? apiKey.trim() : '';
   return (process.env.PARALLEL_API_KEYS?.trim() || process.env.PARALLEL_API_KEY?.trim() || '');
-}
-
-export function resolveFirecrawlApiKey(apiKey = undefined) {
-  if (apiKey !== undefined) return typeof apiKey === 'string' ? apiKey.trim() : '';
-  return (process.env.FIRECRAWL_API_KEYS?.trim() || process.env.FIRECRAWL_API_KEY?.trim() || '');
 }
 
 export const NOISE_UGC_DOMAINS = [
@@ -485,30 +475,12 @@ const parallelDisabledKeys = new Set();
 const parallelCooldownUntil = new Map();
 let parallelPaidSearchCalls = 0;
 export const PARALLEL_MAX_PAID_SEARCHES_PER_TASK = 20;
-let firecrawlTaskCreditsUsed = 0;
-export const FIRECRAWL_MAX_CREDITS_PER_TASK = 5;
 
 function resolvedParallelTaskCap() {
   const n = Number(process.env.BEAR_PARALLEL_MAX_SEARCHES);
   const runtimeCap = currentPaidRuntime()?.maxSearchesPerRun;
   const legacyDefault = Number.isSafeInteger(runtimeCap) && runtimeCap > PARALLEL_MAX_PAID_SEARCHES_PER_TASK ? runtimeCap : PARALLEL_MAX_PAID_SEARCHES_PER_TASK;
   return Number.isSafeInteger(n) && n > 0 ? n : legacyDefault;
-}
-
-function resolvedFirecrawlTaskCap() {
-  const n = Number(process.env.BEAR_FIRECRAWL_MAX_URLS);
-  return Number.isSafeInteger(n) && n > 0 ? n : FIRECRAWL_MAX_CREDITS_PER_TASK;
-}
-
-function isPdfLikeUrl(rawUrl) {
-  if (typeof rawUrl !== 'string' || !rawUrl) return false;
-  if (/\.pdf(?:$|[?#])/i.test(rawUrl)) return true;
-  try {
-    const p = new URL(rawUrl).pathname;
-    return /\/pdf(?:\/|$|\.)/i.test(p);
-  } catch {
-    return false;
-  }
 }
 
 function selectPriorityParallelKey(rawPool, now = Date.now()) {
@@ -530,84 +502,14 @@ function selectPriorityParallelKey(rawPool, now = Date.now()) {
   return { key: null, poolSize: keys.length, allDisabled: false, minWaitMs: Number.isFinite(minWaitMs) ? minWaitMs : 0 };
 }
 
-const firecrawlCircuit = {
-  quotaOpen: false,
-  quotaReason: null,
-  cooldownUntil: 0,
-  consecutive429: 0,
-  consecutive5xx: 0,
-  inFlight: 0,
-  maxObservedInFlight: 0,
-  completed: 0,
-  rescued: 0,
-  skipped: 0,
-  failed: 0,
-};
-
-let firecrawlActive = 0;
-const firecrawlWaiters = [];
-
-async function withFirecrawlPermit(fn, signal) {
-  if (signal?.aborted) throw new Error('firecrawl_aborted');
-  if (firecrawlActive >= FIRECRAWL_MAX_CONCURRENT) {
-    await new Promise((resolve, reject) => {
-      const entry = {
-        resolve: () => {
-          signal?.removeEventListener('abort', onAbort);
-          resolve();
-        },
-      };
-      const onAbort = () => {
-        const idx = firecrawlWaiters.indexOf(entry);
-        if (idx >= 0) firecrawlWaiters.splice(idx, 1);
-        reject(new Error('firecrawl_aborted'));
-      };
-      signal?.addEventListener('abort', onAbort, { once: true });
-      firecrawlWaiters.push(entry);
-    });
-  }
-  firecrawlActive += 1;
-  firecrawlCircuit.inFlight = firecrawlActive;
-  if (firecrawlActive > firecrawlCircuit.maxObservedInFlight) {
-    firecrawlCircuit.maxObservedInFlight = firecrawlActive;
-  }
-  try {
-    return await fn();
-  } finally {
-    firecrawlActive = Math.max(0, firecrawlActive - 1);
-    firecrawlCircuit.inFlight = firecrawlActive;
-    const next = firecrawlWaiters.shift();
-    if (next) next.resolve();
-  }
-}
-
-function isStubOrEmptyExtractText(text) {
-  if (typeof text !== 'string') return true;
-  const trimmed = text.trim();
-  const compactLen = trimmed.replace(/\s+/g, '').length;
-  if (compactLen < 300) return true;
-  if (trimmed.length < 1200 && /(?:enable\s+javascript|javascript\s+is\s+disabled|access\s+denied|403\s+forbidden|cloudflare|verify\s+you\s+are\s+human|just\s+a\s+moment|captcha|please\s+enable\s+cookies)/i.test(trimmed)) {
-    return true;
-  }
-  return false;
-}
-
 export function resetParallelMcpCircuit() {
-  for (const c of [mcpCircuit, paidCircuit, firecrawlCircuit]) {
+  for (const c of [mcpCircuit, paidCircuit]) {
     c.quotaOpen = false;
     c.quotaReason = null;
     c.cooldownUntil = 0;
     c.consecutive429 = 0;
     c.consecutive5xx = 0;
   }
-  firecrawlCircuit.inFlight = 0;
-  firecrawlCircuit.maxObservedInFlight = 0;
-  firecrawlCircuit.completed = 0;
-  firecrawlCircuit.rescued = 0;
-  firecrawlCircuit.skipped = 0;
-  firecrawlCircuit.failed = 0;
-  firecrawlActive = 0;
-  firecrawlWaiters.length = 0;
   paidCircuit.consecutive402 = 0;
   parallelPaidActive = 0;
   parallelPaidMaxObservedInFlight = 0;
@@ -615,30 +517,7 @@ export function resetParallelMcpCircuit() {
   parallelDisabledKeys.clear();
   parallelCooldownUntil.clear();
   parallelPaidSearchCalls = 0;
-  firecrawlTaskCreditsUsed = 0;
   resetApiKeyPoolState('parallel');
-  resetApiKeyPoolState('firecrawl');
-}
-
-export function getFirecrawlCircuitState() {
-  const maxCredits = resolvedFirecrawlTaskCap();
-  return {
-    quotaOpen: firecrawlCircuit.quotaOpen,
-    quotaReason: firecrawlCircuit.quotaReason,
-    cooldownUntil: firecrawlCircuit.cooldownUntil,
-    inCooldown: Date.now() < firecrawlCircuit.cooldownUntil,
-    consecutive429: firecrawlCircuit.consecutive429,
-    consecutive5xx: firecrawlCircuit.consecutive5xx,
-    inFlight: firecrawlCircuit.inFlight,
-    maxObservedInFlight: firecrawlCircuit.maxObservedInFlight,
-    completed: firecrawlCircuit.completed,
-    rescued: firecrawlCircuit.rescued,
-    skipped: firecrawlCircuit.skipped,
-    failed: firecrawlCircuit.failed,
-    taskCreditsUsed: firecrawlTaskCreditsUsed,
-    maxTaskCredits: maxCredits,
-    taskBudgetOpen: firecrawlTaskCreditsUsed >= maxCredits,
-  };
 }
 
 export function getParallelPaidCircuitState() {
@@ -668,7 +547,6 @@ export function getParallelMcpCircuitState() {
     consecutive429: mcpCircuit.consecutive429,
     consecutive5xx: mcpCircuit.consecutive5xx,
     paid: getParallelPaidCircuitState(),
-    firecrawl: getFirecrawlCircuitState(),
   };
 }
 
@@ -1191,436 +1069,4 @@ export async function discoverParallelWeb(query, {
     results,
     instruction: 'Web discovery hits are leads only; verify bibliographic metadata via DOI/PMID lookup or read the primary page before citing factual claims.',
   });
-}
-
-async function scrapeUrlWithFirecrawl(url, {
-  apiKey = '',
-  signal,
-  request = fetch,
-  timeoutMs = 12000,
-  maxBytes = 768 * 1024,
-  defaultCooldownMs = 30000,
-} = {}) {
-  if (!isSafePublicUrl(url)) {
-    firecrawlCircuit.skipped += 1;
-    return { ok: false, status: 'firecrawl_unsafe_url', item: null };
-  }
-  if (isPdfLikeUrl(url)) {
-    firecrawlCircuit.skipped += 1;
-    return { ok: false, status: 'firecrawl_pdf_skipped', item: null };
-  }
-  if (firecrawlTaskCreditsUsed >= resolvedFirecrawlTaskCap()) {
-    firecrawlCircuit.skipped += 1;
-    return { ok: false, status: 'firecrawl_task_budget_reached', item: null };
-  }
-  if (firecrawlCircuit.quotaOpen) {
-    firecrawlCircuit.skipped += 1;
-    return { ok: false, status: 'firecrawl_quota_open', reason: firecrawlCircuit.quotaReason, item: null };
-  }
-  const now = Date.now();
-  if (now < firecrawlCircuit.cooldownUntil) {
-    firecrawlCircuit.skipped += 1;
-    return { ok: false, status: 'firecrawl_cooldown', retry_after_ms: firecrawlCircuit.cooldownUntil - now, item: null };
-  }
-  const rawPool = resolveFirecrawlApiKey(apiKey);
-  if (!rawPool) {
-    return { ok: false, status: 'firecrawl_missing_key', item: null };
-  }
-
-  try {
-    return await withFirecrawlPermit(async () => {
-      if (firecrawlCircuit.quotaOpen) {
-        firecrawlCircuit.skipped += 1;
-        return { ok: false, status: 'firecrawl_quota_open', reason: firecrawlCircuit.quotaReason, item: null };
-      }
-      const permitNow = Date.now();
-      if (permitNow < firecrawlCircuit.cooldownUntil) {
-        firecrawlCircuit.skipped += 1;
-        return { ok: false, status: 'firecrawl_cooldown', retry_after_ms: firecrawlCircuit.cooldownUntil - permitNow, item: null };
-      }
-      const keyPick = selectPooledApiKey('firecrawl', rawPool);
-      if (!keyPick.key) {
-        if (keyPick.allDisabled) {
-          firecrawlCircuit.quotaOpen = true;
-          firecrawlCircuit.quotaReason = 'all_keys_disabled';
-          firecrawlCircuit.skipped += 1;
-          return { ok: false, status: 'firecrawl_quota_open', item: null };
-        }
-        firecrawlCircuit.skipped += 1;
-        return { ok: false, status: 'firecrawl_cooldown', retry_after_ms: keyPick.minWaitMs || defaultCooldownMs, item: null };
-      }
-
-      const target = new URL(FIRECRAWL_SCRAPE_ENDPOINT);
-      if (target.origin !== FIRECRAWL_API_ORIGIN || target.username || target.password) {
-        throw new Error('Unexpected Firecrawl API origin');
-      }
-
-      if (firecrawlTaskCreditsUsed >= resolvedFirecrawlTaskCap()) {
-        firecrawlCircuit.skipped += 1;
-        return { ok: false, status: 'firecrawl_task_budget_reached', item: null };
-      }
-      const paid = await reservePaidSearch({ tool: 'firecrawl_scrape', countsAsSearch: false });
-      if (!paid.allowed) {
-        firecrawlCircuit.skipped += 1;
-        return { ok: false, status: paidSearchDenial(paid).status, reason_code: paid.reason_code, item: null };
-      }
-      firecrawlTaskCreditsUsed += 1;
-      try {
-      let response;
-      let callSignal = signal;
-      try {
-        response = await withOutboundHttpPermit(() => {
-          callSignal = AbortSignal.any([
-            ...(signal ? [signal] : []),
-            AbortSignal.timeout(Math.max(500, Math.min(20000, timeoutMs))),
-          ]);
-          return request(target.href, {
-            method: 'POST',
-            redirect: 'error',
-            signal: callSignal,
-            headers: {
-              'content-type': 'application/json',
-              accept: 'application/json',
-              'user-agent': USER_AGENT,
-              authorization: `Bearer ${keyPick.key}`,
-            },
-            body: JSON.stringify({
-              url,
-              formats: ['markdown'],
-              onlyMainContent: true,
-              parsers: [],
-            }),
-          });
-        }, { maxConcurrent: 12, signal });
-      } catch {
-        firecrawlCircuit.failed += 1;
-        return {
-          ok: false,
-          status: signal?.aborted || callSignal?.aborted ? 'firecrawl_timeout' : 'firecrawl_network_error',
-          item: null,
-        };
-      }
-
-      if (!response.ok) {
-        let errText = '';
-        try {
-          const errBytes = await readPublicBytes(response, 16 * 1024);
-          errText = errBytes ? errBytes.toString('utf8') : '';
-        } catch {
-          await response.body?.cancel?.().catch(() => {});
-        }
-        firecrawlCircuit.failed += 1;
-        if (response.status === 401 || response.status === 402 || response.status === 403 || isQuotaExhaustedSignal(response.status, errText)) {
-          markPooledKeyCooldown('firecrawl', keyPick.key, 0, { openCircuit: true });
-          const remaining = selectPooledApiKey('firecrawl', rawPool);
-          if (!remaining.key && remaining.allDisabled) {
-            firecrawlCircuit.quotaOpen = true;
-            firecrawlCircuit.quotaReason = `http_${response.status}`;
-          }
-          return { ok: false, status: 'firecrawl_quota_open', http_status: response.status, item: null };
-        }
-        if (response.status === 429) {
-          firecrawlCircuit.consecutive429 += 1;
-          const baseCooldownMs = parseRetryAfterMs(response.headers, defaultCooldownMs);
-          const cooldownMs = Math.min(120000, baseCooldownMs * Math.min(3, firecrawlCircuit.consecutive429));
-          markPooledKeyCooldown('firecrawl', keyPick.key, cooldownMs);
-          const nextPick = selectPooledApiKey('firecrawl', rawPool);
-          if (!nextPick.key) {
-            firecrawlCircuit.cooldownUntil = Math.max(firecrawlCircuit.cooldownUntil, Date.now() + cooldownMs);
-          }
-          return { ok: false, status: 'firecrawl_http_429', http_status: 429, retry_after_ms: cooldownMs, item: null };
-        }
-        if (response.status >= 500) {
-          firecrawlCircuit.consecutive5xx += 1;
-          const cooldownMs = firecrawlCircuit.consecutive5xx >= 2 ? 15000 : 5000;
-          firecrawlCircuit.cooldownUntil = Math.max(firecrawlCircuit.cooldownUntil, Date.now() + cooldownMs);
-        }
-        return { ok: false, status: `firecrawl_http_${response.status}`, http_status: response.status, item: null };
-      }
-
-      const bytes = await readPublicBytes(response, maxBytes);
-      if (!bytes) {
-        firecrawlCircuit.failed += 1;
-        return { ok: false, status: 'firecrawl_response_too_large', item: null };
-      }
-      let payload = null;
-      try {
-        payload = JSON.parse(bytes.toString('utf8'));
-      } catch {
-        firecrawlCircuit.failed += 1;
-        return { ok: false, status: 'firecrawl_invalid_json', item: null };
-      }
-      firecrawlCircuit.consecutive429 = 0;
-      firecrawlCircuit.consecutive5xx = 0;
-      firecrawlCircuit.completed += 1;
-
-      const data = payload?.data && typeof payload.data === 'object' ? payload.data : payload;
-      const md = typeof data?.markdown === 'string' ? data.markdown.trim().slice(0, 36000) : '';
-      if (!md || isStubOrEmptyExtractText(md)) {
-        firecrawlCircuit.failed += 1;
-        return { ok: false, status: 'firecrawl_empty', item: null };
-      }
-      const meta = data?.metadata && typeof data.metadata === 'object' ? data.metadata : {};
-      const rawFinal = typeof meta.sourceURL === 'string' && isSafePublicUrl(meta.sourceURL) ? meta.sourceURL.trim() : url;
-      const finalParsed = new URL(rawFinal);
-      finalParsed.hash = '';
-      const titleStr = typeof meta.title === 'string' && meta.title.trim() ? meta.title.trim().slice(0, 500) : null;
-      const pubDate = typeof meta.publishedTime === 'string'
-        ? meta.publishedTime.slice(0, 40)
-        : (typeof meta.published_time === 'string' ? meta.published_time.slice(0, 40) : null);
-      firecrawlCircuit.rescued += 1;
-      return {
-        ok: true,
-        status: 'completed',
-        item: {
-          url: finalParsed.href,
-          original_url: url,
-          title: titleStr,
-          publish_date: pubDate,
-          text: md,
-          excerpts: [md.slice(0, 4000)],
-          has_full_content: md.length >= 2500,
-          excerpts_only: false,
-          transport: 'firecrawl_scrape',
-          identifiers: extractPrioritizedIdentifiers(finalParsed.href, titleStr ?? '', md),
-        },
-      };
-      } finally {
-        await settlePaidSearch(paid.reservation, { amount: null, state: 'charge_unknown_no_service_receipt' });
-      }
-    }, signal);
-  } catch {
-    firecrawlCircuit.skipped += 1;
-    return { ok: false, status: 'firecrawl_aborted', item: null };
-  }
-}
-
-export async function rescueUrlsWithFirecrawl(urls, {
-  apiKey = undefined,
-  signal,
-  request = fetch,
-  timeoutMs = 12000,
-  maxBytes = 768 * 1024,
-  maxUrls = 4,
-} = {}) {
-  const resolvedFirecrawlKey = resolveFirecrawlApiKey(apiKey);
-  if (!resolvedFirecrawlKey || signal?.aborted) {
-    return { status: resolvedFirecrawlKey ? 'firecrawl_aborted' : 'firecrawl_missing_key', results: [], rescued: 0 };
-  }
-  const list = Array.isArray(urls) ? urls : [urls];
-  const candidates = [];
-  for (const raw of list) {
-    if (!isSafePublicUrl(raw) || isPdfLikeUrl(raw)) continue;
-    const parsed = new URL(raw.trim());
-    parsed.hash = '';
-    if (!candidates.includes(parsed.href)) candidates.push(parsed.href);
-    if (candidates.length >= Math.min(4, Math.max(1, Number(maxUrls) || 4))) break;
-  }
-  if (!candidates.length) return { status: 'firecrawl_no_html_candidates', results: [], rescued: 0 };
-  const results = [];
-  for (const u of candidates) {
-    if (signal?.aborted) break;
-    const outcome = await scrapeUrlWithFirecrawl(u, {
-      apiKey: resolvedFirecrawlKey,
-      signal,
-      request,
-      timeoutMs,
-      maxBytes,
-    });
-    if (outcome?.ok && outcome.item) results.push(outcome.item);
-  }
-  return scrubParallelPayload({
-    status: results.length ? 'completed' : 'empty',
-    transport: 'firecrawl_scrape',
-    rescued: results.length,
-    results,
-  }, [resolvedFirecrawlKey]);
-}
-
-export async function fetchParallelPage(urls, {
-  objective,
-  fullContent = false,
-  apiKey = undefined,
-  firecrawlApiKey = undefined,
-  enableFirecrawl = undefined,
-  firecrawlTimeoutMs = 12000,
-  allowPaid = true,
-  fallbackToMcp = true,
-  signal,
-  request = fetch,
-  timeoutMs = 10000,
-  maxBytes = 768 * 1024,
-  defaultCooldownMs = 35000,
-} = {}) {
-  const list = Array.isArray(urls) ? urls : [urls];
-  if (!list.length || list.length > 10) {
-    throw new Error('Provide 1 to 10 public HTTP(S) URLs for Parallel page extraction');
-  }
-  const safeUrls = [];
-  for (const raw of list) {
-    if (!isSafePublicUrl(raw)) {
-      throw new Error('Refusing unsafe or non-public URL in fetchParallelPage');
-    }
-    const parsed = new URL(raw.trim());
-    parsed.hash = '';
-    if (!safeUrls.includes(parsed.href)) safeUrls.push(parsed.href);
-  }
-
-  const resolvedKey = allowPaid ? resolveParallelApiKey(apiKey) : '';
-  const resolvedFirecrawlKey = resolveFirecrawlApiKey(firecrawlApiKey);
-  const paidEligible = Boolean(resolvedKey && !paidCircuit.quotaOpen && Date.now() >= paidCircuit.cooldownUntil);
-  let transportUsed = 'parallel_mcp';
-  let callResult = null;
-  let failureResponse = null;
-
-  if (paidEligible) {
-    const paid = await reservePaidSearch({ tool: 'parallel_extract', countsAsSearch: false });
-    if (!paid.allowed) {
-      if (!fallbackToMcp) {
-        transportUsed = 'parallel_paid';
-        failureResponse = { ...paidSearchDenial(paid), transport: 'parallel_paid', results: [] };
-      }
-    } else {
-    try {
-    const extractBody = {
-      urls: safeUrls,
-      excerpts: true,
-      full_content: Boolean(fullContent),
-      ...(typeof objective === 'string' && objective.trim()
-        ? { objective: objective.trim().slice(0, 200) }
-        : {}),
-    };
-    callResult = await callParallelPaidRest(PARALLEL_EXTRACT_ENDPOINT, extractBody, {
-      apiKey: resolvedKey,
-      extraHeaders: { 'parallel-beta': PARALLEL_BETA_HEADER },
-      signal,
-      request,
-      timeoutMs: Math.min(10000, Math.max(1000, timeoutMs)),
-      maxBytes,
-      defaultCooldownMs: 25000,
-    });
-    if (callResult.ok) {
-      transportUsed = 'parallel_paid';
-    } else if (!fallbackToMcp) {
-      transportUsed = 'parallel_paid';
-      failureResponse = {
-        status: callResult.status,
-        transport: 'parallel_paid',
-        results: [],
-        ...(callResult.http_status ? { http_status: callResult.http_status } : {}),
-        ...(callResult.retry_after_ms ? { retry_after_ms: callResult.retry_after_ms } : {}),
-      };
-    }
-    } finally {
-      await settlePaidSearch(paid.reservation, { amount: null, state: 'charge_unknown_no_service_receipt' });
-    }
-    }
-  } else if (!fallbackToMcp) {
-    const status = !resolvedKey
-      ? 'parallel_paid_missing_key'
-      : (paidCircuit.quotaOpen ? 'parallel_paid_quota_open' : 'parallel_paid_cooldown');
-    transportUsed = 'parallel_paid';
-    failureResponse = {
-      status,
-      transport: 'parallel_paid',
-      results: [],
-      ...(Date.now() < paidCircuit.cooldownUntil ? { retry_after_ms: paidCircuit.cooldownUntil - Date.now() } : {}),
-    };
-  }
-
-  if (!failureResponse && (!callResult || !callResult.ok)) {
-    transportUsed = 'parallel_mcp';
-    const args = {
-      urls: safeUrls,
-      full_content: Boolean(fullContent),
-      ...(typeof objective === 'string' && objective.trim()
-        ? { objective: objective.trim().slice(0, 200) }
-        : {}),
-    };
-    callResult = await callParallelMcpTool(
-      'web_fetch',
-      args,
-      { signal, request, timeoutMs, maxBytes, defaultCooldownMs },
-    );
-    if (!callResult.ok) {
-      failureResponse = {
-        status: callResult.status,
-        transport: transportUsed,
-        results: [],
-        ...(callResult.retry_after_ms ? { retry_after_ms: callResult.retry_after_ms } : {}),
-      };
-    }
-  }
-
-  const rawResults = callResult?.ok && Array.isArray(callResult.payload?.results) ? callResult.payload.results : [];
-  const results = [];
-  const substantiveUrlSet = new Set();
-  for (const item of rawResults) {
-    if (!item || typeof item !== 'object' || !isSafePublicUrl(item.url)) continue;
-    const u = new URL(item.url.trim());
-    u.hash = '';
-    const excerpts = (Array.isArray(item.excerpts) ? item.excerpts : [])
-      .filter(s => typeof s === 'string' && s.trim())
-      .map(s => s.trim().slice(0, 8000));
-    const fullMd = typeof item.full_content === 'string' && item.full_content.trim()
-      ? item.full_content.trim().slice(0, 36000)
-      : null;
-    const hasFullContent = Boolean(fullMd && fullMd.length >= 2500);
-    const excerptsOnly = !fullMd;
-    const text = fullMd ?? excerpts.join('\n\n').slice(0, 16000);
-    const titleStr = typeof item.title === 'string' && item.title.trim() ? item.title.trim().slice(0, 500) : null;
-    if (!isStubOrEmptyExtractText(text)) {
-      substantiveUrlSet.add(u.href);
-      substantiveUrlSet.add(u.href.replace(/\/$/, ''));
-    }
-    results.push({
-      url: u.href,
-      title: titleStr,
-      publish_date: typeof item.publish_date === 'string' ? item.publish_date.slice(0, 40) : null,
-      text,
-      excerpts,
-      has_full_content: hasFullContent,
-      excerpts_only: excerptsOnly,
-      transport: transportUsed,
-      identifiers: extractPrioritizedIdentifiers(u.href, titleStr ?? '', text),
-    });
-  }
-
-  let firecrawlRescued = 0;
-  const shouldRunFirecrawl = enableFirecrawl === true
-    || (enableFirecrawl === undefined && firecrawlApiKey !== undefined && String(firecrawlApiKey).trim().length > 0);
-  const failedUrls = safeUrls.filter(u => !substantiveUrlSet.has(u) && !substantiveUrlSet.has(u.replace(/\/$/, '')) && !isPdfLikeUrl(u)).slice(0, 4);
-  if (shouldRunFirecrawl && failedUrls.length > 0 && resolvedFirecrawlKey && !signal?.aborted) {
-    const settled = await Promise.allSettled(
-      failedUrls.map(u => scrapeUrlWithFirecrawl(u, {
-        apiKey: resolvedFirecrawlKey,
-        signal,
-        request,
-        timeoutMs: firecrawlTimeoutMs,
-        maxBytes,
-      })),
-    );
-    for (const outcome of settled) {
-      if (outcome.status === 'fulfilled' && outcome.value?.ok && outcome.value.item) {
-        const rescued = outcome.value.item;
-        const origNorm = rescued.original_url.replace(/\/$/, '');
-        const existingIdx = results.findIndex(r => r.url === rescued.original_url || r.url.replace(/\/$/, '') === origNorm);
-        if (existingIdx >= 0) results.splice(existingIdx, 1, rescued);
-        else results.push(rescued);
-        firecrawlRescued += 1;
-      }
-    }
-  }
-
-  if (failureResponse && firecrawlRescued === 0) {
-    return failureResponse;
-  }
-
-  return scrubParallelPayload({
-    status: results.length ? 'completed' : 'empty',
-    transport: failureResponse && firecrawlRescued > 0 ? 'firecrawl_scrape' : transportUsed,
-    extract_id: callResult?.ok && typeof callResult.payload?.extract_id === 'string' ? callResult.payload.extract_id.slice(0, 120) : null,
-    results,
-    ...(firecrawlRescued > 0 ? { firecrawl_rescued: firecrawlRescued } : {}),
-  }, [resolvedKey, resolvedFirecrawlKey]);
 }

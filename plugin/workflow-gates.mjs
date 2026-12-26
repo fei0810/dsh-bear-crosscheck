@@ -157,10 +157,16 @@ export function deliveryGate(tool, result = {}) {
     issues.push('tool_result_not_ok');
     action = 'block_adoption';
   }
-  if (tool === 'search') {
+  if (tool === 'search' && result.ok !== false) {
     const status = result.retrieval_assessment?.status;
-    if (['partial', 'insufficient', 'failed'].includes(status)) {
-      issues.push(`retrieval_${status}`);
+    const missing = Array.isArray(result.retrieval_assessment?.sufficiency?.missing)
+      ? result.retrieval_assessment.sufficiency.missing
+      : [];
+    const citableHits = Number.isInteger(result.citable_hits)
+      ? result.citable_hits
+      : (Array.isArray(result.results) ? result.results.filter(h => h?.citable !== false).length : null);
+    if (citableHits === 0 || missing.length > 0 || ['insufficient', 'failed'].includes(status)) {
+      issues.push(`retrieval_${status || (citableHits === 0 ? 'empty' : 'partial')}`);
       action = 'report_partial';
     }
   }

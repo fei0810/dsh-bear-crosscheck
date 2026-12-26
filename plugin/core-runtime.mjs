@@ -4,18 +4,25 @@
  * 严格零 @deepseek-ai/* 依赖，可在纯 Node 24+ 环境下直接运行。
  */
 import { createHash } from 'node:crypto';
-import { homedir } from 'node:os';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createPaidRuntime } from '../src/search/paid-budget.mjs';
 import { createPaperSession } from '../src/search/session-papers.mjs';
 import {
+  PAID_PROVIDERS,
   resolveRetrievalPlan,
   retrievalAllowSet,
   withDefaults,
 } from './config.mjs';
 import { createReviewLedger, userSuppliedDraft } from './draft-review.mjs';
-import { auditManuscriptCitations, stripArxivVersion, surnameTokens, titleOverlap } from './manuscript-audit.mjs';
-import { PAID_PROVIDERS } from './config.mjs';
+import {
+  auditManuscriptCitations,
+  parseManuscriptCitations,
+  stripArxivVersion,
+  surnameTokens,
+  titleOverlap,
+} from './manuscript-audit.mjs';
 import { createOpenAccessReader } from './open-access-reader.mjs';
 import { createLocalLibrary } from './local-library.mjs';
 import { coversPrimaryAnalysisSamples, hasSampleCounts, primaryQueryTerms } from './passage-link.mjs';
@@ -37,27 +44,36 @@ const loadFederatedSearch = lazy(() => import('../src/search/federated-search.mj
 
 const deferredLocalCorpus = {
   read: async () => ({
-    ok: false,
-    status: 'not_indexed',
-    source: null,
-    passages: [],
-    anchors: [],
-    candidates: [],
-    next: null,
+    ok: false, status: 'not_indexed', source: null, passages: [], anchors: [], candidates: [], next: null,
     cache: { hit: false, source_verified_by: null, parser: null, artifact_sha256: null },
     degradations: [{
-      capability: 'local_corpus',
-      reason_code: 'local_corpus_deferred',
-      impact: 'Local project corpus reading is deferred in this release; pass a DOI or open-access URL',
-      retryable: false,
+      capability: 'local_corpus', reason_code: 'local_corpus_deferred',
+      impact: 'Local project corpus reading is deferred in this release; pass a DOI or open-access URL', retryable: false,
     }],
     evidence_cards: [],
   }),
 };
 
+let testProcessStateDir = null;
+function isTestProcess() {
+  return Boolean(process.env.NODE_TEST_CONTEXT)
+    || process.execArgv.includes('--test')
+    || process.argv.some(a => /[\\/]tests[\\/]test-/.test(String(a)));
+}
+
 export function resolveStateRoot(config, explicitStateDir) {
   const candidate = explicitStateDir?.trim() || config?.storage?.state_dir?.trim();
-  return candidate || join(homedir(), '.bear-crosscheck', 'state');
+  if (candidate) return candidate;
+  if (isTestProcess()) {
+    if (!testProcessStateDir) {
+      testProcessStateDir = mkdtempSync(join(tmpdir(), `bear-crosscheck-test-${process.pid}-`));
+      process.once('exit', () => {
+        try { rmSync(testProcessStateDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      });
+    }
+    return testProcessStateDir;
+  }
+  return join(homedir(), '.bear-crosscheck', 'state');
 }
 
 export function createCrossCheckRuntime({
@@ -307,87 +323,73 @@ export function createCrossCheckRuntime({
       if (autoTurnLedger.size > 128) autoTurnLedger.delete(autoTurnLedger.keys().next().value);
     };
 
+    const buildSessionCtx = async (autoBohrRem, suggestAdv = false) => ({
+      effective_tier: liveConfig.retrieval.tier,
+      known_citable_dois: typeof paperSession?.size === 'function' ? paperSession.size() : 0,
+      auto_bohr_remaining_in_turn: autoBohrRem,
+      ...(suggestAdv ? { suggest_advanced: true } : {}),
+      paid_budget: await getPaidBudget(liveConfig, ownerId).readStatus(),
+      local_library: localLibrary.stats(),
+      review_limits: { max_sentences: 8, max_draft_chars: 4200, max_batch_citations: 25 },
+    });
     const hadBohr = plan.providers.includes('bohr_paid');
+    const bohrPolicy = plan.searchOptions?.bohr?.policy ?? 'gap_or_deep';
+    const allowBohrInPlan = !openOnly && (bohrPolicy === 'primary' || explicitAdvanced || args?.depth === 'deep');
     let reservedAutoTurn = false;
     if (openOnly && args?.scope !== 'local') {
       const openProviders = plan.providers.filter(p => !PAID_PROVIDERS.includes(p));
       if (!openProviders.length) {
         return attachWorkflowResult('search', {
-          ok: true,
-          status: 'empty',
-          transport_status: 'empty',
-          query: String(args?.query ?? ''),
-          total_hits: 0,
-          citable_hits: 0,
-          results: [],
-          providers_queried: [],
-          evidence_set: { id: 'open_disabled', sha256: '', count: 0 },
-          diagnostics: [],
-          degradations: plan.degradations ?? [],
+          ok: true, status: 'empty', transport_status: 'empty', query: String(args?.query ?? ''),
+          total_hits: 0, citable_hits: 0, results: [], providers_queried: [],
+          evidence_set: { id: 'open_disabled', sha256: '', count: 0 }, diagnostics: [], degradations: plan.degradations ?? [],
         }, workflowPlan, ownerId, { args, startedAt: workflowStartedAt });
       }
       plan = {
-        ...plan,
-        tier: plan.tier === 'paid' ? 'standard' : plan.tier,
-        providers: openProviders,
-        searchOptions: {
-          ...plan.searchOptions,
-          bohrApiKey: '',
-          exaApiKey: '',
-          parallelApiKey: '',
-          bohr: { ...plan.searchOptions.bohr, policy: 'gap_or_deep' },
-        },
+        ...plan, tier: plan.tier === 'paid' ? 'standard' : plan.tier, providers: openProviders,
+        searchOptions: { ...plan.searchOptions, bohrApiKey: '', exaApiKey: '', parallelApiKey: '', bohr: { ...plan.searchOptions.bohr, policy: 'gap_or_deep' } },
+      };
+    } else if (hadBohr && !allowBohrInPlan) {
+      const remaining = plan.providers.filter(p => p !== 'bohr_paid');
+      if (!remaining.length) {
+        return attachWorkflowResult('search', {
+          ok: true, status: 'empty', transport_status: 'empty', query: String(args?.query ?? ''),
+          effective_mode: args?.mode ?? 'auto', scope: args?.scope ?? (localLibrary.isConfigured() ? 'hybrid' : 'external'),
+          local_hits: [], total_hits: 0, citable_hits: 0, results: [], providers_queried: [],
+          evidence_set: { id: 'bohr_opt_in_required', sha256: '', count: 0 }, diagnostics: [],
+          degradations: [{
+            capability: 'retrieval.bohr_paid', reason_code: 'bohr_opt_in_required',
+            impact: 'Pass use_advanced=true, depth="deep", or evidence_gap to invoke Bohrium search under gap_or_deep policy', retryable: false,
+          }],
+          session_context: await buildSessionCtx(isSlotUsed() ? 0 : 1, true),
+        }, workflowPlan, ownerId, { args, startedAt: workflowStartedAt });
+      }
+      plan = {
+        ...plan, providers: remaining,
+        searchOptions: { ...plan.searchOptions, bohrApiKey: '', bohr: { ...plan.searchOptions.bohr, policy: 'gap_or_deep' } },
       };
     } else if (!explicitAdvanced && (isSlotUsed() || inFlightAutoBohrTurns.has(turnKey)) && hadBohr) {
       const remaining = plan.providers.filter(p => p !== 'bohr_paid');
       if (!remaining.length) {
-        const budgetStatus = await getPaidBudget(liveConfig, ownerId).readStatus();
         return attachWorkflowResult('search', {
-          ok: true,
-          status: 'empty',
-          transport_status: 'empty',
-          query: String(args?.query ?? ''),
-          effective_mode: args?.mode ?? 'auto',
-          scope: args?.scope ?? (localLibrary.isConfigured() ? 'hybrid' : 'external'),
-          local_hits: [],
-          total_hits: 0,
-          citable_hits: 0,
-          results: [],
-          providers_queried: [],
+          ok: true, status: 'empty', transport_status: 'empty', query: String(args?.query ?? ''),
+          effective_mode: args?.mode ?? 'auto', scope: args?.scope ?? (localLibrary.isConfigured() ? 'hybrid' : 'external'),
+          local_hits: [], total_hits: 0, citable_hits: 0, results: [], providers_queried: [],
           evidence_set: { id: 'turn_limit', sha256: '', count: 0 },
           diagnostics: [{
-            provider: 'bohr_paid',
-            status: 'bohr_turn_limit_reached',
-            reason_code: 'bohr_turn_limit_reached',
-            query: String(args?.query ?? ''),
-            hit_count: 0,
-            relevant_count: 0,
-            successful: false,
+            provider: 'bohr_paid', status: 'bohr_turn_limit_reached', reason_code: 'bohr_turn_limit_reached',
+            query: String(args?.query ?? ''), hit_count: 0, relevant_count: 0, successful: false,
           }],
           degradations: [{
-            capability: 'retrieval.bohr_paid',
-            reason_code: 'bohr_turn_limit_reached',
-            impact: 'Automatic Bohrium search limit (1 per turn) already reached; pass use_advanced=true or continue in the next turn',
-            retryable: false,
+            capability: 'retrieval.bohr_paid', reason_code: 'bohr_turn_limit_reached',
+            impact: 'Automatic Bohrium search limit (1 per turn) already reached; pass use_advanced=true or continue in the next turn', retryable: false,
           }],
-          session_context: {
-            effective_tier: liveConfig.retrieval.tier,
-            known_citable_dois: typeof paperSession?.size === 'function' ? paperSession.size() : 0,
-            auto_bohr_remaining_in_turn: 0,
-            paid_budget: budgetStatus,
-            local_library: localLibrary.stats(),
-            review_limits: { max_sentences: 8, max_draft_chars: 4200, max_batch_citations: 25 },
-          },
+          session_context: await buildSessionCtx(0, false),
         }, workflowPlan, ownerId, { args, startedAt: workflowStartedAt });
       }
       plan = {
-        ...plan,
-        providers: remaining,
-        searchOptions: {
-          ...plan.searchOptions,
-          bohrApiKey: '',
-          bohr: { ...plan.searchOptions.bohr, policy: 'gap_or_deep' },
-        },
+        ...plan, providers: remaining,
+        searchOptions: { ...plan.searchOptions, bohrApiKey: '', bohr: { ...plan.searchOptions.bohr, policy: 'gap_or_deep' } },
       };
     } else if (plan.providers.includes('bohr_paid')) {
       if (explicitAdvanced || plan.searchOptions?.bohr?.policy === 'primary') {
@@ -403,35 +405,20 @@ export function createCrossCheckRuntime({
     let res;
     try {
       res = await runSearch({
-        args: effectiveArgs,
-        plan,
-        federatedSearch: searchFn,
+        args: effectiveArgs, plan, federatedSearch: searchFn,
         localSearch: useLocal ? opts => localLibrary.search(opts) : undefined,
-        stateRoot,
-        signal,
-        paperSession,
-        routing,
-        callId: rawCallId,
-        ownerId,
-        paidRuntime: getPaidBudget(liveConfig, ownerId).fork(),
-        skipPersist: Boolean(openOnly),
+        stateRoot, signal, paperSession, routing, callId: rawCallId, ownerId,
+        paidRuntime: getPaidBudget(liveConfig, ownerId).fork(), skipPersist: Boolean(openOnly),
       });
     } finally {
       if (reservedAutoTurn) inFlightAutoBohrTurns.delete(turnKey);
     }
     if (!openOnly && res?.providers_queried?.includes('bohr_paid')) markSlotUsed();
     rememberSessionHits(ownerId, res?.results);
-    const budgetStatus = await getPaidBudget(liveConfig, ownerId).readStatus();
+    const suggestAdvanced = !openOnly && !res?.providers_queried?.includes('bohr_paid') && (res?.citable_hits ?? 0) < 2;
     const output = {
       ...res,
-      session_context: {
-        effective_tier: liveConfig.retrieval.tier,
-        known_citable_dois: typeof paperSession?.size === 'function' ? paperSession.size() : 0,
-        auto_bohr_remaining_in_turn: isSlotUsed() ? 0 : (hadBohr ? 1 : 0),
-        paid_budget: budgetStatus,
-        local_library: localLibrary.stats(),
-        review_limits: { max_sentences: 8, max_draft_chars: 4200, max_batch_citations: 25 },
-      },
+      session_context: await buildSessionCtx(isSlotUsed() ? 0 : (hadBohr ? 1 : 0), suggestAdvanced),
     };
     return attachWorkflowResult('search', output, workflowPlan, ownerId, { args, startedAt: workflowStartedAt });
   }
@@ -463,36 +450,14 @@ export function createCrossCheckRuntime({
         qualifier_query: [args?.qualifier_query, 'targeted reread for the exact source passage and limiting condition']
           .filter(Boolean).join(' '),
       };
-      const targeted = await runRead({
-        args: targetedArgs,
-        corpus: activeCorpus,
-        external: externalReader,
-        signal,
-      }).catch(error => ({
-        ok: false,
-        status: 'unavailable',
-        source: null,
-        passages: [],
-        anchors: [],
-        candidates: [],
-        next: null,
-        cache: { hit: false },
-        degradations: [{
-          capability: 'targeted_reread',
-          reason_code: 'targeted_reread_failed',
-          impact: String(error?.message || 'targeted reread failed').slice(0, 240),
-          retryable: true,
-        }],
+      const targeted = await runRead({ args: targetedArgs, corpus: activeCorpus, external: externalReader, signal }).catch(error => ({
+        ok: false, status: 'unavailable', source: null, passages: [], anchors: [], candidates: [], next: null, cache: { hit: false },
+        degradations: [{ capability: 'targeted_reread', reason_code: 'targeted_reread_failed', impact: String(error?.message || 'targeted reread failed').slice(0, 240), retryable: true }],
         evidence_cards: [],
       }));
       const initialCards = Array.isArray(raw?.evidence_cards) ? raw.evidence_cards : [];
       const targetedCards = Array.isArray(targeted?.evidence_cards) ? targeted.evidence_cards : [];
-      const cardKey = card => card?.evidence_key || card?.evidence_id || JSON.stringify([
-        card?.open_url,
-        card?.char_start,
-        card?.char_end,
-        card?.quote,
-      ]);
+      const cardKey = card => card?.evidence_key || card?.evidence_id || JSON.stringify([card?.open_url, card?.char_start, card?.char_end, card?.quote]);
       const seen = new Set(initialCards.map(cardKey));
       const mergedCards = [...initialCards, ...targetedCards.filter(card => {
         const key = cardKey(card);
@@ -529,9 +494,9 @@ export function createCrossCheckRuntime({
     const otherSampleSections = [...new Set(anySampleCards.filter(c => !primarySampleCards.includes(c)).map(c => c?.section).filter(Boolean))];
     const sectionsCovered = [...new Set(cards.map(c => c?.section).filter(Boolean))];
     const hint = primarySampleCards.length === 0 && otherSampleSections.length > 0
-      ? `Sample counts in the returned cards appear only in auxiliary/other sections (${otherSampleSections.join('; ')}), not in passages matching the primary queried analysis. Do not apply those numbers to the primary analysis; before reporting sample sizes, run one targeted bear_read on this same DOI/URL with query aimed at the primary Table/Results metric and qualifier_query aimed at Methods/group allocation.`
+      ? `Sample counts appear only in auxiliary sections (${otherSampleSections.join('; ')}). Do not apply those numbers to the primary analysis; run one targeted bear_read on this same DOI/URL for primary Table/Methods.`
       : (primarySampleCards.length === 0 && remembered.source?.read_scope === 'full_text'
-        ? 'No explicit sample/group counts (n) appeared in these passages. Before reporting sample sizes or group comparisons, run one targeted bear_read on this same DOI/URL with query aimed at the specific Table/Results metric and qualifier_query aimed at Methods/group allocation.'
+        ? 'No explicit sample counts (n) in these passages; before reporting sample sizes, run one targeted bear_read on this same DOI/URL for Table/Methods.'
         : null);
     const output = {
       ...remembered,
@@ -628,6 +593,7 @@ export function createCrossCheckRuntime({
 
       res = await search({
         query,
+        scope: 'external',
         depth: 'quick',
         limit: 5,
         use_advanced: false,
@@ -657,6 +623,7 @@ export function createCrossCheckRuntime({
       if (!hasRelPub && !alreadyPub && origSurnames.size > 0 && Number.isInteger(exactHit.year)) {
         const pubRes = await search({
           query: exactHit.title,
+          scope: 'external',
           depth: 'quick',
           limit: 5,
           exact_title: true,
@@ -720,12 +687,49 @@ export function createCrossCheckRuntime({
       });
     }
     if (args?.audit_mode === 'batch_citations') {
-      return auditManuscriptCitations({
-        draft: args.draft,
-        sourceFormat: args.source_format ?? 'auto',
-        signal,
-        lookupPaper: lookupPaper ?? ((entry, opts) => lookupCitationPaper(entry, { ownerId, callId, agent, signal: opts?.signal ?? signal })),
-      }).then(finish);
+      const runBatchAudit = async () => {
+        if (!lookupPaper && !injectedSearch && typeof args.draft === 'string' && args.draft.trim() && !signal?.aborted) {
+          try {
+            const livePlan = await resolveRetrievalPlan(currentConfig(), resolveCredential);
+            const openProviders = livePlan.providers.filter(p => !PAID_PROVIDERS.includes(p));
+            const mod = openProviders.length ? await loadFederatedSearch() : null;
+            if (typeof mod?.batchLookupCitationsFromProviders === 'function') {
+              const entries = parseManuscriptCitations(args.draft, args.source_format ?? 'auto');
+              const toPrefetch = entries.filter(e => {
+                if (!e || e.unresolvedCiteKey || e.unresolvedNoId) return false;
+                if (e.doi && (!/^10\.\d{4,9}\/\S+$/i.test(e.doi) || /^10\.0\d{3}\//.test(e.doi))) return false;
+                if (getCachedCitation(ownerId, e)?.hit) return false;
+                if ((sessionHitsByOwner.get(ownerId) ?? []).some(h => matchEntryToHit(e, h))) return false;
+                return Boolean(e.doi || e.arxiv || e.pmid);
+              });
+              if (toPrefetch.length) {
+                const batchRes = await mod.batchLookupCitationsFromProviders(toPrefetch, {
+                  allowedProviders: openProviders,
+                  openalexApiKey: livePlan.searchOptions?.openalexApiKey,
+                  ncbiApiKey: livePlan.searchOptions?.ncbiApiKey,
+                  contactEmail: livePlan.contactEmail,
+                  signal,
+                });
+                const byIndex = Array.isArray(batchRes?.byIndex) ? batchRes.byIndex : [];
+                for (let i = 0; i < toPrefetch.length; i++) {
+                  const rec = byIndex[i];
+                  if (rec?.hit || rec?.authoritativeMiss) {
+                    rememberCitationRecord(ownerId, toPrefetch[i], { hit: rec.hit ?? null, authoritativeMiss: Boolean(rec.authoritativeMiss) });
+                    if (rec.hit && rec.hit.citable !== false) rememberSessionHits(ownerId, [rec.hit]);
+                  }
+                }
+              }
+            }
+          } catch { /* Smoothly fall back to per-entry lookupCitationPaper. */ }
+        }
+        return auditManuscriptCitations({
+          draft: args.draft,
+          sourceFormat: args.source_format ?? 'auto',
+          signal,
+          lookupPaper: lookupPaper ?? ((entry, opts) => lookupCitationPaper(entry, { ownerId, callId, agent, signal: opts?.signal ?? signal })),
+        });
+      };
+      return runBatchAudit().then(finish);
     }
     return finish(reviews.finish(ownerId, args, sessionHitsByOwner.get(ownerId) ?? []));
   }
