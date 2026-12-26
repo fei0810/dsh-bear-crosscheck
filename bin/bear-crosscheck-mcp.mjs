@@ -100,6 +100,7 @@ if (args.includes('--help') || args.includes('-h')) {
     '  BEAR_LOCAL_ATTACHMENT_ROOTS Extra authorized attachment directories (e.g. Zotero storage)',
     '  BEAR_ZOTERO_BIB           Path to exported Zotero .bib file',
     '  BEAR_LOCAL_LIBRARY_MAX_FILES  Max local PDFs to index (default 200, range 1-2000)',
+    '  BEAR_WORKSPACE_ROOTS      Authorized roots for bear_review file_path / report_path (defaults to safe cwd)',
     '  BEAR_STATE_DIR            Custom state directory (default ~/.bear-crosscheck/state)',
     '',
   ].join('\n'));
@@ -123,7 +124,7 @@ if (args.includes('--print-config')) {
 }
 
 const { rawConfig, resolveCredential } = fromEnvConfig(process.env);
-const runtime = createCrossCheckRuntime({ rawConfig, resolveCredential });
+const runtime = createCrossCheckRuntime({ rawConfig, resolveCredential, allowCwdRoot: true });
 const server = createMcpServer({ runtime });
 
 for (const sig of ['SIGINT', 'SIGTERM']) {

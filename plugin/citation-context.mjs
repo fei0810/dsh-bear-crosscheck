@@ -8,7 +8,11 @@
  */
 import { evaluateSemanticClaimGates } from './workflow-gates.mjs';
 
-const cleanText = s => String(s ?? '').replace(/\s+/g, ' ').trim();
+const cleanText = s => String(s ?? '')
+  .replace(/<(?:h[1-6]|title|strong|b)\b[^>]*>\s*(background|objective|objectives|methods?|results?|findings?|conclusions?|interpretation|summary)\s*:?\s*<\/(?:h[1-6]|title|strong|b)>/giu, ' $1: ')
+  .replace(/<[^>]+>/g, ' ')
+  .replace(/\s+/g, ' ')
+  .trim();
 const REF_HEADING_RE = /^\s*(?:#{1,6}\s*|\*{1,2})?(?:references|bibliography|works cited|literature cited|参考文献|引用文献)(?:\*{1,2})?\s*[:：]?\s*$/imu;
 
 const DOMAIN_STOP_WORDS = new Set([
@@ -144,6 +148,17 @@ export function extractInTextCitationContexts(rawDraft, entries = []) {
   return byKey;
 }
 
+const STRUCTURED_CONCLUSION_RE = /\b(?:CONCLUSIONS?|INTERPRETATION|SUMMARY)\s*:\s*([\s\S]+)$/iu;
+const CLINICAL_NULL_CONCLUSION_RE = /\b(?:did not (?:have|result in|lead to|show|yield|confer|produce) (?:a )?(?:significantly )?(?:lower|higher|better|greater|improved|reduced|longer)|was not associated with (?:a )?(?:significantly )?(?:lower|higher|better|greater|reduced|improved)|there was (?:a )?lack of efficacy|no (?:significant )?(?:benefit|improvement|reduction|difference|advantage) (?:was|were) (?:observed|seen|found|noted))\b/iu;
+const POSITIVE_CLAIM_RE = /(?<!\b(?:not|no|never|neither|nor|without|failed to|fails to|unable to)\s+(?:statistically\s+)?)\b(?:significantly (?:improved|reduced|increased|decreased|lowered|enhanced|prolonged|shortened|outperformed)|(?:demonstrated|showed|achieved|confirmed|proved) (?:a )?(?:statistically )?significant (?:benefit|reduction|improvement|increase|decrease|survival advantage|efficacy)|effectively (?:reduced|improved|prevented))\b|(?<!(?:未|未能|未见|没有|无|并未|不能|无法)[^，。；,\n]{0,6})(?:显著(?:改善|降低|提高|提升|增加|减少|延长)|具有显著(?:疗效|获益))/iu;
+const POSITIVE_CONCLUSION_GUARD_RE = /\b(?:significantly (?:lower|higher|better|greater|improved|reduced|prolonged)|superior to|effective in reducing)\b|显著(?:改善|降低|提高|优于)/iu;
+
+function extractConclusionFocus(abstractText) {
+  const m = STRUCTURED_CONCLUSION_RE.exec(abstractText);
+  if (!m) return '';
+  return cleanText(m[1].replace(/\(\s*(?:Funded by|Trial registration|ClinicalTrials\.gov)[\s\S]*?\)\.?\s*$/iu, ''));
+}
+
 /**
  * 核对单条已核实文献（`hit`）与其在正文中的引述句（`contexts`）是否存在高置信度张冠李戴。
  * 返回 `null`（未检出高危冲突）或 `{ kind: 'polarity_conflict' | 'topic_disjoint', reason, sentence }`。
@@ -157,12 +172,24 @@ export function detectCitationClaimMismatch(entry, hit, contexts = []) {
   const paperAbstract = cleanText(hit.summary || '');
   const paperEvidenceText = [paperTitle, paperAbstract].filter(Boolean).join('. ');
   if (paperEvidenceText.length < 24) return null;
+  const conclusionSlice = paperAbstract.length >= 120 ? extractConclusionFocus(paperAbstract) : '';
 
   for (const { sentence } of soleContexts) {
-    // 1. Statistical Polarity Flip against Abstract/Title (reuses calibrated G3 gate with 0% FPR)
+    // 1. Statistical Polarity Flip against Abstract/Conclusions (reuses calibrated G3 gate + structured clinical conclusion slice)
     if (paperAbstract.length >= 60) {
-      const gateRes = evaluateSemanticClaimGates(sentence, [{ quote: paperAbstract }]);
-      if (gateRes.signals.some(s => s.signal === 'g3_polarity_divergence')) {
+      const gateFull = evaluateSemanticClaimGates(sentence, [{ quote: paperAbstract }]);
+      const gateConc = conclusionSlice.length >= 40
+        ? evaluateSemanticClaimGates(sentence, [{ quote: conclusionSlice }])
+        : { signals: [] };
+      const clinicalConcNullFlip = conclusionSlice.length >= 40
+        && CLINICAL_NULL_CONCLUSION_RE.test(conclusionSlice)
+        && !POSITIVE_CONCLUSION_GUARD_RE.test(conclusionSlice)
+        && POSITIVE_CLAIM_RE.test(sentence);
+      if (
+        gateFull.signals.some(s => s.signal === 'g3_polarity_divergence')
+        || gateConc.signals.some(s => s.signal === 'g3_polarity_divergence')
+        || clinicalConcNullFlip
+      ) {
         return {
           kind: 'polarity_conflict',
           sentence: sentence.slice(0, 140),

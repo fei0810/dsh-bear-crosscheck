@@ -23,6 +23,7 @@
 | `retrieval.local_library.zotero_bib` | `null` | Zotero 导出的 `.bib` 文件路径（解析元数据、DOI 与受控目录内的 PDF 附件） |
 | `retrieval.local_library.max_files` | `200` | 单次扫描本地 PDF 数量上限（1–2000） |
 | `storage.state_dir` | `null` | 默认 `~/.bear-crosscheck/state` |
+| `storage.workspace_roots` | `[]` | 授权 `bear_review` 通过 `file_path` 直读稿件与 `report_path` 写出确定性 Markdown 报告 / `.corrected.bib` 的目录列表 |
 | `workflow.targeted_reread_experiment` | `false` | 高风险 `bear_read` 的受控一次性定向补读开关。正式使用前应先看配对回放结果 |
 
 `bear_read` 还接受实验专用布尔参数 `experimental_targeted_reread`。它只在当前任务被 Router 判为高风险时生效，最多增加一次定向读取。默认关闭，不能替代宿主模型的用户配置。
@@ -33,3 +34,4 @@
 - 如同时使用 Exa / Parallel，设置 `BEAR_EXA_API_KEYS` / `BEAR_PARALLEL_API_KEYS` 并设置正数 `BEAR_PAID_BUDGET_CNY`。
 - 可选免费提速密钥：`BEAR_OPENALEX_API_KEYS`、`BEAR_NCBI_API_KEY`、`BEAR_S2_API_KEYS`、`BEAR_CONTACT_EMAIL`。
 - 可选本地文献库：`BEAR_LOCAL_LIBRARY_DIRS`（目录分隔列表）、`BEAR_LOCAL_ATTACHMENT_ROOTS`（外部附件授权目录，如 Zotero storage）、`BEAR_ZOTERO_BIB`（`.bib` 路径）、`BEAR_LOCAL_LIBRARY_MAX_FILES`（默认 `200`，范围 `1–2000`）、`BEAR_LOCAL_LIBRARY_ENABLED=0/1`。
+- 可选受控工作区：`BEAR_WORKSPACE_ROOTS`（目录分隔列表；MCP 启动时若未显式设置，默认放行非根目录、非用户主目录且非系统目录的安全 `cwd`）。

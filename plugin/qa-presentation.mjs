@@ -9,7 +9,7 @@ export const QA_GUIDANCE = [
   'Label preprints explicitly as [Preprint] and check related_versions for peer-reviewed journal versions; never count a preprint and its published version as two independent studies. When primary studies conflict with large pre-registered replications or meta-analyses, present the divergence side by side.',
   'When inspecting bear_read evidence_cards in code/PTC, preserve any card whose search_roles includes "design_context" or whose scope_cues is non-empty (do not drop it with fixed .slice(0, 4)), read full card.quote and card.scope_cues without short truncation, and bind each sample size to its specific analysis (never divide total N evenly or copy one table’s n onto another analysis). If design_coverage.has_sample_counts is false on a full-text paper before reporting sample sizes, run one targeted bear_read on that same DOI/URL (query = specific Table/Results metric, qualifier_query = Methods/group allocation).',
   'Once 1–2 search batches surface core comparative DOIs (or session_context.known_citable_dois >= 6), reuse known DOIs via bear_read instead of running 6+ exploratory searches; format multi-study comparisons in chat as structured bullet points or compact narrow tables (at most 3 short columns) so right-hand cells do not clip in narrow viewports.',
-  'When the user supplies a draft or AI-generated passage to check, verify each claim with bear_search + bear_read (using qualifier_query to catch subgroup/baseline mismatches and missing key papers), then call bear_review once with the original draft, verified/revised sentences, and exact excerpt keys. For unresolved conditions leave text empty with uncertainty; set done=true for standalone draft checks. For bibliographies or full drafts (.bib/.tex/.md or Word/Vancouver/APA/GB/T 7714 plain-text reference lists without DOIs, passing source_format="references" for pure reference lists), call bear_review with audit_mode="batch_citations" to verify citations, auto-complete missing DOIs, detect in-text citation-claim misattributions, and when summary.next_offset is returned (>25 citations), call bear_review again with offset=summary.next_offset until all entries are audited.',
+  'When the user supplies a draft or AI-generated passage to check, verify each claim with bear_search + bear_read (using qualifier_query to catch subgroup/baseline mismatches and missing key papers), then call bear_review once with the original draft, verified/revised sentences, and exact excerpt keys. For >8-sentence sections, split into chunks sharing the same section_id with chunk_index and chunk_total (or pass file_path without sentences first to get the chunk plan). For unresolved conditions leave text empty with uncertainty; set done=true for standalone draft checks. For bibliographies or full drafts (.bib/.tex/.md or Word/Vancouver/APA/GB/T 7714 plain-text reference lists without DOIs, passing source_format="references" for pure reference lists), call bear_review with audit_mode="batch_citations" (prefer file_path for local workspace files, optionally setting audit_all=true and report_path to save a deterministic Markdown report + .corrected.bib), and when summary.next_offset is returned (>25 citations), call bear_review again with offset=summary.next_offset until all entries are audited.',
 ].join(' ');
 
 const SAMPLE_CUE_RE = /\b(?:n\s*=\s*[\d,]+|[\d,]+\s+(?:participants?|subjects?|patients?|studies|experiments?|trials?|pairs?|samples?))\b/giu;
@@ -329,7 +329,7 @@ export function presentReview(value) {
   }
   if (out.format !== 'crosscheck.review.v1') {
     if (out.format === 'crosscheck.batch_audit.v1' && Number.isInteger(out.summary?.next_offset) && out.summary.truncated_entries > 0) {
-      out.next_batch_hint = `Call bear_review({ audit_mode: "batch_citations", source_format: "${out.source_format || 'auto'}", offset: ${out.summary.next_offset}, draft }) to verify the remaining ${out.summary.truncated_entries} citations.`;
+      out.next_batch_hint = `Call bear_review({ audit_mode: "batch_citations", source_format: "${out.source_format || 'auto'}", offset: ${out.summary.next_offset}${out.source_file ? `, file_path: "${out.source_file}"` : ', draft'} }) to verify the remaining ${out.summary.truncated_entries} citations.`;
     }
     const s = JSON.stringify(out);
     if (Buffer.byteLength(s) <= 7400 && s.length < 8000) return out;
@@ -345,6 +345,9 @@ export function presentReview(value) {
       }
     }
     return out;
+  }
+  if (Number.isInteger(out.chunk_index) && Number.isInteger(out.chunk_total) && out.chunk_index < out.chunk_total) {
+    out.next_chunk_hint = `Call bear_review with section_id="${out.section_id || 'section'}", chunk_index=${out.chunk_index + 1}, chunk_total=${out.chunk_total}${out.source_file ? `, file_path="${out.source_file}"` : ''} to continue the long section.`;
   }
   const fitsBytes = () => {
     const s = JSON.stringify(out);

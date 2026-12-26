@@ -7,6 +7,8 @@
 import { createHash } from 'node:crypto';
 import { normalizeDoi } from '../src/search/corpus-query.mjs';
 import { detectCitationClaimMismatch, extractInTextCitationContexts } from './citation-context.mjs';
+import { selectCitationsNeedingAbstract } from './citation-abstract-enrich.mjs';
+import { finalizeBatchAuditSize } from './markdown-report.mjs';
 import { detectSafeReferenceLineIndices, formatCompletedReferenceLine, parseStructuredReferenceLine } from './reference-list-parser.mjs';
 
 const ARXIV_RE = /(?:arXiv:\s*|https?:\/\/arxiv\.org\/(?:abs|pdf)\/)(\d{4}\.\d{4,5})(?:v\d+)?/ig;
@@ -584,77 +586,6 @@ const safeCanonicalUrl = raw => {
   } catch { return ''; }
 };
 
-function joinBibEntriesWithinLimit(bibList, maxChars = 1800) {
-  const kept = [];
-  let len = 0;
-  for (const bib of bibList) {
-    const add = (kept.length ? 2 : 0) + bib.length;
-    if (len + add > maxChars) break;
-    kept.push(bib);
-    len += add;
-  }
-  return kept.join('\n\n');
-}
-
-function finalizeBatchAuditSize(audit, maxBytes = 7400) {
-  const fits = () => Buffer.byteLength(JSON.stringify(audit)) <= maxBytes;
-  if (fits()) return audit;
-  if (audit.completed_references) { delete audit.completed_references; if (fits()) return audit; }
-  for (const item of audit.items) delete item.raw;
-  if (fits()) return audit;
-  for (const item of audit.items) delete item.corrected_bibtex;
-  if (fits()) return audit;
-  for (const item of audit.items) {
-    if (item.claimed) delete item.claimed;
-    if (item.canonical?.authors) item.canonical.authors = item.canonical.authors.slice(0, 1);
-    if (item.reason?.length > 90) item.reason = `${item.reason.slice(0, 87)}…`;
-  }
-  if (fits()) return audit;
-  const issueBibs = audit.items
-    .filter(i => i.status !== 'verified' && i.status !== 'retracted' && i.canonical?.doi)
-    .map(i => formatBibtexEntry({ key: i.key, entryType: 'article' }, i.canonical));
-  audit.corrected_bibtex = joinBibEntriesWithinLimit(issueBibs, 1800);
-  if (fits()) return audit;
-  for (const item of audit.items) {
-    if (item.status === 'verified') {
-      item.reason = '已核验';
-      if (item.canonical) {
-        item.canonical = {
-          ...(item.canonical.doi ? { doi: item.canonical.doi } : {}),
-          ...(item.canonical.url ? { url: item.canonical.url } : {}),
-        };
-      }
-    } else {
-      if (item.canonical?.venue) item.canonical.venue = item.canonical.venue.slice(0, 40);
-      if (item.canonical?.title) item.canonical.title = item.canonical.title.slice(0, 80);
-    }
-  }
-  if (fits()) return audit;
-  audit.corrected_bibtex = '';
-  if (fits()) return audit;
-  for (const item of audit.items) {
-    if (item.reason?.length > 36) item.reason = `${item.reason.slice(0, 33)}…`;
-    if (item.canonical) {
-      item.canonical = {
-        ...(item.canonical.doi ? { doi: item.canonical.doi } : {}),
-        ...(item.canonical.url ? { url: item.canonical.url } : {}),
-      };
-    }
-  }
-  if (fits()) return audit;
-  let omitted = 0;
-  while (audit.items.length > 0 && !fits()) {
-    audit.items.pop();
-    omitted++;
-    audit.summary.omitted_for_size = omitted;
-  }
-  if (omitted > 0 && !fits()) {
-    audit.corrected_bibtex = '';
-    if (!fits()) delete audit.summary.omitted_for_size;
-  }
-  return audit;
-}
-
 function raceWithSignal(promise, signal) {
   if (!signal) return promise;
   if (signal.aborted) return Promise.reject(new Error('audit_budget_aborted'));
@@ -668,9 +599,13 @@ function raceWithSignal(promise, signal) {
   });
 }
 
-export async function auditManuscriptCitations({ draft, sourceFormat = 'auto', offset = 0, lookupPaper, signal, timeoutMs = 45000, concurrency = 3 } = {}) {
-  if (typeof draft !== 'string' || !draft.trim() || draft.length > 24000) {
-    return { ok: false, error: 'Provide the draft, bibliography, or .bib content (up to 24,000 chars) for batch citation audit.' };
+export async function auditManuscriptCitations({
+  draft, sourceFormat = 'auto', offset = 0, lookupPaper, enrichAbstracts = null,
+  maxDraftChars = 24000, sourceFile = null, onFullAudit = null,
+  signal, timeoutMs = 45000, concurrency = 3,
+} = {}) {
+  if (typeof draft !== 'string' || !draft.trim() || draft.length > maxDraftChars) {
+    return { ok: false, error: `Provide the draft, bibliography, or .bib content (up to ${maxDraftChars.toLocaleString('en-US')} chars) for batch citation audit.` };
   }
   if (signal?.aborted) return { ok: false, status: 'cancelled', error: 'Citation audit cancelled before starting.' };
   const safeOffset = Number.isInteger(offset) && offset > 0 ? offset : 0;
@@ -707,9 +642,17 @@ export async function auditManuscriptCitations({ draft, sourceFormat = 'auto', o
     }
   };
 
+  let abstractsEnriched = 0;
   try {
     const workers = Array.from({ length: Math.min(Math.max(1, concurrency), parsed.length) }, () => worker());
     await Promise.all(workers);
+    if (!aborted && !timedOut && !combinedSignal.aborted && typeof enrichAbstracts === 'function') {
+      const enrichTargets = selectCitationsNeedingAbstract(results.filter(Boolean), citationContexts);
+      if (enrichTargets.length) {
+        const enrichRes = await raceWithSignal(enrichAbstracts(enrichTargets, { signal: combinedSignal }), combinedSignal).catch(() => ({ enrichedCount: 0 }));
+        abstractsEnriched = Number(enrichRes?.enrichedCount) || 0;
+      }
+    }
   } finally {
     clearTimeout(budgetTimer);
   }
@@ -770,6 +713,7 @@ export async function auditManuscriptCitations({ draft, sourceFormat = 'auto', o
     ...(retracted > 0 ? { retracted } : {}),
     ...(claimMismatch > 0 ? { claim_mismatch: claimMismatch } : {}),
     ...(doiCompletedCount > 0 ? { doi_completed: doiCompletedCount } : {}),
+    ...(abstractsEnriched > 0 ? { abstracts_enriched: abstractsEnriched } : {}),
     ...(safeOffset > 0 ? { offset: safeOffset } : {}),
     ...(nextOffset !== null ? { next_offset: nextOffset } : {}),
   };
@@ -778,17 +722,17 @@ export async function auditManuscriptCitations({ draft, sourceFormat = 'auto', o
     : '';
   const baseOut = {
     format: 'crosscheck.batch_audit.v1', draft_key: digest(draft),
-    source_format: detectedFormat, summary, items, corrected_bibtex: correctedEntries.join('\n\n'),
+    source_format: detectedFormat, ...(sourceFile ? { source_file: sourceFile } : {}),
+    summary, items, corrected_bibtex: correctedEntries.join('\n\n'),
     ...(completedRefs ? { completed_references: completedRefs } : {}),
   };
-  if (aborted || signal?.aborted) {
-    return finalizeBatchAuditSize({
-      ok: false, status: 'cancelled', error: 'Citation audit cancelled.',
-      id: digest([draft, items.map(i => [i.key, i.status])]), ...baseOut,
-    });
-  }
-  return finalizeBatchAuditSize({
-    ok: true, status: timedOut ? 'partial' : 'completed',
-    id: digest([draft, items.map(i => [i.key, i.status, i.canonical?.doi])]), ...baseOut,
-  });
+  const fullPayload = {
+    ok: !(aborted || signal?.aborted),
+    status: (aborted || signal?.aborted) ? 'cancelled' : (timedOut ? 'partial' : 'completed'),
+    ...(aborted || signal?.aborted ? { error: 'Citation audit cancelled.' } : {}),
+    id: digest([draft, items.map(i => [i.key, i.status, i.canonical?.doi])]),
+    ...baseOut,
+  };
+  if (typeof onFullAudit === 'function') onFullAudit(structuredClone(fullPayload));
+  return finalizeBatchAuditSize(structuredClone(fullPayload), { formatBibtexEntry });
 }

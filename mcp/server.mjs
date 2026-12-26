@@ -11,7 +11,7 @@ import { createHash } from 'node:crypto';
 import { TOOL_CONTRACTS } from '../plugin/contracts.mjs';
 import { QA_GUIDANCE, presentRead, presentReview, summarizeSearch } from '../plugin/qa-presentation.mjs';
 
-export const MCP_VERSION = '3.9.0';
+export const MCP_VERSION = '3.10.0';
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2025-03-26', '2024-11-05']);
 const MAX_MCP_FRAME_BYTES = 8 * 1024 * 1024;
 const MAX_HEADER_BYTES = 16 * 1024;
@@ -34,7 +34,7 @@ const TOOL_ANNOTATIONS = Object.freeze({
   },
   bear_review: {
     title: 'Verify Draft Against Excerpts',
-    readOnlyHint: true,
+    readOnlyHint: false,
     destructiveHint: false,
     idempotentHint: true,
     openWorldHint: true,
@@ -223,6 +223,7 @@ export function createMcpServer({
         try {
           let raw;
           let rendered;
+          let reportMd = '';
           if (toolName === 'bear_search') {
             raw = await runtime.search(args, { ownerId, callId: String(id), signal: ac.signal });
             rendered = summarizeSearch(raw);
@@ -234,7 +235,12 @@ export function createMcpServer({
             if (draftNorm && (recentReviewOutputs.has(sha256(draftNorm)) || /"format"\s*:\s*"crosscheck\.review\.v1"/.test(draftNorm))) {
               raw = { ok: false, error: 'Refusing to re-audit a previous bear_review output; supply the user original draft text instead.' };
             } else {
-              raw = await runtime.review(args, { ownerId, sessionMessages: null, signal: ac.signal });
+              raw = await runtime.review(args, {
+                ownerId,
+                sessionMessages: null,
+                signal: ac.signal,
+                onReport: md => { reportMd = md; },
+              });
             }
             if (raw?.ok && Array.isArray(raw.items)) {
               let hasSubstantiveRevision = false;
@@ -258,8 +264,19 @@ export function createMcpServer({
           }
           const isError = Boolean(raw?.ok === false && (raw?.error || raw?.status === 'cancelled'));
           const text = JSON.stringify(rendered);
+          const wantsMdBlock = toolName === 'bear_review'
+            && raw?.ok === true
+            && Boolean(reportMd)
+            && Boolean(args?.file_path || args?.report_path || args?.output_format === 'markdown');
+          const mdContent = wantsMdBlock
+            ? (reportMd.length > 16000
+                ? `${reportMd.slice(0, 15800)}\n\n…（报告较长已截断${raw?.report_artifacts?.report_path ? `，完整版见 ${raw.report_artifacts.report_path}` : '，可传入 report_path 保存完整报告'}）`
+                : reportMd)
+            : '';
           send(jsonRpcResult(id, {
-            content: [{ type: 'text', text }],
+            content: wantsMdBlock
+              ? [{ type: 'text', text }, { type: 'text', text: mdContent }]
+              : [{ type: 'text', text }],
             isError,
           }));
         } finally {

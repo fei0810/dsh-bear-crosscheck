@@ -258,6 +258,9 @@ function stripXmlTags(raw) {
   return raw
     .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
     .replace(/<[^>]+>/g, ' ')
+    .replace(/&#(\d+);/g, (_m, d) => { const c = Number(d); return Number.isFinite(c) && c > 0 && c <= 0x10ffff ? String.fromCodePoint(c) : ' '; })
+    .replace(/&#x([0-9a-fA-F]+);/gi, (_m, h) => { const c = parseInt(h, 16); return Number.isFinite(c) && c > 0 && c <= 0x10ffff ? String.fromCodePoint(c) : ' '; })
+    .replace(/&nbsp;/gi, ' ')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
@@ -5078,4 +5081,37 @@ export async function batchLookupCitationsFromProviders(entries = [], {
   }
 
   return { byIndex, byDoi, byArxiv, byPmid, providersUsed };
+}
+
+/**
+ * 批量按 PMID 从 NCBI PubMed `efetch` 拉取摘要与 PMCID（单次请求上限 25 篇），
+ * 供张冠李戴联审补齐 OpenAlex/Crossref 缺失摘要的权威期刊记录。
+ */
+export async function fetchPubmedAbstractsByPmids(pmids = [], {
+  ncbiApiKey = process.env.NCBI_API_KEY?.trim() || '',
+  contactEmail = '',
+  signal,
+  request = fetch,
+  timeoutMs = 4500,
+} = {}) {
+  const unique = [...new Set((Array.isArray(pmids) ? pmids : []).map(normalizePmid).filter(Boolean))].slice(0, 25);
+  if (!unique.length || signal?.aborted) return [];
+  const resolvedEmail = politeContactEmail(contactEmail);
+  const fetchUrl = new URL('https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi');
+  fetchUrl.search = new URLSearchParams({
+    db: 'pubmed',
+    id: unique.join(','),
+    retmode: 'xml',
+    tool: 'bear_harness',
+    ...(ncbiApiKey ? { api_key: ncbiApiKey } : {}),
+    ...(resolvedEmail ? { email: resolvedEmail } : {}),
+  });
+  const res = await guardedJsonOrTextFetch('ncbi_eutils', fetchUrl.href, {
+    signal,
+    request,
+    timeoutMs,
+    maxBucketWaitMs: 1200,
+    parseJson: false,
+  });
+  return res.ok ? parsePubmedXmlArticles(res.text) : [];
 }

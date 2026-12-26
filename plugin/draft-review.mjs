@@ -28,6 +28,17 @@ export function userSuppliedDraft(messages, draft) {
   });
 }
 
+export function userReferencedPath(messages, rawPath) {
+  const s = String(rawPath ?? '').trim();
+  if (!s || !Array.isArray(messages)) return false;
+  const base = s.replace(/\\/g, '/').split('/').filter(Boolean).at(-1) || '';
+  return messages.some(message => {
+    if (message.role !== 'user' || message.source?.kind !== 'user') return false;
+    const body = message.content.filter(part => part.type === 'text').map(part => part.text).join('\n');
+    return body.includes(s) || (base.length >= 3 && body.includes(base));
+  });
+}
+
 function bounded(value, limit) {
   return typeof value === 'string' && value.trim() && value.length <= limit;
 }
@@ -602,6 +613,18 @@ function manuscriptReview({ owner, args, cards, sessionHits = [], comparisonsByC
   const relatedClues = resolveRelatedClues(draft, args.related_clues, sessionHits);
   const hasCounter = relatedClues.some(c => c.kind === 'counter');
   const patchPreview = buildPatchPreview(draft, items);
+  const sectionId = typeof args.section_id === 'string' && /^[a-zA-Z0-9_.:-]{1,48}$/.test(args.section_id.trim())
+    ? args.section_id.trim()
+    : '';
+  const chunkIndex = Number.isInteger(args.chunk_index) && args.chunk_index >= 1 && args.chunk_index <= 50
+    ? args.chunk_index
+    : null;
+  const chunkTotal = Number.isInteger(args.chunk_total) && args.chunk_total >= (chunkIndex ?? 1) && args.chunk_total <= 50
+    ? args.chunk_total
+    : null;
+  const sourceFile = typeof args.source_file === 'string' && args.source_file.trim()
+    ? args.source_file.trim()
+    : '';
   const review = {
     ok: true,
     format: 'crosscheck.review.v1',
@@ -609,10 +632,14 @@ function manuscriptReview({ owner, args, cards, sessionHits = [], comparisonsByC
     items,
     done: args.done === true,
     patch_preview: patchPreview,
+    ...(sectionId ? { section_id: sectionId } : {}),
+    ...(chunkIndex !== null ? { chunk_index: chunkIndex } : {}),
+    ...(chunkTotal !== null ? { chunk_total: chunkTotal } : {}),
+    ...(sourceFile ? { source_file: sourceFile } : {}),
     ...(relatedClues.length ? { related_clues: relatedClues } : {}),
     ...(hasCounter ? { deep_review_handoff: 'bear-counter / bear-review' } : {}),
     ...(diagnosticsSignals.length ? { diagnostics_signals: diagnosticsSignals } : {}),
-    id: digest([draft, items, relatedClues, args.done === true]),
+    id: digest([draft, items, relatedClues, args.done === true, sectionId, chunkIndex, chunkTotal]),
   };
   return finalizeReviewSize(review, 'Split the paragraph or select shorter decisive passages.');
 }

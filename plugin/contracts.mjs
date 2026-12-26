@@ -187,14 +187,22 @@ export const bear_read = {
 export const bear_review = {
   name: 'bear_review',
   description:
-    'Verify a user-supplied draft, AI-generated paragraph, or .md/.tex/.bib bibliography against excerpts read via bear_read or canonical scholarly indexes. '
-    + 'Use sentence mode (default) for per-sentence factual verification, and audit_mode="batch_citations" for full draft or BibTeX DOI/author/year/preprint checks. '
+    'Verify a user-supplied draft, AI-generated paragraph, workspace file (.md/.tex/.bib/.txt via file_path), or bibliography against excerpts read via bear_read or canonical scholarly indexes. '
+    + 'Use sentence mode (default) for per-sentence factual verification (pass section_id/chunk_index/chunk_total for >8-sentence sections), and audit_mode="batch_citations" for full draft or BibTeX DOI/author/year/preprint/claim-misattribution checks. '
+    + 'Pass report_path inside the authorized workspace to write a deterministic Markdown audit report (and sibling .corrected.bib when applicable). '
     + 'Only use when checking specific manuscript wording or citations; do not submit your own research-QA reply for review.',
   parameters: obj({
-    draft: str('Original draft paragraph, Markdown/LaTeX section, plain-text reference list, or BibTeX entries to check.'),
+    draft: str('Original draft paragraph, Markdown/LaTeX section, plain-text reference list, or BibTeX entries to check (optional when file_path is supplied).'),
+    file_path: str('Optional authorized workspace file path (.md/.markdown/.tex/.bib/.txt) to read directly without pasting large manuscripts into context.'),
+    report_path: str('Optional authorized workspace output .md path to write the deterministic Markdown audit report (and sibling .corrected.bib for batch_citations). Never writes disk unless set.'),
+    output_format: oneOfEnum(['json', 'markdown'], 'Optional MCP output preference: json (default) or markdown (appends a pre-formatted deterministic Markdown report block).'),
     audit_mode: oneOfEnum(['sentence', 'batch_citations'], 'sentence（默认，逐句核对）或 batch_citations（整篇 .md/.tex/.bib 或纯文本参考文献批量验引、补齐 DOI 与文内张冠李戴核查）'),
+    audit_all: bool('batch_citations 模式下设为 true 可自动连续续审最多 4 批（100 条）并在 report_path / Markdown 报告中汇总输出完整结果。', { default: false }),
     source_format: oneOfEnum(['auto', 'markdown', 'latex', 'bibtex', 'references'], 'batch_citations 下的输入格式，默认 auto 自动识别；纯文本无 DOI 参考文献列表（Word/EndNote/Vancouver/APA/国标 GB/T 7714）可显式设为 references'),
     offset: int('batch_citations 分批续审起始偏移（0 起，默认 0）。当上一批返回 summary.next_offset 时传入该值即可续审剩余参考文献。', { default: 0 }),
+    section_id: str('Optional short identifier linking multiple sentence-mode chunks belonging to the same long section (<= 48 chars, e.g. "introduction").'),
+    chunk_index: int('Optional 1-based chunk index (1–50) for long-section sentence reviews; with file_path, extracts that chunk automatically.'),
+    chunk_total: int('Optional total chunk count (1–50) matching section_id.'),
     done: bool('Set true when this card completes the user request.'),
     related_clues: arr(obj({
       doi_or_url: str('Verified DOI or URL from bear_search hits in this session.'),
@@ -206,8 +214,8 @@ export const bear_review = {
       text: str('Verified or revised sentence preserving required groups, baselines, and units. Leave empty if unverified.'),
       excerpts: arr(str('Exact excerpt key (e.g. <id>.1) or region_key returned by bear_read.'), 'Supporting source passages'),
       uncertainty: str('Required if a material condition is unresolved; leave text empty.'),
-    }, { required: ['text', 'excerpts'] }), 'Ordered sentence checks matching draft (required in sentence mode).'),
-  }, { required: ['draft'] }),
+    }, { required: ['text', 'excerpts'] }), 'Ordered sentence checks matching draft (required in sentence mode unless inspecting file_path chunks).'),
+  }),
   output: { schema: obj({}, { additionalProperties: true }) },
 };
 

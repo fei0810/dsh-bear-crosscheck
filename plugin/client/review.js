@@ -252,7 +252,7 @@ window.__ModuleLoader__.load({
       setTimeout(() => URL.revokeObjectURL(url), 30000);
       return '已开始下载核对记录';
     }
-    function Sheet({ review, open, sessionId }) {
+    function Sheet({ review, open, sessionId, onStateChange }) {
       const storageKey = 'bear-review/' + sessionId + '/' + review.id;
       const [states, setStates] = useState(() => {
         try { return JSON.parse(sessionStorage.getItem(storageKey)) || {}; } catch { return {}; }
@@ -261,6 +261,7 @@ window.__ModuleLoader__.load({
       const persist = next => {
         setStates(next);
         try { sessionStorage.setItem(storageKey, JSON.stringify(next)); } catch {}
+        onStateChange?.();
       };
       const update = (i, delta) => persist({ ...states, [i]: { ...states[i], ...delta } });
       const acceptAllVerified = () => {
@@ -284,9 +285,10 @@ window.__ModuleLoader__.load({
       const accepted = review.items.filter((it, i) => isItemAccepted(it, states[i])).length;
       const pendingRevises = review.items.filter((it, i) => it.decision === 'revise' && Boolean(it.revision) && states[i]?.edit == null && !isItemAccepted(it, states[i])).length;
       const dirtyCount = review.items.filter((it, i) => states[i]?.edit != null && states[i].edit !== it.revision).length;
+      const chunkBadge = Number.isInteger(review.chunk_index) && Number.isInteger(review.chunk_total) ? ` · 第 ${review.chunk_index}/${review.chunk_total} 段` : '';
       return h('article', { className: 'bear-review', 'aria-label': '稿句核对' }, h('style', null, css),
-        h('h3', null, '稿句核对'),
-        h('small', null, `已就绪 ${accepted} / ${verifiedTotal} 句已核实` + (unverifiedCount > 0 ? ` · 待核实 ${unverifiedCount} 句` : '')),
+        h('h3', null, '稿句核对' + chunkBadge),
+        h('small', null, `已就绪 ${accepted} / ${verifiedTotal} 句已核实` + (unverifiedCount > 0 ? ` · 待核实 ${unverifiedCount} 句` : '') + (review.source_file ? ` · 文件：${review.source_file}` : '')),
         review.items.map((item, i) => {
           const state = states[i] || {}, editable = item.decision !== 'unverified' && Boolean(item.revision);
           const itemAcc = isItemAccepted(item, state);
@@ -344,6 +346,7 @@ window.__ModuleLoader__.load({
       const warnParts = [
         audit.status === 'partial' && '超时部分返回',
         s.doi_completed > 0 && `自动补齐 DOI ${s.doi_completed} 条`,
+        s.abstracts_enriched > 0 && `补齐摘要 ${s.abstracts_enriched} 条`,
         s.claim_mismatch > 0 && `疑似张冠李戴 ${s.claim_mismatch} 条`,
         s.truncated_entries > 0 && `已核前 ${s.total ?? 0} 条（共 ${s.detected_total ?? (s.total + s.truncated_entries)} 条，剩余 ${s.truncated_entries} 条待续审）`,
         s.unprocessed > 0 && `${s.unprocessed} 条未处理`,
@@ -359,7 +362,7 @@ window.__ModuleLoader__.load({
       return h('article', { className: 'bear-review', 'aria-label': '参考文献批量核对' }, h('style', null, css),
         h('h3', null, '参考文献批量核对（' + (audit.source_format || 'auto') + '）'),
         h('small', null,
-          `共 ${s.total ?? 0} 条 · 已核验 ${s.verified ?? 0} · 问题 ${s.issues ?? 0}` + (warnParts.length ? ` · ${warnParts.join(' · ')}` : ''),
+          `共 ${s.total ?? 0} 条 · 已核验 ${s.verified ?? 0} · 问题 ${s.issues ?? 0}` + (audit.source_file ? ` · 文件：${audit.source_file}` : '') + (audit.report_artifacts?.report_path ? ` · 报告：${audit.report_artifacts.report_path}` : '') + (warnParts.length ? ` · ${warnParts.join(' · ')}` : ''),
           highRiskParts.length > 0 && h('span', { className: 'bear-summary-alert' }, `（高危：${highRiskParts.join('，')}）`)),
         (audit.items || []).map((item, i) => {
           const href = safeHttpsUrl(item.canonical?.url);
@@ -688,12 +691,46 @@ window.__ModuleLoader__.load({
           btn('放弃修改', () => { setDraft({}); setSecrets({}); setNotice(''); }, { disabled: saving || (!Object.keys(draft).length && !hasSecretInput) })),
         notice && h('small', { role: 'status' }, notice));
     }
+    function SectionSummaryBar({ sectionId, chunks, sessionId }) {
+      const [msg, setMsg] = useState('');
+      const sorted = [...chunks].sort((a, b) => (a.chunk_index ?? 0) - (b.chunk_index ?? 0));
+      const readState = r => { try { return JSON.parse(sessionStorage.getItem('bear-review/' + sessionId + '/' + r.id)) || {}; } catch { return {}; } };
+      const outs = sorted.map(r => ({ r, st: readState(r), md: reviewMarkdown(r, readState(r)) }));
+      const totalItems = sorted.reduce((sum, r) => sum + (r.items?.length ?? 0), 0);
+      const unverified = sorted.reduce((sum, r) => sum + (r.items ?? []).filter(it => it.decision === 'unverified').length, 0);
+      const verifiedTotal = totalItems - unverified;
+      const accepted = outs.reduce((sum, { r, st }) => sum + (r.items ?? []).filter((it, i) => isItemAccepted(it, st[i])).length, 0);
+      const dirty = outs.reduce((sum, { r, st }) => sum + (r.items ?? []).filter((it, i) => st[i]?.edit != null && st[i].edit !== it.revision).length, 0);
+      const expectedTotal = Math.max(sorted.length, ...sorted.map(r => Number.isInteger(r.chunk_total) ? r.chunk_total : 0));
+      const copy = async (text, ok) => { try { await navigator.clipboard.writeText(text); setMsg(ok); } catch (e) { setMsg('复制失败：' + e.message); } };
+      const saveSec = async () => {
+        const joined = `# 有据可查 · 长节核对汇总（${sectionId}）\n\n` + outs.map(({ r, md }, idx) => `## 第 ${r.chunk_index ?? idx + 1} 段\n\n${md.record}`).join('\n\n---\n\n');
+        try { setMsg(await save(joined, 'section-' + sectionId)); } catch (e) { setMsg(e?.name === 'AbortError' ? '已取消保存' : '导出失败：' + e.message); }
+      };
+      return h('section', { className: 'bear-review', 'aria-label': '长段落整节汇总' }, h('style', null, css),
+        h('strong', null, `整节汇总（${sectionId}） · 已审 ${sorted.length}/${expectedTotal} 段`),
+        h('small', { style: { display: 'block' } }, `共 ${totalItems} 句 · 已就绪 ${accepted} / ${verifiedTotal} 句已核实` + (unverified > 0 ? ` · 待核实 ${unverified} 句` : '')),
+        h('div', { className: 'actions' },
+          unverified === 0 && btn('复制整节已核段落', () => copy(outs.map(o => o.md.paragraph).join('\n\n'), '已复制整节已核段落'), { disabled: accepted !== verifiedTotal || dirty > 0 }),
+          unverified > 0 && btn('复制整节修订稿（含待核实标记）', () => copy(outs.map(o => o.md.annotatedParagraph).join('\n\n'), '已复制整节修订稿')),
+          unverified > 0 && accepted > 0 && btn(`仅复制整节已核实句（${accepted} 句）`, () => copy(outs.map(o => o.md.verifiedOnlyParagraph).filter(Boolean).join(' '), '已复制整节已核实句')),
+          btn('导出整节核对记录', saveSec)),
+        msg && h('small', { role: 'status' }, msg));
+    }
     function Tail({ turn, open, sessionId, useChat }) {
       const select = React.useMemo(() => turnEvidence(turn.turn), [turn.turn]);
       const { reviews, review, papers } = useChat(select);
       const [exportMsg, setExportMsg] = useState('');
+      const [, setTick] = useState(0);
       const list = Array.isArray(reviews) && reviews.length ? reviews : (review ? [review] : []);
       if (list.length) {
+        const sections = new Map();
+        for (const r of list) {
+          if (r.format === 'crosscheck.review.v1' && r.section_id) {
+            sections.set(r.section_id, [...(sections.get(r.section_id) || []), r]);
+          }
+        }
+        const multiSections = [...sections.entries()].filter(([, arr]) => arr.length >= 2);
         const exportAll = async () => {
           const joined = list.map(r => {
             if (r.format === 'crosscheck.batch_audit.v1') return batchAuditMarkdown(r);
@@ -705,10 +742,11 @@ window.__ModuleLoader__.load({
           catch (err) { setExportMsg(err?.name === 'AbortError' ? '已取消保存' : '导出失败：' + (err?.message || String(err))); }
         };
         return h('div', { className: 'bear-stack' },
+          multiSections.map(([sid, arr]) => h(SectionSummaryBar, { key: 'sec-' + sid, sectionId: sid, chunks: arr, sessionId })),
           list.map(item => item.format === 'crosscheck.batch_audit.v1'
             ? h(BatchAuditCard, { key: item.id, audit: item })
-            : h(Sheet, { key: item.id, review: item, open, sessionId })),
-          list.length > 1 && h('div', { className: 'actions' },
+            : h(Sheet, { key: item.id, review: item, open, sessionId, onStateChange: () => setTick(t => t + 1) })),
+          list.length > 1 && !multiSections.length && h('div', { className: 'actions' },
             btn('导出本轮全部核对记录（' + list.length + ' 组）', exportAll),
             exportMsg && h('small', { role: 'status' }, exportMsg)));
       }

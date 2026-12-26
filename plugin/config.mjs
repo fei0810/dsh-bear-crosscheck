@@ -83,6 +83,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   storage: Object.freeze({
     keep_runs: 20,
     state_dir: null,
+    workspace_roots: Object.freeze([]),
   }),
   workflow: Object.freeze({
     targeted_reread_experiment: false,
@@ -156,6 +157,7 @@ export function buildConfigSchema(Schema) {
     storage: Schema.object({
       keep_runs: Schema.natural().min(1).default(20).description('保留缓存文件数'),
       state_dir: Schema.string().default(null).description('证据集合与状态目录；留空用 ~/.bear-crosscheck/state'),
+      workspace_roots: Schema.array(Schema.string()).default([]).description('授权 bear_review 直读稿件与写出核验报告的工作区目录'),
     }).description('存储'),
     workflow: Schema.object({
       targeted_reread_experiment: Schema.boolean().default(false)
@@ -408,6 +410,7 @@ export function fromEnvConfig(env = process.env) {
     },
     storage: {
       state_dir: env.BEAR_STATE_DIR?.trim() || null,
+      workspace_roots: splitLocalDirList(env.BEAR_WORKSPACE_ROOTS || ''),
     },
   };
 

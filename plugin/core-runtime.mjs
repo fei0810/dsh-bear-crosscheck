@@ -16,9 +16,8 @@ import {
   withDefaults,
 } from './config.mjs';
 import { createReviewLedger, userSuppliedDraft } from './draft-review.mjs';
+import { renderReviewMarkdownReport } from './markdown-report.mjs';
 import {
-  auditManuscriptCitations,
-  parseManuscriptCitations,
   stripArxivVersion,
   surnameTokens,
   titleOverlap,
@@ -28,8 +27,10 @@ import { createLocalLibrary } from './local-library.mjs';
 import { coversPrimaryAnalysisSamples, hasSampleCounts, primaryQueryTerms } from './passage-link.mjs';
 import { runRead } from './read.mjs';
 import { extractStudySignals } from './qa-presentation.mjs';
+import { executeReviewRequest } from './review-runner.mjs';
 import { runSearch } from './search.mjs';
 import { sessionPaperHistory } from './session-papers.mjs';
+import { resolveWorkspaceRoots } from './workspace-input.mjs';
 import { buildWorkflowGates, identifiersFromRecords } from './workflow-gates.mjs';
 import { planTargetedReread } from './workflow-experiment.mjs';
 import { planCrossCheckWorkflow } from './workflow-router.mjs';
@@ -83,6 +84,8 @@ export function createCrossCheckRuntime({
   externalReader: injectedReader = null,
   federatedSearch: injectedSearch = null,
   routing: injectedRouting = null,
+  workspaceRoots: injectedWorkspaceRoots = null,
+  allowCwdRoot = false,
 } = {}) {
   const currentConfig = () => withDefaults(rawConfig);
   const initialConfig = currentConfig();
@@ -676,63 +679,54 @@ export function createCrossCheckRuntime({
     return result;
   }
 
-  function review(args = {}, { ownerId = 'default', callId = '', agent, sessionMessages = null, signal, lookupPaper = null } = {}) {
+  function review(args = {}, { ownerId = 'default', callId = '', agent, sessionMessages = null, signal, lookupPaper = null, enrichAbstracts = null, onReport = null } = {}) {
     const workflowStartedAt = Date.now();
     const workflowPlan = planCrossCheckWorkflow({ tool: 'review', args, state: workflowState(ownerId, 'review', args) });
     const finish = result => attachWorkflowResult('review', result, workflowPlan, ownerId, { args, startedAt: workflowStartedAt });
-    if (Array.isArray(sessionMessages) && !userSuppliedDraft(sessionMessages, args?.draft)) {
+    const hasFilePath = typeof args?.file_path === 'string' && Boolean(args.file_path.trim());
+    const hasReportPath = typeof args?.report_path === 'string' && Boolean(args.report_path.trim());
+    // Preserve synchronous DSH guard and plain in-memory sentence reviews.
+    if (!hasFilePath && Array.isArray(sessionMessages) && !userSuppliedDraft(sessionMessages, args?.draft)) {
       return finish({
         ok: false,
         error: 'No matching user-supplied manuscript. Answer the research question directly with its limits and paper links. Do not retry this tool with your answer.',
       });
     }
-    if (args?.audit_mode === 'batch_citations') {
-      const runBatchAudit = async () => {
-        if (!lookupPaper && !injectedSearch && typeof args.draft === 'string' && args.draft.trim() && !signal?.aborted) {
-          try {
-            const livePlan = await resolveRetrievalPlan(currentConfig(), resolveCredential);
-            const openProviders = livePlan.providers.filter(p => !PAID_PROVIDERS.includes(p));
-            const mod = openProviders.length ? await loadFederatedSearch() : null;
-            if (typeof mod?.batchLookupCitationsFromProviders === 'function') {
-              const entries = parseManuscriptCitations(args.draft, args.source_format ?? 'auto', { offset: args.offset ?? 0 });
-              const toPrefetch = entries.filter(e => {
-                if (!e || e.unresolvedCiteKey || e.unresolvedNoId) return false;
-                if (e.doi && (!/^10\.\d{4,9}\/\S+$/i.test(e.doi) || /^10\.0\d{3}\//.test(e.doi))) return false;
-                if (getCachedCitation(ownerId, e)?.hit) return false;
-                if ((sessionHitsByOwner.get(ownerId) ?? []).some(h => matchEntryToHit(e, h))) return false;
-                return Boolean(e.doi || e.arxiv || e.pmid);
-              });
-              if (toPrefetch.length) {
-                const batchRes = await mod.batchLookupCitationsFromProviders(toPrefetch, {
-                  allowedProviders: openProviders,
-                  openalexApiKey: livePlan.searchOptions?.openalexApiKey,
-                  ncbiApiKey: livePlan.searchOptions?.ncbiApiKey,
-                  contactEmail: livePlan.contactEmail,
-                  signal,
-                });
-                const byIndex = Array.isArray(batchRes?.byIndex) ? batchRes.byIndex : [];
-                for (let i = 0; i < toPrefetch.length; i++) {
-                  const rec = byIndex[i];
-                  if (rec?.hit || rec?.authoritativeMiss) {
-                    rememberCitationRecord(ownerId, toPrefetch[i], { hit: rec.hit ?? null, authoritativeMiss: Boolean(rec.authoritativeMiss) });
-                    if (rec.hit && rec.hit.citable !== false) rememberSessionHits(ownerId, [rec.hit]);
-                  }
-                }
-              }
-            }
-          } catch { /* Smoothly fall back to per-entry lookupCitationPaper. */ }
-        }
-        return auditManuscriptCitations({
-          draft: args.draft,
-          sourceFormat: args.source_format ?? 'auto',
-          offset: args.offset ?? 0,
-          signal,
-          lookupPaper: lookupPaper ?? ((entry, opts) => lookupCitationPaper(entry, { ownerId, callId, agent, signal: opts?.signal ?? signal })),
-        });
-      };
-      return runBatchAudit().then(finish);
+    if (args?.audit_mode !== 'batch_citations' && !hasFilePath && !hasReportPath) {
+      const res = reviews.finish(ownerId, args, sessionHitsByOwner.get(ownerId) ?? []);
+      if (typeof onReport === 'function' && res?.ok) onReport(renderReviewMarkdownReport(res));
+      return finish(res);
     }
-    return finish(reviews.finish(ownerId, args, sessionHitsByOwner.get(ownerId) ?? []));
+    return (async () => {
+      const cfgRoots = Array.isArray(injectedWorkspaceRoots) ? injectedWorkspaceRoots : (currentConfig().storage?.workspace_roots ?? []);
+      const workspaceRoots = await resolveWorkspaceRoots({
+        configuredRoots: cfgRoots,
+        allowCwdRoot: allowCwdRoot && !Array.isArray(injectedWorkspaceRoots),
+      });
+      return executeReviewRequest({
+        args,
+        ownerId,
+        callId,
+        agent,
+        sessionMessages,
+        signal,
+        lookupPaper,
+        enrichAbstracts,
+        workspaceRoots,
+        injectedSearch,
+        currentConfig,
+        resolveCredential,
+        loadFederatedSearch,
+        paidProviders: PAID_PROVIDERS,
+        getCachedCitation,
+        hasSessionMatch: (oid, entry) => (sessionHitsByOwner.get(oid) ?? []).some(h => matchEntryToHit(entry, h)),
+        rememberCitationRecord,
+        rememberSessionHits,
+        lookupCitationPaper,
+        finishSentenceReview: (oid, reviewArgs) => reviews.finish(oid, reviewArgs, sessionHitsByOwner.get(oid) ?? []),
+        onReport,
+      });
+    })().then(finish);
   }
 
   function dispose() {
