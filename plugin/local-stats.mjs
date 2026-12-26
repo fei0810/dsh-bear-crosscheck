@@ -114,7 +114,7 @@ export async function readLocalStatsSummary(stateRoot) {
   }
 }
 
-export async function runDoctorCheck({ config, resolveCredential, stateRoot, version, allowCwdRoot = true } = {}) {
+export async function runDoctorCheck({ config, resolveCredential, stateRoot, version, allowCwdRoot = true, proxyBackend = null } = {}) {
   const nodeVersion = process.versions.node;
   const major = Number(nodeVersion.split('.')[0]) || 0;
   const workspaceRoots = await resolveWorkspaceRoots({
@@ -140,6 +140,7 @@ export async function runDoctorCheck({ config, resolveCredential, stateRoot, ver
       http_proxy_set: Boolean(process.env.HTTP_PROXY || process.env.http_proxy),
       https_proxy_set: Boolean(process.env.HTTPS_PROXY || process.env.https_proxy),
       loopback_no_proxy_ok: /\b127\.0\.0\.1\b/.test(String(process.env.NO_PROXY || process.env.no_proxy || '')),
+      ...(proxyBackend ? { backend: proxyBackend } : {}),
     },
     retrieval_tier: config?.retrieval?.tier ?? 'keyless',
     credentials_configured: creds,

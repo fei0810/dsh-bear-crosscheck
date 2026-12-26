@@ -18,9 +18,11 @@ import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import vm from 'node:vm';
+import http from 'node:http';
 import { createMcpServer } from '../mcp/server.mjs';
 import { createCrossCheckRuntime } from '../plugin/core-runtime.mjs';
 import { createReviewLedger } from '../plugin/draft-review.mjs';
+import { createEnvProxyFetch } from '../plugin/env-proxy-fetch.mjs';
 import { auditManuscriptCitations } from '../plugin/manuscript-audit.mjs';
 import { presentReview } from '../plugin/qa-presentation.mjs';
 
@@ -365,5 +367,47 @@ test('[v3.11 P0-4] CLI --doctor 与 --stats 输出零正文脱敏统计及环境
     assert.equal(stats.review_rejections?.unbound_excerpt, 1);
   } finally {
     await rm(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('[v3.11 P0-4] Node 20/22 HTTP(S)_PROXY fetch 回退垫片支持代理转发、NO_PROXY 直连与死代理瞬时熔断', async () => {
+  const seenProxyTargets = [];
+  const proxySrv = http.createServer((req, res) => {
+    seenProxyTargets.push(req.url);
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ proxied: true, url: req.url, host: req.headers.host }));
+  });
+  const localSrv = http.createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ direct: true }));
+  });
+  await new Promise(r => proxySrv.listen(0, '127.0.0.1', r));
+  await new Promise(r => localSrv.listen(0, '127.0.0.1', r));
+  try {
+    const proxyUrl = `http://127.0.0.1:${proxySrv.address().port}`;
+    const localUrl = `http://127.0.0.1:${localSrv.address().port}/ping`;
+    const pFetch = createEnvProxyFetch({
+      env: { HTTP_PROXY: proxyUrl, HTTPS_PROXY: proxyUrl, NO_PROXY: '127.0.0.1,localhost,.bypass.example' },
+    });
+
+    const extRes = await pFetch('http://scholar.example.org/api?q=1');
+    const extJson = await extRes.json();
+    assert.equal(extJson.proxied, true);
+    assert.equal(seenProxyTargets[0], 'http://scholar.example.org/api?q=1');
+
+    const directRes = await pFetch(localUrl);
+    const directJson = await directRes.json();
+    assert.equal(directJson.direct, true);
+    assert.equal(seenProxyTargets.length, 1);
+
+    const deadFetch = createEnvProxyFetch({
+      env: { HTTP_PROXY: 'http://127.0.0.1:9', HTTPS_PROXY: 'http://127.0.0.1:9', NO_PROXY: '127.0.0.1,localhost' },
+    });
+    const t0 = performance.now();
+    await assert.rejects(() => deadFetch('https://api.openalex.org/works'), /fetch failed/i);
+    assert.ok(performance.now() - t0 < 1500, 'Dead proxy must reject rapidly without hitting real internet');
+  } finally {
+    proxySrv.close();
+    localSrv.close();
   }
 });

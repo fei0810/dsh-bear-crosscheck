@@ -17,6 +17,7 @@ const INDEX_SCHEMA_VERSION = 2;
 const SYNC_SHORT_CIRCUIT_MS = 30_000;
 const MAX_SCAN_DEPTH = 5;
 const STOP_WORDS = new Set(['the', 'and', 'for', 'with', 'from', 'that', 'this', 'into', 'using', 'based', 'study', 'analysis']);
+const docTokenCache = new WeakMap();
 
 const sha256 = v => createHash('sha256').update(v).digest('hex');
 
@@ -362,9 +363,21 @@ export function createLocalLibrary({ getConfig, stateRoot }) {
   }
 
   function scoreDoc(doc, query, wantDoi, exactTitle) {
-    const qNorm = normalizeTitle(query);
-    const titleNorm = normalizeTitle(doc.title);
     if (wantDoi && doc.doi === wantDoi) return { score: 2.0, matched_fields: ['doi'] };
+    const headLen = (doc.text_head_4k || '').length;
+    let tok = docTokenCache.get(doc);
+    if (!tok || tok.headLen !== headLen) {
+      tok = {
+        headLen,
+        titleNorm: normalizeTitle(doc.title),
+        titleWords: new Set(queryTokens(doc.title)),
+        authorWords: new Set((doc.authors ?? []).flatMap(a => surnameTokens(a))),
+        absWords: new Set(queryTokens(`${doc.abstract} ${doc.venue || ''} ${normalizeLocalBasename(doc.path)} ${doc.text_head_4k || ''}`)),
+      };
+      docTokenCache.set(doc, tok);
+    }
+    const qNorm = normalizeTitle(query);
+    const { titleNorm, titleWords, authorWords, absWords } = tok;
     if (exactTitle) {
       return titleNorm && qNorm && titleNorm === qNorm
         ? { score: 1.8, matched_fields: ['title_exact'] }
@@ -374,9 +387,6 @@ export function createLocalLibrary({ getConfig, stateRoot }) {
     if (!qToks.length) return { score: 0, matched_fields: [] };
     const matched = new Set();
     let hits = 0;
-    const titleWords = new Set(queryTokens(doc.title));
-    const authorWords = new Set((doc.authors ?? []).flatMap(a => surnameTokens(a)));
-    const absWords = new Set(queryTokens(`${doc.abstract} ${doc.venue || ''} ${normalizeLocalBasename(doc.path)} ${doc.text_head_4k || ''}`));
     for (const t of qToks) {
       if (titleWords.has(t)) { hits += 2; matched.add('title'); }
       else if (authorWords.has(t)) { hits += 1.5; matched.add('authors'); }

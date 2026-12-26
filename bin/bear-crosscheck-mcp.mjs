@@ -6,10 +6,10 @@
  * 并从环境变量装配开放源 + 玻尔 CLI（bohr-cli，推荐）+ Exa/Parallel 检索配置。
  */
 import { execFileSync } from 'node:child_process';
-import http from 'node:http';
 import { createMcpServer, MCP_VERSION } from '../mcp/server.mjs';
 import { fromEnvConfig } from '../plugin/config.mjs';
 import { createCrossCheckRuntime, resolveStateRoot } from '../plugin/core-runtime.mjs';
+import { installEnvProxyFetchFallback } from '../plugin/env-proxy-fetch.mjs';
 import { readLocalStatsSummary, runDoctorCheck } from '../plugin/local-stats.mjs';
 
 function ensureLoopbackNoProxy(env = process.env) {
@@ -67,9 +67,7 @@ function ensureMacSystemProxy() {
 ensureMacSystemProxy();
 ensureLoopbackNoProxy(process.env);
 
-if (typeof http.setGlobalProxyFromEnv === 'function') {
-  http.setGlobalProxyFromEnv();
-}
+const proxyBackend = installEnvProxyFetchFallback(process.env);
 
 const args = process.argv.slice(2);
 
@@ -132,7 +130,7 @@ if (args.includes('--print-config')) {
 if (args.includes('--doctor')) {
   const { config, resolveCredential } = fromEnvConfig(process.env);
   const stateRoot = resolveStateRoot(config);
-  const report = await runDoctorCheck({ config, resolveCredential, stateRoot, version: MCP_VERSION, allowCwdRoot: true });
+  const report = await runDoctorCheck({ config, resolveCredential, stateRoot, version: MCP_VERSION, allowCwdRoot: true, proxyBackend });
   process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
   process.exit(report.ok ? 0 : 1);
 }
