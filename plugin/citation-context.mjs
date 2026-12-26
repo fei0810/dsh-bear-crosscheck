@@ -1,0 +1,209 @@
+/**
+ * @fileoverview 引文—正文主张对位核查（Citation-Claim Alignment / 识别「真文献 + 假归属」张冠李戴）。
+ *
+ * 零额外外部请求：直接复用批量验引已拉回的官方 `title + summary (abstract)`，
+ * 将用户正文中引用 `\cite{key}` 或 `[n]` 的原句与对应文献核对两类高置信度错配：
+ *   1. 显著性/效应方向反转（polarity_conflict）：如文献摘要明确报告“无显著差异/未能改善”，正文单独引用该文献却宣称“显著降低/显著有效”；
+ *   2. 领域主题完全脱节（topic_disjoint）：正文针对单一引文做出具体实证陈述，但与该文献题名+完整摘要零学科词根重叠。
+ */
+import { evaluateSemanticClaimGates } from './workflow-gates.mjs';
+
+const cleanText = s => String(s ?? '').replace(/\s+/g, ' ').trim();
+const REF_HEADING_RE = /^\s*(?:#{1,6}\s*|\*{1,2})?(?:references|bibliography|works cited|literature cited|参考文献|引用文献)(?:\*{1,2})?\s*[:：]?\s*$/imu;
+
+const DOMAIN_STOP_WORDS = new Set([
+  'that', 'this', 'with', 'from', 'were', 'have', 'been', 'which', 'their', 'these', 'those',
+  'than', 'into', 'between', 'after', 'before', 'under', 'over', 'among', 'across', 'through',
+  'study', 'studies', 'paper', 'papers', 'article', 'work', 'works', 'research', 'results', 'result',
+  'method', 'methods', 'approach', 'approaches', 'analysis', 'analyses', 'data', 'dataset', 'model', 'models',
+  'based', 'using', 'used', 'show', 'shows', 'showed', 'shown', 'demonstrate', 'demonstrated', 'demonstrates',
+  'confirm', 'confirmed', 'report', 'reported', 'reports', 'find', 'found', 'suggest', 'suggested', 'observed',
+  'significant', 'significantly', 'higher', 'lower', 'increase', 'increased', 'decrease', 'decreased', 'improved',
+  'reduced', 'effect', 'effects', 'rate', 'rates', 'level', 'levels', 'group', 'groups', 'compared', 'control',
+  'previous', 'prior', 'recent', 'recently', 'similar', 'standard', 'follow', 'followed', 'according', 'al', 'et',
+]);
+
+const GENERIC_FRAMING_ZH = new Set(['研究', '表明', '显示', '证实', '发现', '报道', '方法', '分析', '结果', '数据', '模型', '显著', '提高', '降低', '增加', '减少', '改善', '相比', '对照', '文献', '此前', '既往']);
+
+function extractDomainStems(str) {
+  const folded = String(str ?? '')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+  const enWords = (folded.match(/[a-z]{4,}/gu) ?? [])
+    .filter(w => !DOMAIN_STOP_WORDS.has(w))
+    .map(w => (w.length >= 6 ? w.slice(0, 5) : w));
+  const zhChunks = [];
+  for (const seg of (folded.match(/[\u4e00-\u9fff]{2,}/gu) ?? [])) {
+    if (GENERIC_FRAMING_ZH.has(seg)) continue;
+    if (seg.length <= 4) {
+      zhChunks.push(seg);
+    } else {
+      for (let i = 0; i + 2 <= seg.length; i++) {
+        const bi = seg.slice(i, i + 2);
+        if (!GENERIC_FRAMING_ZH.has(bi)) zhChunks.push(bi);
+      }
+    }
+  }
+  return {
+    en: new Set(enWords),
+    zh: new Set(zhChunks),
+  };
+}
+
+function splitManuscriptProse(rawDraft) {
+  const raw = String(rawDraft ?? '');
+  // Strip @entry{...} BibTeX blocks, \bibitem{...} blocks, and everything after a References heading
+  let prose = raw;
+  const headingMatch = REF_HEADING_RE.exec(prose);
+  if (headingMatch) prose = prose.slice(0, headingMatch.index);
+  prose = prose
+    .replace(/@[a-zA-Z]+\s*\{[\s\S]*?\n\s*\}/g, ' ')
+    .replace(/\\begin\{thebibliography\}[\s\S]*?\\end\{thebibliography\}/g, ' ')
+    .replace(/\\bibitem(?:\[[^\]]*\])?\{[^}]+\}[\s\S]*?(?=\\bibitem|$)/g, ' ');
+
+  const bodyLines = prose
+    .split(/\r?\n/)
+    .map(l => l.trim())
+    .filter(l => l && !/^(?:\[\d{1,3}\]|\d{1,3}[.)]\s+)/.test(l) && !/^%/.test(l));
+
+  return bodyLines
+    .join(' ')
+    .split(/(?<=[.!?])\s+|(?<=[。！？])\s*/u)
+    .map(s => cleanText(s))
+    .filter(s => s.length >= 16);
+}
+
+function expandNumericBracketSpec(spec) {
+  const nums = [];
+  for (const part of String(spec ?? '').split(/[,，;；\s]+/)) {
+    const range = /^(\d{1,3})\s*[–—-]\s*(\d{1,3})$/.exec(part.trim());
+    if (range) {
+      const a = Number(range[1]);
+      const b = Number(range[2]);
+      if (b >= a && b - a <= 15) {
+        for (let k = a; k <= b; k++) nums.push(k);
+      }
+    } else if (/^\d{1,3}$/.test(part.trim())) {
+      nums.push(Number(part.trim()));
+    }
+  }
+  return nums;
+}
+
+/**
+ * 从草稿正文中建立 `entry.key -> [{ sentence, soleCitation }]` 映射。
+ * `soleCitation === true` 表示该句仅单独绑定了这一篇文献（未合并 `[1, 2, 3]` 等多引文列表），可安全做极性与主题核对。
+ */
+export function extractInTextCitationContexts(rawDraft, entries = []) {
+  const byKey = new Map();
+  if (!rawDraft || !Array.isArray(entries) || !entries.length) return byKey;
+
+  const keySet = new Set(entries.map(e => e.key));
+  const numToKey = new Map();
+  entries.forEach((e, idx) => {
+    const m = /^ref_(\d+)$/i.exec(e.key);
+    const n = m ? Number(m[1]) : (idx + 1);
+    if (!numToKey.has(n)) numToKey.set(n, e.key);
+  });
+
+  const sentences = splitManuscriptProse(rawDraft);
+  for (const sent of sentences) {
+    const citedKeysInSent = new Set();
+
+    // 1. LaTeX \cite{k1, k2}
+    for (const cm of sent.matchAll(/\\[a-z]*cite[a-z]*\*?(?:\[[^\]]*\])*\{([^}]+)\}/giu)) {
+      for (const k of cm[1].split(',').map(s => s.trim()).filter(Boolean)) {
+        if (keySet.has(k)) citedKeysInSent.add(k);
+      }
+    }
+
+    // 2. Bracketed numbered citations [1] or [1, 3] or [2-4]
+    for (const bm of sent.matchAll(/\[(\d{1,3}(?:\s*[,，;；–—-]\s*\d{1,3})*)\]/gu)) {
+      for (const num of expandNumericBracketSpec(bm[1])) {
+        const mapped = numToKey.get(num);
+        if (mapped) citedKeysInSent.add(mapped);
+      }
+    }
+
+    if (!citedKeysInSent.size) continue;
+    const soleCitation = citedKeysInSent.size === 1;
+    const cleanSentence = cleanText(
+      sent
+        .replace(/\\[a-z]*cite[a-z]*\*?(?:\[[^\]]*\])*\{[^}]+\}/giu, '')
+        .replace(/\[\d{1,3}(?:\s*[,，;；–—-]\s*\d{1,3})*\]/gu, ''),
+    );
+    if (cleanSentence.length < 14) continue;
+
+    for (const k of citedKeysInSent) {
+      const list = byKey.get(k) ?? [];
+      if (list.length < 4) list.push({ sentence: cleanSentence, soleCitation });
+      byKey.set(k, list);
+    }
+  }
+  return byKey;
+}
+
+/**
+ * 核对单条已核实文献（`hit`）与其在正文中的引述句（`contexts`）是否存在高置信度张冠李戴。
+ * 返回 `null`（未检出高危冲突）或 `{ kind: 'polarity_conflict' | 'topic_disjoint', reason, sentence }`。
+ */
+export function detectCitationClaimMismatch(entry, hit, contexts = []) {
+  if (!hit || !Array.isArray(contexts) || !contexts.length) return null;
+  const soleContexts = contexts.filter(c => c.soleCitation);
+  if (!soleContexts.length) return null;
+
+  const paperTitle = cleanText(hit.title || '');
+  const paperAbstract = cleanText(hit.summary || '');
+  const paperEvidenceText = [paperTitle, paperAbstract].filter(Boolean).join('. ');
+  if (paperEvidenceText.length < 24) return null;
+
+  for (const { sentence } of soleContexts) {
+    // 1. Statistical Polarity Flip against Abstract/Title (reuses calibrated G3 gate with 0% FPR)
+    if (paperAbstract.length >= 60) {
+      const gateRes = evaluateSemanticClaimGates(sentence, [{ quote: paperAbstract }]);
+      if (gateRes.signals.some(s => s.signal === 'g3_polarity_divergence')) {
+        return {
+          kind: 'polarity_conflict',
+          sentence: sentence.slice(0, 140),
+          reason: `疑似引文张冠李戴（效应方向相反）：文献真实存在，但该文献摘要报告的显著性/结论方向与正文引述句「${sentence.slice(0, 56)}${sentence.length > 56 ? '…' : ''}」相反，请调用 bear_read 核对原文。`,
+        };
+      }
+    }
+
+    // 2. Severe Domain / Topic Disjointness (requires full abstract >= 120 chars & same-script rich terms & 0 stem overlap)
+    if (paperAbstract.length >= 120) {
+      const sentStems = extractDomainStems(sentence);
+      const paperStems = extractDomainStems(paperEvidenceText);
+      // Compare in English when both sentence and paper have substantive English domain vocabulary
+      if (sentStems.en.size >= 5 && paperStems.en.size >= 12) {
+        let shared = 0;
+        for (const st of sentStems.en) {
+          if (paperStems.en.has(st)) { shared += 1; break; }
+        }
+        if (shared === 0) {
+          return {
+            kind: 'topic_disjoint',
+            sentence: sentence.slice(0, 140),
+            reason: `疑似引文张冠李戴（主题无关）：文献本身真实存在（「${paperTitle.slice(0, 52)}${paperTitle.length > 52 ? '…' : ''}」），但其题名与摘要同正文引述句毫无学科交集，请核查是否引错序号或键名。`,
+          };
+        }
+      }
+      // Compare in Chinese when both sentence and paper abstract are Chinese
+      if (sentStems.zh.size >= 5 && paperStems.zh.size >= 12) {
+        let shared = 0;
+        for (const st of sentStems.zh) {
+          if (paperStems.zh.has(st)) { shared += 1; break; }
+        }
+        if (shared === 0) {
+          return {
+            kind: 'topic_disjoint',
+            sentence: sentence.slice(0, 140),
+            reason: `疑似引文张冠李戴（主题无关）：文献真实存在（「${paperTitle.slice(0, 44)}」），但题名与摘要同正文引述句无主题交集，请核查引文序号。`,
+          };
+        }
+      }
+    }
+  }
+  return null;
+}

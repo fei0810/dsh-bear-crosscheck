@@ -11,7 +11,7 @@ import { createHash } from 'node:crypto';
 import { TOOL_CONTRACTS } from '../plugin/contracts.mjs';
 import { QA_GUIDANCE, presentRead, presentReview, summarizeSearch } from '../plugin/qa-presentation.mjs';
 
-export const MCP_VERSION = '3.8.0';
+export const MCP_VERSION = '3.9.0';
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2025-03-26', '2024-11-05']);
 const MAX_MCP_FRAME_BYTES = 8 * 1024 * 1024;
 const MAX_HEADER_BYTES = 16 * 1024;

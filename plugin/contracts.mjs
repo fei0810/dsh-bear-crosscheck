@@ -191,9 +191,10 @@ export const bear_review = {
     + 'Use sentence mode (default) for per-sentence factual verification, and audit_mode="batch_citations" for full draft or BibTeX DOI/author/year/preprint checks. '
     + 'Only use when checking specific manuscript wording or citations; do not submit your own research-QA reply for review.',
   parameters: obj({
-    draft: str('Original draft paragraph, Markdown/LaTeX section, or BibTeX entries to check.'),
-    audit_mode: oneOfEnum(['sentence', 'batch_citations'], 'sentence（默认，逐句核对）或 batch_citations（整篇 .md/.tex/.bib 引用批量快检）'),
-    source_format: oneOfEnum(['auto', 'markdown', 'latex', 'bibtex'], 'batch_citations 下的输入格式，默认 auto 自动识别'),
+    draft: str('Original draft paragraph, Markdown/LaTeX section, plain-text reference list, or BibTeX entries to check.'),
+    audit_mode: oneOfEnum(['sentence', 'batch_citations'], 'sentence（默认，逐句核对）或 batch_citations（整篇 .md/.tex/.bib 或纯文本参考文献批量验引、补齐 DOI 与文内张冠李戴核查）'),
+    source_format: oneOfEnum(['auto', 'markdown', 'latex', 'bibtex', 'references'], 'batch_citations 下的输入格式，默认 auto 自动识别；纯文本无 DOI 参考文献列表（Word/EndNote/Vancouver/APA/国标 GB/T 7714）可显式设为 references'),
+    offset: int('batch_citations 分批续审起始偏移（0 起，默认 0）。当上一批返回 summary.next_offset 时传入该值即可续审剩余参考文献。', { default: 0 }),
     done: bool('Set true when this card completes the user request.'),
     related_clues: arr(obj({
       doi_or_url: str('Verified DOI or URL from bear_search hits in this session.'),

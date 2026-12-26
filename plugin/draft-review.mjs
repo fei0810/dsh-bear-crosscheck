@@ -557,6 +557,8 @@ function manuscriptReview({ owner, args, cards, sessionHits = [], comparisonsByC
     }
     const decision = usable ? (original === strippedProposal ? 'keep' : 'revise') : 'unverified';
     const revision = decision === 'unverified' ? '' : strippedProposal;
+    const abstractOnlyContext = evidence.some(ref => ref.scope === 'abstract_only')
+      || (!evidence.length && sessionHits.some(h => h?.open_access === false || ['abstract', 'metadata_only'].includes(h?.claim_scope)));
     const reason = usable
       ? ''
       : issue
@@ -565,7 +567,9 @@ function manuscriptReview({ owner, args, cards, sessionHits = [], comparisonsByC
           ? '此处包含公式或复杂排版，请打开原页人工核对。'
           : bounded(row?.uncertainty, 360)
             ? row.uncertainty
-            : '暂未在开放原文中定位到直接依据，建议核对原论文或补充链接。';
+            : abstractOnlyContext
+              ? '该文献未开放全文（仅公开摘要/题录，无法核对正文或分表）；若已下载原 PDF，放入本地文献库目录即可免联网定位原页核查。'
+              : '暂未在开放原文中定位到直接依据，建议核对原论文或补充链接。';
     items.push({ original, at, revision, decision, reason, evidence });
   }
   if (draft.slice(cursor).trim()) return { ok: false, error: 'Include every original sentence.' };

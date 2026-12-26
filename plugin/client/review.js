@@ -50,6 +50,8 @@ window.__ModuleLoader__.load({
       body[data-ds-dark-theme] .bear-badge[data-tone=danger]{color:#fda29b;background:rgba(240,68,56,.20);border-color:rgba(249,112,102,.48)}
       .bear-review .sentence[data-risk=high]{border-inline-start:3px solid var(--dsw-alias-state-error-primary,#d92d20);padding-inline:10px 8px;background:rgba(217,45,32,.035);border-radius:0 6px 6px 0}
       body[data-ds-dark-theme] .bear-review .sentence[data-risk=high]{border-inline-start-color:#f97066;background:rgba(240,68,56,.08)}
+      .bear-review .sentence[data-risk=warn]{border-inline-start:3px solid var(--dsw-alias-state-warn-label,#d97706);padding-inline:10px 8px;background:rgba(245,178,39,.05);border-radius:0 6px 6px 0}
+      body[data-ds-dark-theme] .bear-review .sentence[data-risk=warn]{border-inline-start-color:#fbbf24;background:rgba(245,158,11,.08)}
       .bear-summary-alert{color:var(--dsw-alias-state-error-primary,#b42318);font-weight:600}
       body[data-ds-dark-theme] .bear-summary-alert{color:#fda29b}
       .bear-stack{display:flex;flex-direction:column;gap:10px}
@@ -138,16 +140,27 @@ window.__ModuleLoader__.load({
       const selected = choice?.navigation === tab.navigation.revision ? choice.index : params.index;
       return h(Evidence, { ...params, index: selected, select: index => setChoice({ navigation: tab.navigation.revision, index }) });
     }
+    const isItemAccepted = (item, state) => item.decision !== 'unverified' && state?.edit == null
+      && (typeof state?.accepted === 'boolean' ? state.accepted : (item.decision === 'keep' && Boolean(item.revision)));
     function reviewMarkdown(review, states) {
-      let text = '', cursor = 0;
+      let text = '', annotated = '', cursor = 0;
+      const verifiedSentences = [];
       const notes = [];
       for (const [i, item] of review.items.entries()) {
         const state = states[i] || {};
-        text += review.draft.slice(cursor, item.at);
-        const sentence = state.accepted ? item.revision : state.edit ?? item.original;
+        const acc = isItemAccepted(item, state);
+        const gap = review.draft.slice(cursor, item.at);
+        text += gap;
+        annotated += gap;
+        const sentence = acc ? item.revision : state.edit ?? item.original;
         text += sentence;
+        const shortReason = String(item.reason || '请核对原论文').replace(/\s+/g, ' ').slice(0, 56);
+        annotated += item.decision === 'unverified'
+          ? sentence + '【待核实：' + shortReason + '】'
+          : (state.edit != null && state.edit !== item.revision ? sentence + '【已编辑待复核】' : sentence);
+        if (acc && sentence) verifiedSentences.push(sentence);
         cursor = item.at + item.original.length;
-        const status = state.accepted ? '已采纳' : state.edit != null ? '已编辑，待复核' : '未采纳';
+        const status = acc ? (item.decision === 'keep' ? '已核实保留' : '已采纳改写') : state.edit != null ? '已编辑，待复核' : (item.decision === 'unverified' ? '待核实' : '未采纳');
         notes.push('### 第 ' + (i + 1) + ' 句 · ' + status, '原句：' + item.original,
           verdict[item.decision] + (item.reason ? '。' + item.reason : ''), '当前稿句：' + sentence,
           ...item.evidence.map(ref => (ref.layout === 'region' ? '需对照原页核实。' : '> ' + ref.quote) + '\n\n' + citation(ref)), '');
@@ -165,13 +178,17 @@ window.__ModuleLoader__.load({
           notes.push('提示：如需更深入的反方证据核查报告，可进一步配合 ' + review.deep_review_handoff + ' 核查。', '');
         }
       }
-      const paragraph = (text + review.draft.slice(cursor)).trim();
-      return { paragraph, record: '# 有据可查 · 核对记录\n\n' + paragraph + '\n\n' + notes.join('\n\n') };
+      const tail = review.draft.slice(cursor);
+      const paragraph = (text + tail).trim();
+      const annotatedParagraph = (annotated + tail).trim();
+      const verifiedOnlyParagraph = verifiedSentences.join(' ').trim();
+      return { paragraph, annotatedParagraph, verifiedOnlyParagraph, record: '# 有据可查 · 核对记录\n\n' + annotatedParagraph + '\n\n' + notes.join('\n\n') };
     }
     const auditStatusLabel = {
       verified: '已核验',
       retracted: '已撤稿告警',
       fabricated_doi: '疑似编造 DOI',
+      claim_mismatch: '疑似张冠李戴',
       author_year_mismatch: '作者或年份不符',
       title_mismatch: '题名不符',
       preprint_superseded: '已有正式期刊版',
@@ -181,6 +198,7 @@ window.__ModuleLoader__.load({
       verified: 'ok',
       retracted: 'danger',
       fabricated_doi: 'danger',
+      claim_mismatch: 'warn',
       author_year_mismatch: 'warn',
       title_mismatch: 'warn',
       preprint_superseded: 'info',
@@ -202,14 +220,17 @@ window.__ModuleLoader__.load({
       ].filter(Boolean);
       const lines = [
         '# 有据可查 · 参考文献批量核对记录',
-        `总计 ${s.total ?? audit.items?.length ?? 0} 条：已核验 ${s.verified ?? 0}，发现问题 ${s.issues ?? 0}（编造 DOI ${s.fabricated_doi ?? 0}，作者/年份/题名不符 ${s.mismatch ?? 0}，预印本已正式发表 ${s.preprint_superseded ?? 0}${s.retracted ? `，已撤稿 ${s.retracted}` : ''}，待核实 ${s.unverified ?? 0}）。`,
+        `总计 ${s.total ?? audit.items?.length ?? 0} 条：已核验 ${s.verified ?? 0}${s.doi_completed ? `（自动补齐 DOI ${s.doi_completed}）` : ''}，发现问题 ${s.issues ?? 0}（编造 DOI ${s.fabricated_doi ?? 0}，作者/年份/题名不符 ${s.mismatch ?? 0}${s.claim_mismatch ? `，疑似张冠李戴 ${s.claim_mismatch}` : ''}，预印本已正式发表 ${s.preprint_superseded ?? 0}${s.retracted ? `，已撤稿 ${s.retracted}` : ''}，待核实 ${s.unverified ?? 0}）。`,
         ...(warnParts.length ? [`注意：${warnParts.join('；')}。`] : []),
       ];
       for (const [i, item] of (audit.items || []).entries()) {
         const url = safeHttpsUrl(item.canonical?.url);
-        lines.push(`### [${i + 1}] ${escMdLabel(item.key)} · ${auditStatusLabel[item.status] || item.status}`,
+        lines.push(`### [${i + 1}] ${escMdLabel(item.key)} · ${auditStatusLabel[item.status] || item.status}${item.doi_completed ? ' · 已补齐 DOI' : ''}`,
           escMdLabel(item.reason || ''),
           url ? `核验链接：[${escMdLabel(item.canonical?.title || url)}](<${url}>)` : '');
+      }
+      if (audit.completed_references) {
+        lines.push('### 补齐 DOI 后的规范参考文献列表', '```text\n' + audit.completed_references + '\n```');
       }
       if (audit.corrected_bibtex) {
         lines.push('### 修正后的 BibTeX', '```bibtex\n' + audit.corrected_bibtex.replace(/```/g, '\\`\\`\\`') + '\n```');
@@ -237,43 +258,62 @@ window.__ModuleLoader__.load({
         try { return JSON.parse(sessionStorage.getItem(storageKey)) || {}; } catch { return {}; }
       });
       const [message, setMessage] = useState('');
-      const update = (i, delta) => {
-        const next = { ...states, [i]: { ...states[i], ...delta } };
+      const persist = next => {
         setStates(next);
         try { sessionStorage.setItem(storageKey, JSON.stringify(next)); } catch {}
+      };
+      const update = (i, delta) => persist({ ...states, [i]: { ...states[i], ...delta } });
+      const acceptAllVerified = () => {
+        const next = { ...states };
+        review.items.forEach((it, idx) => {
+          if (it.decision !== 'unverified' && Boolean(it.revision) && next[idx]?.edit == null) {
+            next[idx] = { ...next[idx], accepted: true, edit: null };
+          }
+        });
+        persist(next);
+        setMessage('已一键采纳全部已核实改写');
       };
       async function act(fn) {
         try { setMessage(await fn()); }
         catch (err) { setMessage(err.name === 'AbortError' ? '已取消保存' : '操作未完成：' + err.message); }
       }
-      const copy = text => act(async () => { await navigator.clipboard.writeText(text); return '已复制'; });
+      const copy = (text, okMsg = '已复制') => act(async () => { await navigator.clipboard.writeText(text); return okMsg; });
       const output = reviewMarkdown(review, states);
-      const accepted = review.items.filter((_, i) => states[i]?.accepted).length;
+      const unverifiedCount = review.items.filter(it => it.decision === 'unverified').length;
+      const verifiedTotal = review.items.length - unverifiedCount;
+      const accepted = review.items.filter((it, i) => isItemAccepted(it, states[i])).length;
+      const pendingRevises = review.items.filter((it, i) => it.decision === 'revise' && Boolean(it.revision) && states[i]?.edit == null && !isItemAccepted(it, states[i])).length;
+      const dirtyCount = review.items.filter((it, i) => states[i]?.edit != null && states[i].edit !== it.revision).length;
       return h('article', { className: 'bear-review', 'aria-label': '稿句核对' }, h('style', null, css),
-        h('h3', null, '稿句核对'), h('small', null, '已采纳 ' + accepted + ' / ' + review.items.length + ' 句'),
+        h('h3', null, '稿句核对'),
+        h('small', null, `已就绪 ${accepted} / ${verifiedTotal} 句已核实` + (unverifiedCount > 0 ? ` · 待核实 ${unverifiedCount} 句` : '')),
         review.items.map((item, i) => {
           const state = states[i] || {}, editable = item.decision !== 'unverified' && Boolean(item.revision);
+          const itemAcc = isItemAccepted(item, state);
           const editing = state.edit != null, dirty = editing && state.edit !== item.revision;
           const follow = '请重新核对这句稿件：「' + (state.edit ?? item.original) + '」。论文来源：' +
             (state.source || item.evidence.map(r => safeHttpsUrl(r.url) || ('本地文献：' + (r.title || place(r)))).join('、') || '（请补充 DOI 或论文链接）');
-          return h('section', { key: i, className: 'sentence' },
+          return h('section', { key: i, className: 'sentence', ...(item.decision === 'unverified' ? { 'data-risk': 'warn' } : {}) },
             h('strong', null, (review.items.length > 1 ? '第 ' + (i + 1) + ' 句 · ' : '') + verdict[item.decision]),
             h('p', { className: 'manuscript' }, item.original), item.reason && h('small', null, item.reason),
             item.decision === 'revise' && !editing && h('p', { className: 'manuscript' }, changed(item.original, item.revision)),
             editing && h('textarea', { 'aria-label': '编辑稿句', value: state.edit,
               onChange: event => update(i, { edit: event.target.value, accepted: false }) }),
             dirty && h('p', { className: 'pending' }, '已编辑，待复核'),
-            !item.evidence.length && h('input', { placeholder: '补充 DOI 或论文链接', 'aria-label': '补充论文来源',
+            !item.evidence.length && h('input', { placeholder: '补充 DOI / 论文链接，或放入本地文献库', 'aria-label': '补充论文来源',
               value: state.source || '', onChange: event => update(i, { source: event.target.value }) }),
             h('div', { className: 'actions' },
               item.evidence.map((ref, j) => btn('核对原文 ' + (j + 1), () => open(review, i, j), { key: j })),
-              editable && !dirty && btn(state.accepted ? '撤销采纳' : '采纳此句', () => update(i, { accepted: !state.accepted, edit: null })),
+              editable && !dirty && item.decision === 'revise' && btn(itemAcc ? '撤销采纳' : '采纳此句', () => update(i, { accepted: !itemAcc, edit: null })),
               editable && btn(editing ? '取消编辑' : '编辑', () => update(i, { edit: editing ? null : item.revision, accepted: false })),
               editable && !dirty && btn('复制稿句', () => copy(item.revision)),
-              (dirty || !editable) && btn('复制复核请求', () => copy(follow))));
+              (dirty || !editable) && btn('复制复核请求', () => copy(follow, '已复制复核请求'))));
         }),
         h('div', { className: 'actions' },
-          review.items.length > 1 && btn('复制已核段落', () => copy(output.paragraph), { disabled: accepted !== review.items.length }),
+          pendingRevises > 0 && btn(`一键采纳全部改写（${pendingRevises} 句）`, acceptAllVerified),
+          review.items.length > 1 && unverifiedCount === 0 && btn('复制已核段落', () => copy(output.paragraph, '已复制已核段落'), { disabled: accepted !== verifiedTotal || dirtyCount > 0 }),
+          review.items.length > 1 && unverifiedCount > 0 && btn('复制修订稿（含待核实标记）', () => copy(output.annotatedParagraph, '已复制带标记修订稿')),
+          review.items.length > 1 && unverifiedCount > 0 && accepted > 0 && btn(`仅复制已核实句（${accepted} 句）`, () => copy(output.verifiedOnlyParagraph, '已复制已核实句')),
           btn('保存核对记录', () => act(() => save(output.record, review.id)))),
         Array.isArray(review.related_clues) && review.related_clues.length > 0 && h('section', { className: 'bear-clues', 'aria-label': '可能遗漏的关键文献与反方线索' },
           h('strong', null, '可能遗漏的关键文献 / 反方线索'),
@@ -303,7 +343,9 @@ window.__ModuleLoader__.load({
       };
       const warnParts = [
         audit.status === 'partial' && '超时部分返回',
-        s.truncated_entries > 0 && `截断前 25 条（共 ${s.detected_total ?? (s.total + s.truncated_entries)} 条，${s.truncated_entries} 条未审）`,
+        s.doi_completed > 0 && `自动补齐 DOI ${s.doi_completed} 条`,
+        s.claim_mismatch > 0 && `疑似张冠李戴 ${s.claim_mismatch} 条`,
+        s.truncated_entries > 0 && `已核前 ${s.total ?? 0} 条（共 ${s.detected_total ?? (s.total + s.truncated_entries)} 条，剩余 ${s.truncated_entries} 条待续审）`,
         s.unprocessed > 0 && `${s.unprocessed} 条未处理`,
         s.omitted_for_size > 0 && `${s.omitted_for_size} 条折叠`,
       ].filter(Boolean);
@@ -311,6 +353,9 @@ window.__ModuleLoader__.load({
         s.retracted > 0 && `已撤稿 ${s.retracted}`,
         s.fabricated_doi > 0 && `疑似编造 DOI ${s.fabricated_doi}`,
       ].filter(Boolean);
+      const nextOffsetPrompt = Number.isInteger(s.next_offset) && s.truncated_entries > 0
+        ? `请继续调用 bear_review（audit_mode="batch_citations", source_format="${audit.source_format || 'auto'}", offset=${s.next_offset}）核对上一份参考文献中剩余的 ${s.truncated_entries} 条引用。`
+        : '';
       return h('article', { className: 'bear-review', 'aria-label': '参考文献批量核对' }, h('style', null, css),
         h('h3', null, '参考文献批量核对（' + (audit.source_format || 'auto') + '）'),
         h('small', null,
@@ -318,10 +363,13 @@ window.__ModuleLoader__.load({
           highRiskParts.length > 0 && h('span', { className: 'bear-summary-alert' }, `（高危：${highRiskParts.join('，')}）`)),
         (audit.items || []).map((item, i) => {
           const href = safeHttpsUrl(item.canonical?.url);
-          const isHighRisk = item.status === 'retracted' || item.status === 'fabricated_doi';
+          const riskAttr = (item.status === 'retracted' || item.status === 'fabricated_doi')
+            ? 'high'
+            : (item.status === 'claim_mismatch' ? 'warn' : undefined);
           const tone = auditStatusTone[item.status];
-          return h('section', { key: item.key + i, className: 'sentence', ...(isHighRisk ? { 'data-risk': 'high' } : {}) },
+          return h('section', { key: item.key + i, className: 'sentence', ...(riskAttr ? { 'data-risk': riskAttr } : {}) },
             h('span', { className: 'bear-badge', ...(tone ? { 'data-tone': tone } : {}) }, auditStatusLabel[item.status] || item.status),
+            item.doi_completed && h('span', { className: 'bear-badge', 'data-tone': 'ok' }, '已补齐 DOI'),
             h('strong', null, item.key),
             item.reason && h('p', null, item.reason),
             (href || item.corrected_bibtex) && h('div', { className: 'actions' },
@@ -329,12 +377,49 @@ window.__ModuleLoader__.load({
               item.corrected_bibtex && btn('复制单条 BibTeX', () => copyText(item.corrected_bibtex, '已复制 BibTeX'))));
         }),
         h('div', { className: 'actions' },
+          nextOffsetPrompt && btn(`复制续审剩余 ${s.truncated_entries} 条指令`, () => copyText(nextOffsetPrompt, '已复制续审指令')),
+          audit.completed_references && btn('复制补齐 DOI 引文列表', () => copyText(audit.completed_references, '已复制补齐 DOI 后的引文列表')),
           audit.corrected_bibtex && btn('复制全部修正 BibTeX', () => copyText(audit.corrected_bibtex, '已复制全部 BibTeX')),
           btn('保存批量核对记录', saveBatch)),
         h('small', { role: 'status' }, message));
     }
     // DSH normalizes direct calls and nested PTC calls into the same chat
     // tree. Trust the tool named on the result, never JSON from a wrapper.
+    function mergeBatchAudits(prev, next) {
+      const prevOff = prev?.summary?.offset ?? 0;
+      const nextOff = next?.summary?.offset ?? 0;
+      if (!prev || prev.format !== 'crosscheck.batch_audit.v1' || prevOff === nextOff) return next;
+      const chunks = [...(prev._batches || [{ offset: prevOff, payload: prev }]).filter(b => b.offset !== nextOff), { offset: nextOff, payload: next }]
+        .sort((a, b) => a.offset - b.offset);
+      const items = chunks.flatMap(b => b.payload.items || []);
+      const count = st => items.filter(i => i.status === st).length;
+      const lastSum = chunks[chunks.length - 1].payload.summary || {};
+      const verified = count('verified'), retracted = count('retracted'), fabricated = count('fabricated_doi');
+      const preSup = count('preprint_superseded'), claimMis = count('claim_mismatch');
+      const mismatch = count('author_year_mismatch') + count('title_mismatch'), unverified = count('unverified');
+      const doiComp = items.filter(i => i.doi_completed).length;
+      return {
+        ...next,
+        _batches: chunks,
+        items,
+        corrected_bibtex: chunks.map(b => b.payload.corrected_bibtex).filter(Boolean).join('\n\n'),
+        completed_references: chunks.map(b => b.payload.completed_references).filter(Boolean).join('\n'),
+        summary: {
+          ...lastSum,
+          offset: chunks[0].offset,
+          total: items.length,
+          verified,
+          issues: preSup + fabricated + mismatch + claimMis + unverified + retracted,
+          preprint_superseded: preSup,
+          fabricated_doi: fabricated,
+          mismatch,
+          unverified,
+          ...(retracted > 0 ? { retracted } : {}),
+          ...(claimMis > 0 ? { claim_mismatch: claimMis } : {}),
+          ...(doiComp > 0 ? { doi_completed: doiComp } : {}),
+        },
+      };
+    }
     const turnKey = 'crosscheck-review';
     function turnEvidence(turn) {
       let previous = [], value = { papers: [], review: null, reviews: [] };
@@ -351,7 +436,7 @@ window.__ModuleLoader__.load({
             try { payload = JSON.parse(block.content.find(part => part.type === 'text').text); } catch { /* no usable result */ }
             if (block.name === 'bear_review' && payload?.ok && (payload.format === 'crosscheck.review.v1' || payload.format === 'crosscheck.batch_audit.v1')) {
               const groupKey = payload.format + ':' + (payload.draft_key || payload.draft || payload.id || reviewsByDraft.size);
-              reviewsByDraft.set(groupKey, payload);
+              reviewsByDraft.set(groupKey, payload.format === 'crosscheck.batch_audit.v1' ? mergeBatchAudits(reviewsByDraft.get(groupKey), payload) : payload);
             }
             if (block.name === 'bear_search' && Array.isArray(payload?.results)) {
               for (const hit of payload.results) {

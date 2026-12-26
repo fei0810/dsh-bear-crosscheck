@@ -694,7 +694,7 @@ export function createCrossCheckRuntime({
             const openProviders = livePlan.providers.filter(p => !PAID_PROVIDERS.includes(p));
             const mod = openProviders.length ? await loadFederatedSearch() : null;
             if (typeof mod?.batchLookupCitationsFromProviders === 'function') {
-              const entries = parseManuscriptCitations(args.draft, args.source_format ?? 'auto');
+              const entries = parseManuscriptCitations(args.draft, args.source_format ?? 'auto', { offset: args.offset ?? 0 });
               const toPrefetch = entries.filter(e => {
                 if (!e || e.unresolvedCiteKey || e.unresolvedNoId) return false;
                 if (e.doi && (!/^10\.\d{4,9}\/\S+$/i.test(e.doi) || /^10\.0\d{3}\//.test(e.doi))) return false;
@@ -725,6 +725,7 @@ export function createCrossCheckRuntime({
         return auditManuscriptCitations({
           draft: args.draft,
           sourceFormat: args.source_format ?? 'auto',
+          offset: args.offset ?? 0,
           signal,
           lookupPaper: lookupPaper ?? ((entry, opts) => lookupCitationPaper(entry, { ownerId, callId, agent, signal: opts?.signal ?? signal })),
         });

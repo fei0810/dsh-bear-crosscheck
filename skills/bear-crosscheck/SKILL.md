@@ -37,4 +37,4 @@ description: Use when answering scientific research questions with verifiable pe
 1. 拆分待核对段落中的关键事实、数值、比较对象与引用。
 2. 对尚无 DOI 的陈述调用 `bear_search`（必要时开启 `use_advanced: true` 或填写 `evidence_gap` 查找可能推翻或限定该句的好论文与反证）。
 3. 对关键论文调用 `bear_read`，务必同时传 `query`（支持该陈述的关键词）与 `qualifier_query`（可能推翻或缩小结论的亚组、对照组、采样时间等条件），比较两组摘录与 `numeric_comparisons`。
-4. 调用 `bear_review` 提交原文 `draft` 与逐句核对结果（保留 `keep` / 改写 `revise` / 未证实 `unverified`），并在卡片底部 `related_clues` 提示同主题可能遗漏的关键研究或反例（若需 5 维多轮压力测试可引导使用 `bear-counter` / `bear-review` 技能）；若用户贴入 `.md` / `.tex` / `.bib` 参考文献列表，可调用 `bear_review({ draft, audit_mode: "batch_citations" })` 批量核查 DOI 与预印本正式发表版。
+4. 调用 `bear_review` 提交原文 `draft` 与逐句核对结果（保留 `keep` / 改写 `revise` / 未证实 `unverified`），并在卡片底部 `related_clues` 提示同主题可能遗漏的关键研究或反例（若需 5 维多轮压力测试可引导使用 `bear-counter` / `bear-review` 技能）；若用户贴入 `.md` / `.tex` / `.bib` 整稿或无 DOI 的纯文本参考文献列表（Word / EndNote / Vancouver / APA / 国标 GB/T 7714，纯引文列表可传 `source_format: "references"`），调用 `bear_review({ draft, audit_mode: "batch_citations" })` 批量核查真伪、撤稿、预印本转正、**正文引文张冠李戴**并自动补齐缺失 DOI；当返回 `summary.next_offset`（超过 25 条）时，继续传入 `offset: summary.next_offset` 自动续审直至全部完成。
