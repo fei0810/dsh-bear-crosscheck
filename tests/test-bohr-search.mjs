@@ -593,7 +593,7 @@ test('[Bohr 3.7.0 补充] 单源 bohr_paid 并发同轮只放行 1 次、CLI 缺
         retrieval: {
           tier: 'paid',
           enable: ['bohr_paid'],
-          disable: ['openalex', 'crossref', 'ncbi_eutils', 'europe_pmc', 'arxiv', 'openaire', 'datacite', 'hal', 'clinicaltrials_v2', 'pubchem_chembl', 'ietf', 'worldbank', 'google_patents', 'mediawiki_seed', 's2_lookup', 'exa_paid', 'parallel_paid'],
+          disable: ['openalex', 'crossref', 'ncbi_eutils', 'europe_pmc', 'arxiv', 'clinicaltrials_v2', 's2_lookup', 'exa_paid', 'parallel_paid'],
           bohr: { policy: 'primary', base_url: baseUrl, poll_interval_ms: 50, timeout_ms: 2000 },
         },
       },

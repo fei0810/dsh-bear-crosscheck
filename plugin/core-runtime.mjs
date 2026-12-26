@@ -1,16 +1,15 @@
 /**
  * @fileoverview 宿主无关的三工具核心运行时（DSH 插件与标准 MCP Server 共用）。
  *
- * 严格零 @deepseek-ai/* 依赖，可在纯 Node 24+ 环境下直接运行。
+ * 严格零 @deepseek-ai/* 依赖，可在纯 Node 20.12+ 环境下直接运行。
  */
-import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createPaidRuntime } from '../src/search/paid-budget.mjs';
 import { createPaperSession } from '../src/search/session-papers.mjs';
 import {
   PAID_PROVIDERS,
+  credentialRef,
   resolveRetrievalPlan,
   retrievalAllowSet,
   withDefaults,
@@ -30,12 +29,8 @@ import { runRead } from './read.mjs';
 import { extractStudySignals } from './qa-presentation.mjs';
 import { executeReviewRequest } from './review-runner.mjs';
 import { runSearch } from './search.mjs';
-import { sessionPaperHistory } from './session-papers.mjs';
 import { resolveWorkspaceRoots } from './workspace-input.mjs';
 import { buildWorkflowGates, identifiersFromRecords } from './workflow-gates.mjs';
-import { planTargetedReread } from './workflow-experiment.mjs';
-import { planCrossCheckWorkflow } from './workflow-router.mjs';
-import { createWorkflowShadowLedger, workflowResultSignature, workflowTaskKey } from './workflow-shadow.mjs';
 
 const lazy = loader => {
   let promise;
@@ -94,55 +89,63 @@ export function createCrossCheckRuntime({
 
   const stateRoot = resolveStateRoot(initialConfig, stateDir);
   const localLibrary = createLocalLibrary({ getConfig: currentConfig, stateRoot });
-  const paidBudgetsByOwner = new Map();
-  const getPaidBudget = (cfg, ownerId = 'default') => {
-    const ownerHash = createHash('sha256').update(String(ownerId || 'default')).digest('hex').slice(0, 12);
-    const ledgerPath = join(stateRoot, `paid-search-ledger-${ownerHash}.json`);
-    const nextKey = `${ownerHash}:${cfg.retrieval.paid.budget_cny}:${cfg.retrieval.paid.max_searches_per_run}`;
-    let entry = paidBudgetsByOwner.get(ownerId);
-    if (!entry || entry.key !== nextKey) {
-      entry = {
-        key: nextKey,
-        runtime: createPaidRuntime({
-          ledgerPath,
-          budgetCny: cfg.retrieval.paid.budget_cny,
-          maxSearchesPerRun: cfg.retrieval.paid.max_searches_per_run,
-        }),
-      };
-      if (paidBudgetsByOwner.size >= 32) paidBudgetsByOwner.delete(paidBudgetsByOwner.keys().next().value);
-    } else {
-      paidBudgetsByOwner.delete(ownerId);
+  const resolveFirecrawlKey = async () => {
+    if (!resolveCredential) return '';
+    const cfg = currentConfig();
+    const primary = await resolveCredential(credentialRef(cfg, 'firecrawl'));
+    if (primary) return String(primary).trim();
+    if (!cfg.retrieval?.credentials?.firecrawl) {
+      const fallback = await resolveCredential('FIRECRAWL_API_KEY');
+      if (fallback) return String(fallback).trim();
     }
-    paidBudgetsByOwner.set(ownerId, entry);
-    return entry.runtime;
+    return '';
   };
-  getPaidBudget(initialConfig, 'default');
-  const externalReader = injectedReader ?? createOpenAccessReader({ stateRoot });
+  const externalReader = injectedReader ?? createOpenAccessReader({ stateRoot, resolveFirecrawlKey });
   const reviews = createReviewLedger({ stateRoot });
   const localStats = createLocalStatsRecorder({ stateRoot });
-  const papersFor = sessionPaperHistory(stateRoot);
-  const mcpPaperSessions = new Map();
-  const getMcpPaperSession = ownerId => {
-    const k = String(ownerId ?? 'default');
-    let sess = mcpPaperSessions.get(k);
+  const paperSessions = new Map();
+  const hydratedToolCallIds = new WeakMap();
+  const getPaperSession = (ownerId, agent = null) => {
+    const k = String(agent?.id ?? ownerId ?? 'default');
+    let sess = paperSessions.get(k);
     if (!sess) {
       sess = createPaperSession();
-      if (mcpPaperSessions.size >= 32) mcpPaperSessions.delete(mcpPaperSessions.keys().next().value);
+      if (paperSessions.size >= 32) paperSessions.delete(paperSessions.keys().next().value);
     } else {
-      mcpPaperSessions.delete(k);
+      paperSessions.delete(k);
     }
-    mcpPaperSessions.set(k, sess);
+    paperSessions.set(k, sess);
+    if (agent?.session?.deriveMessages) {
+      let seen = hydratedToolCallIds.get(agent.session);
+      if (!seen) {
+        seen = new Set();
+        hydratedToolCallIds.set(agent.session, seen);
+      }
+      const searchCallIds = new Set();
+      for (const msg of agent.session.deriveMessages() ?? []) {
+        if (msg?.role === 'assistant') {
+          for (const part of msg.content ?? []) {
+            if (part?.type === 'tool-call' && part.name === 'bear_search') searchCallIds.add(part.id);
+          }
+        } else if (msg?.role === 'tool' && searchCallIds.delete(msg.toolCallId) && !msg.isError && !seen.has(msg.toolCallId)) {
+          seen.add(msg.toolCallId);
+          for (const part of msg.content ?? []) {
+            if (part?.type !== 'text') continue;
+            try {
+              const payload = JSON.parse(part.text);
+              const rows = (payload?.results ?? []).map(r => (r?.identifiers ? r : { ...r, identifiers: { doi: r?.doi } }));
+              sess.remember(rows);
+            } catch { /* truncated host result */ }
+          }
+        }
+      }
+    }
     return sess;
   };
   const autoTurnLedger = new Map();
   const inFlightAutoBohrTurns = new Set();
   const sessionHitsByOwner = new Map();
   const citationCacheByOwner = new Map();
-  const workflowHistoryByOwner = new Map();
-  const targetedRereadByOwner = new Set();
-  const targetedRereadEnabled = () => currentConfig().workflow?.targeted_reread_experiment === true
-    || process.env.BEAR_TARGETED_REREAD_EXPERIMENT === '1';
-  const workflowShadow = createWorkflowShadowLedger({ stateRoot });
   const hitDoi = h => String(h?.doi ?? h?.identifiers?.doi ?? '').toLowerCase();
 
   function workflowOutputText(result = {}) {
@@ -155,7 +158,7 @@ export function createCrossCheckRuntime({
     return '';
   }
 
-  function attachWorkflowResult(tool, result, plan, ownerId = 'default', meta = {}) {
+  function attachWorkflowResult(tool, result, ownerId = 'default', meta = {}) {
     if (!result || typeof result !== 'object') return result;
     const cards = tool === 'read' ? (result.evidence_cards ?? []) : reviews.getCards(ownerId);
     const sessionHits = sessionHitsByOwner.get(ownerId) ?? [];
@@ -172,65 +175,15 @@ export function createCrossCheckRuntime({
       allowedIdentifiers: identifiersFromRecords(records),
       cards,
     });
-    workflowShadow.record({
-      ownerId,
-      tool,
-      args: meta.args ?? {},
-      plan,
-      result,
-      gates,
-      startedAt: meta.startedAt,
-    });
     localStats.record({
       tool,
       args: meta.args ?? {},
       result,
       elapsedMs: Number.isFinite(meta.startedAt) ? Math.max(0, Date.now() - meta.startedAt) : 0,
     });
-    const taskKey = workflowTaskKey(tool, meta.args ?? {});
-    const history = workflowHistoryByOwner.get(ownerId) ?? [];
-    const currentEvidenceCount = (sessionHitsByOwner.get(ownerId) ?? []).length + reviews.getCards(ownerId).length;
-    history.push({
-      tool,
-      taskKey,
-      evidenceCount: currentEvidenceCount,
-      resultSignature: workflowResultSignature(result),
-    });
-    workflowHistoryByOwner.set(ownerId, history.slice(-32));
-    if (workflowHistoryByOwner.size > 32) workflowHistoryByOwner.delete(workflowHistoryByOwner.keys().next().value);
-    const experiment = targetedRereadEnabled()
-      ? planTargetedReread({ workflowPlan: plan, args: meta.args ?? {} })
-      : null;
-    const resultExperiment = result.workflow_experiment && typeof result.workflow_experiment === 'object'
-      ? result.workflow_experiment
-      : null;
     return {
       ...result,
-      workflow_plan: plan,
       workflow_gates: gates,
-      ...((experiment?.enabled || resultExperiment) ? {
-        workflow_experiment: { ...experiment, ...resultExperiment },
-      } : {}),
-    };
-  }
-
-  function workflowState(ownerId = 'default', tool = 'unknown', args = {}) {
-    const sessionHits = sessionHitsByOwner.get(ownerId) ?? [];
-    const cards = reviews.getCards(ownerId);
-    const taskKey = workflowTaskKey(tool, args);
-    const history = (workflowHistoryByOwner.get(ownerId) ?? []).filter(item => item.tool === tool && item.taskKey === taskKey);
-    const previous = history.at(-1);
-    const evidenceCount = sessionHits.length + cards.length;
-    return {
-      evidence_count: evidenceCount,
-      has_session_evidence: sessionHits.length > 0 || cards.length > 0,
-      same_query_count: history.length,
-      no_progress: Boolean(previous && evidenceCount <= previous.evidenceCount),
-      host_model_configuration: 'opaque_to_plugin',
-      capabilities: {
-        model_switch: false,
-        reasoning_effort_override: false,
-      },
     };
   }
 
@@ -295,18 +248,6 @@ export function createCrossCheckRuntime({
     const liveConfig = currentConfig();
     let plan = await resolveRetrievalPlan(liveConfig, resolveCredential);
     const workflowStartedAt = Date.now();
-    const shadowState = workflowState(ownerId, 'search', args);
-    const workflowPlan = planCrossCheckWorkflow({
-      tool: 'search',
-      args,
-      state: {
-        ...shadowState,
-        capabilities: {
-          ...shadowState.capabilities,
-          paid_search: plan.providers.some(provider => PAID_PROVIDERS.includes(provider)),
-        },
-      },
-    });
     let searchFn = injectedSearch;
     let routing = injectedRouting;
     if (!searchFn || !routing) {
@@ -317,7 +258,7 @@ export function createCrossCheckRuntime({
         inferSearchMode: mod.inferSearchMode,
       };
     }
-    const paperSession = agent ? await papersFor(agent) : getMcpPaperSession(ownerId);
+    const paperSession = getPaperSession(ownerId, agent);
     const explicitAdvanced = !openOnly && (Boolean(args?.use_advanced) || Boolean(typeof args?.evidence_gap === 'string' && args.evidence_gap.trim()));
     const rawCallId = String(callId ?? '');
     const ptcRoot = rawCallId.includes(':ptc:') ? `${ownerId}:ptc:${rawCallId.split(':ptc:')[0]}` : '';
@@ -334,12 +275,11 @@ export function createCrossCheckRuntime({
       if (autoTurnLedger.size > 128) autoTurnLedger.delete(autoTurnLedger.keys().next().value);
     };
 
-    const buildSessionCtx = async (autoBohrRem, suggestAdv = false) => ({
+    const buildSessionCtx = (autoBohrRem, suggestAdv = false) => ({
       effective_tier: liveConfig.retrieval.tier,
       known_citable_dois: typeof paperSession?.size === 'function' ? paperSession.size() : 0,
       auto_bohr_remaining_in_turn: autoBohrRem,
       ...(suggestAdv ? { suggest_advanced: true } : {}),
-      paid_budget: await getPaidBudget(liveConfig, ownerId).readStatus(),
       local_library: localLibrary.stats(),
       review_limits: { max_sentences: 8, max_draft_chars: 4200, max_batch_citations: 25 },
     });
@@ -355,7 +295,7 @@ export function createCrossCheckRuntime({
           ok: true, status: 'empty', transport_status: 'empty', query: String(args?.query ?? ''),
           total_hits: 0, citable_hits: 0, results: [], providers_queried: [],
           evidence_set: { id: 'open_disabled', sha256: '', count: 0 }, diagnostics: [], degradations: plan.degradations ?? [],
-        }, workflowPlan, ownerId, { args, startedAt: workflowStartedAt });
+        }, ownerId, { args, startedAt: workflowStartedAt });
       }
       plan = {
         ...plan, tier: plan.tier === 'paid' ? 'standard' : plan.tier, providers: openProviders,
@@ -373,8 +313,8 @@ export function createCrossCheckRuntime({
             capability: 'retrieval.bohr_paid', reason_code: 'bohr_opt_in_required',
             impact: 'Pass use_advanced=true, depth="deep", or evidence_gap to invoke Bohrium search under gap_or_deep policy', retryable: false,
           }],
-          session_context: await buildSessionCtx(isSlotUsed() ? 0 : 1, true),
-        }, workflowPlan, ownerId, { args, startedAt: workflowStartedAt });
+          session_context: buildSessionCtx(isSlotUsed() ? 0 : 1, true),
+        }, ownerId, { args, startedAt: workflowStartedAt });
       }
       plan = {
         ...plan, providers: remaining,
@@ -396,8 +336,8 @@ export function createCrossCheckRuntime({
             capability: 'retrieval.bohr_paid', reason_code: 'bohr_turn_limit_reached',
             impact: 'Automatic Bohrium search limit (1 per turn) already reached; pass use_advanced=true or continue in the next turn', retryable: false,
           }],
-          session_context: await buildSessionCtx(0, false),
-        }, workflowPlan, ownerId, { args, startedAt: workflowStartedAt });
+          session_context: buildSessionCtx(0, false),
+        }, ownerId, { args, startedAt: workflowStartedAt });
       }
       plan = {
         ...plan, providers: remaining,
@@ -420,7 +360,6 @@ export function createCrossCheckRuntime({
         args: effectiveArgs, plan, federatedSearch: searchFn,
         localSearch: useLocal ? opts => localLibrary.search(opts) : undefined,
         stateRoot, signal, paperSession, routing, callId: rawCallId, ownerId,
-        paidRuntime: getPaidBudget(liveConfig, ownerId).fork(), skipPersist: Boolean(openOnly),
       });
     } finally {
       if (reservedAutoTurn) inFlightAutoBohrTurns.delete(turnKey);
@@ -435,7 +374,6 @@ export function createCrossCheckRuntime({
           args: effectiveArgs, plan: rescuePlan, federatedSearch: searchFn,
           localSearch: useLocal ? opts => localLibrary.search(opts) : undefined,
           stateRoot, signal, paperSession, routing, callId: rawCallId, ownerId,
-          paidRuntime: getPaidBudget(liveConfig, ownerId).fork(), skipPersist: false,
         });
         if (res?.providers_queried?.includes('bohr_paid')) markSlotUsed();
       } finally {
@@ -443,17 +381,16 @@ export function createCrossCheckRuntime({
       }
     }
     rememberSessionHits(ownerId, res?.results);
-    const suggestAdvanced = !openOnly && !res?.providers_queried?.includes('bohr_paid') && (res?.citable_hits ?? 0) < 2;
+    const suggestAdvanced = !openOnly && !res?.providers_queried?.some(p => PAID_PROVIDERS.includes(p)) && (res?.citable_hits ?? 0) < 2;
     const output = {
       ...res,
-      session_context: await buildSessionCtx(isSlotUsed() ? 0 : (hadBohr ? 1 : 0), suggestAdvanced),
+      session_context: buildSessionCtx(isSlotUsed() ? 0 : (hadBohr ? 1 : 0), suggestAdvanced),
     };
-    return attachWorkflowResult('search', output, workflowPlan, ownerId, { args, startedAt: workflowStartedAt });
+    return attachWorkflowResult('search', output, ownerId, { args, startedAt: workflowStartedAt });
   }
 
   async function read(args = {}, { ownerId = 'default', signal, corpus = deferredLocalCorpus } = {}) {
     const workflowStartedAt = Date.now();
-    const workflowPlan = planCrossCheckWorkflow({ tool: 'read', args, state: workflowState(ownerId, 'read', args) });
     const activeCorpus = (corpus === deferredLocalCorpus && localLibrary.isConfigured()) ? localLibrary : corpus;
     let effectiveArgs = args;
     const doiUrlMatch = typeof args?.url === 'string' ? /^https?:\/\/(?:dx\.)?doi\.org\/(10\.\d{4,9}\/\S+)$/i.exec(args.url.trim()) : null;
@@ -462,52 +399,14 @@ export function createCrossCheckRuntime({
       const localDoc = await localLibrary.findByDoi(candidateLocalDoi, { signal });
       if (localDoc?.doc_id) effectiveArgs = { ...args, doc_id: localDoc.doc_id, doi: undefined, url: undefined };
     }
-    let raw = await runRead({
+    const raw = await runRead({
       args: effectiveArgs,
       corpus: activeCorpus,
       external: externalReader,
       signal,
     });
-    const experimentKey = `${ownerId}:${workflowTaskKey('read', args)}`;
-    const experiment = (targetedRereadEnabled() || args?.experimental_targeted_reread === true)
-      ? planTargetedReread({ workflowPlan, args })
-      : null;
-    if (experiment?.enabled && !targetedRereadByOwner.has(experimentKey) && raw?.status !== 'cancelled') {
-      targetedRereadByOwner.add(experimentKey);
-      const targetedArgs = {
-        ...effectiveArgs,
-        query: experiment.query,
-        qualifier_query: [args?.qualifier_query, 'targeted reread for the exact source passage and limiting condition']
-          .filter(Boolean).join(' '),
-      };
-      const targeted = await runRead({ args: targetedArgs, corpus: activeCorpus, external: externalReader, signal }).catch(error => ({
-        ok: false, status: 'unavailable', source: null, passages: [], anchors: [], candidates: [], next: null, cache: { hit: false },
-        degradations: [{ capability: 'targeted_reread', reason_code: 'targeted_reread_failed', impact: String(error?.message || 'targeted reread failed').slice(0, 240), retryable: true }],
-        evidence_cards: [],
-      }));
-      const initialCards = Array.isArray(raw?.evidence_cards) ? raw.evidence_cards : [];
-      const targetedCards = Array.isArray(targeted?.evidence_cards) ? targeted.evidence_cards : [];
-      const cardKey = card => card?.evidence_key || card?.evidence_id || JSON.stringify([card?.open_url, card?.char_start, card?.char_end, card?.quote]);
-      const seen = new Set(initialCards.map(cardKey));
-      const mergedCards = [...initialCards, ...targetedCards.filter(card => {
-        const key = cardKey(card);
-        if (seen.has(key)) return false;
-        seen.add(key);
-        return true;
-      })];
-      raw = {
-        ...raw,
-        evidence_cards: mergedCards,
-        workflow_experiment: {
-          ...experiment,
-          executed: true,
-          targeted_status: targeted?.status ?? 'unknown',
-          added_evidence_cards: Math.max(0, mergedCards.length - initialCards.length),
-        },
-      };
-    }
     const remembered = reviews.remember(ownerId, raw);
-    if (!Array.isArray(remembered?.evidence_cards)) return attachWorkflowResult('read', remembered, workflowPlan, ownerId, { args, startedAt: workflowStartedAt });
+    if (!Array.isArray(remembered?.evidence_cards)) return attachWorkflowResult('read', remembered, ownerId, { args, startedAt: workflowStartedAt });
     const cards = remembered.evidence_cards.map(card => {
       if (!card || card.layout === 'region' || card.layout === 'unlocated') return card;
       const signals = card.study_signals ?? extractStudySignals({ ...card, title: remembered.source?.title });
@@ -538,7 +437,7 @@ export function createCrossCheckRuntime({
         ...(hint ? { targeted_followup_hint: hint } : {}),
       },
     };
-    return attachWorkflowResult('read', output, workflowPlan, ownerId, { args, startedAt: workflowStartedAt });
+    return attachWorkflowResult('read', output, ownerId, { args, startedAt: workflowStartedAt });
   }
 
   async function checkHandleExists(wantDoi, signal) {
@@ -550,7 +449,6 @@ export function createCrossCheckRuntime({
         headers: { accept: 'application/json' },
         signal: sig,
       }).finally(() => clearTimeout(timer));
-      // DOI Handle REST API returns HTTP 404 along with JSON responseCode === 100 for nonexistent DOIs.
       if (!res.ok && res.status !== 404) return { knownMissing: false };
       const data = await res.json().catch(() => null);
       return { knownMissing: data?.responseCode === 100 };
@@ -712,12 +610,10 @@ export function createCrossCheckRuntime({
     onProgress = null, onReport = null,
   } = {}) {
     const workflowStartedAt = Date.now();
-    const workflowPlan = planCrossCheckWorkflow({ tool: 'review', args, state: workflowState(ownerId, 'review', args) });
-    const finish = result => attachWorkflowResult('review', result, workflowPlan, ownerId, { args, startedAt: workflowStartedAt });
+    const finish = result => attachWorkflowResult('review', result, ownerId, { args, startedAt: workflowStartedAt });
     const hasFilePath = typeof args?.file_path === 'string' && Boolean(args.file_path.trim());
     const hasBibPath = typeof args?.bib_path === 'string' && Boolean(args.bib_path.trim());
     const hasReportPath = typeof args?.report_path === 'string' && Boolean(args.report_path.trim());
-    // Preserve synchronous DSH guard and plain in-memory sentence reviews.
     if (!hasFilePath && Array.isArray(sessionMessages) && !userSuppliedDraft(sessionMessages, args?.draft)) {
       return finish({
         ok: false,
@@ -767,7 +663,6 @@ export function createCrossCheckRuntime({
 
   function dispose() {
     reviews.close?.();
-    void workflowShadow.flush?.();
     void localStats.flush?.();
     try { externalReader?.dispose?.(); } catch { /* ignore cleanup error */ }
   }

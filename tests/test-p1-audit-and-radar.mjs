@@ -489,7 +489,7 @@ test('[P1 Round-3 反例闭环] 姓氏去首名、多ID严验、隐私不漏正�
     rawConfig: {
       retrieval: {
         tier: 'paid',
-        disable: ['openalex', 'crossref', 'ncbi_eutils', 'europe_pmc', 'arxiv', 'openaire', 'datacite', 'hal', 'clinicaltrials_v2', 'pubchem_chembl', 'ietf', 'worldbank', 'google_patents', 'mediawiki_seed'],
+        disable: ['openalex', 'crossref', 'ncbi_eutils', 'europe_pmc', 'arxiv', 'clinicaltrials_v2'],
         credentials: { bohrium: 'BEAR_BOHRIUM_ACCESS_KEY' },
       },
     },
@@ -615,7 +615,7 @@ test('[P1 Round-4 复核反例全闭环]', async () => {
       rawConfig: {
         retrieval: {
           tier: 'keyless',
-          disable: ['openalex', 'crossref', 'ncbi_eutils', 'europe_pmc', 'arxiv', 'openaire', 'datacite', 'hal', 'clinicaltrials_v2', 'pubchem_chembl', 'ietf', 'worldbank', 'google_patents', 'mediawiki_seed'],
+          disable: ['openalex', 'crossref', 'ncbi_eutils', 'europe_pmc', 'arxiv', 'clinicaltrials_v2'],
         },
       },
     });
@@ -628,7 +628,7 @@ test('[P1 Round-4 复核反例全闭环]', async () => {
       rawConfig: {
         retrieval: {
           tier: 'keyless',
-          disable: ['openalex', 'ncbi_eutils', 'europe_pmc', 'arxiv', 'openaire', 'datacite', 'hal', 'clinicaltrials_v2', 'pubchem_chembl', 'ietf', 'worldbank', 'google_patents', 'mediawiki_seed'],
+          disable: ['openalex', 'ncbi_eutils', 'europe_pmc', 'arxiv', 'clinicaltrials_v2'],
         },
       },
     });
@@ -905,7 +905,7 @@ test('[P1 Round-5 边界回归闭环]', async () => {
         retrieval: {
           tier: 'standard',
           credentials: { s2: 'BEAR_S2_KEY' },
-          disable: ['openalex', 'ncbi_eutils', 'europe_pmc', 's2_lookup', 'arxiv', 'openaire', 'datacite', 'hal', 'clinicaltrials_v2', 'pubchem_chembl', 'ietf', 'worldbank', 'google_patents', 'mediawiki_seed'],
+          disable: ['openalex', 'ncbi_eutils', 'europe_pmc', 's2_lookup', 'arxiv', 'clinicaltrials_v2'],
         },
       },
       resolveCredential: async name => (name === 'BEAR_S2_KEY' ? 's2-test-key' : ''),
@@ -920,7 +920,7 @@ test('[P1 Round-5 边界回归闭环]', async () => {
         retrieval: {
           tier: 'standard',
           credentials: { s2: 'BEAR_S2_KEY' },
-          disable: ['openalex', 'ncbi_eutils', 'europe_pmc', 'arxiv', 'openaire', 'datacite', 'hal', 'clinicaltrials_v2', 'pubchem_chembl', 'ietf', 'worldbank', 'google_patents', 'mediawiki_seed'],
+          disable: ['openalex', 'ncbi_eutils', 'europe_pmc', 'arxiv', 'clinicaltrials_v2'],
         },
       },
       resolveCredential: async name => (name === 'BEAR_S2_KEY' ? 's2-test-key' : ''),
@@ -1071,7 +1071,7 @@ test('[P1 Round-6 边界回归闭环]', async () => {
       rawConfig: {
         retrieval: {
           tier: 'keyless',
-          disable: ['openalex', 'crossref', 'ncbi_eutils', 'arxiv', 'openaire', 'datacite', 'hal', 'clinicaltrials_v2', 'pubchem_chembl', 'ietf', 'worldbank', 'google_patents', 'mediawiki_seed'],
+          disable: ['openalex', 'crossref', 'ncbi_eutils', 'arxiv', 'clinicaltrials_v2'],
         },
       },
     });
@@ -1085,7 +1085,7 @@ test('[P1 Round-6 边界回归闭环]', async () => {
         retrieval: {
           tier: 'standard',
           credentials: { s2: 'BEAR_S2_KEY' },
-          disable: ['openalex', 'crossref', 'ncbi_eutils', 'arxiv', 'openaire', 'datacite', 'hal', 'clinicaltrials_v2', 'pubchem_chembl', 'ietf', 'worldbank', 'google_patents', 'mediawiki_seed'],
+          disable: ['openalex', 'crossref', 'ncbi_eutils', 'arxiv', 'clinicaltrials_v2'],
         },
       },
       resolveCredential: async n => (n === 'BEAR_S2_KEY' ? 's2-test-key' : ''),

@@ -45,7 +45,7 @@ test('[配置] fromEnvConfig 仅填玻尔 AK 自动开启 paid，且无需 budge
   assert.equal(plan.providers.includes('exa_paid'), false);
   assert.equal(plan.searchOptions.bohrApiKey, 'ak-env-demo');
 
-  const explicit = withDefaults({ retrieval: { tier: 'paid', paid: { budget_cny: 2 } } });
+  const explicit = withDefaults({ retrieval: { tier: 'paid' } });
   const plan2 = await resolveRetrievalPlan(explicit, async ref => (
     ref === 'BEAR_EXA_API_KEYS' ? 'exa-k' : ref === 'BEAR_BOHRIUM_ACCESS_KEY' ? 'ak-k' : undefined
   ));

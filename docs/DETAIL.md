@@ -16,7 +16,7 @@
 1. **公开学术库（默认开启，免配置）**：直接检索 PubMed、Europe PMC、OpenAlex、Crossref、arXiv 以及 bioRxiv / medRxiv 预印本库。
 2. **本地 PDF / Zotero 文献库（可选，免联网精读）**：在下方配置本地 PDF 文件夹或 Zotero 导出的 `.bib` 文件后，`bear_search` 默认自动启用 `hybrid`（本地优先命中）并支持 `scope="local"` 纯本地检索；`bear_read` 仅在读取具体论文时按需解析本地 PDF 并生成可定位证据卡，支持直接与 `bear_review` 逐句核对。
 3. **进阶检索（推荐接入玻尔 CLI / `bohr-cli`）**：在当前页面的「检索与密钥设置」中填入玻尔 AccessKey 并保存，即可开启玻尔 CLI 论文检索（优先抵扣平台免费额度与光子），更适合中文提问、跨学科问题与反例排查。默认采用「公开库优先，结果不足时补充」策略，也可按需切换为每次检索直接启用。（macOS 桌面应用不读取终端 `~/.zshrc`，请直接在下方表单保存密钥。）
-4. **其他可选检索源**：展开「其他可选检索源与限额」后，可按需填入 Exa、Parallel 密钥并设置单次会话消费上限，或补充 Semantic Scholar、NCBI PubMed、OpenAlex 的免费提速密钥。
+4. **自定义搜索引擎与全文抓取**：展开「自定义搜索引擎与全文抓取」后，可按需填入 Exa、Parallel 学术检索密钥（无需额外预算开关），可选填入 Firecrawl 密钥供 `bear_read` 抓取网页论文全文 Markdown，或补充 Semantic Scholar、NCBI PubMed、OpenAlex 免费提速密钥。
 
 ## 隐私与开发者联系
 

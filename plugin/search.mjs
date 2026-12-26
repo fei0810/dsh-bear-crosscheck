@@ -1,20 +1,13 @@
 /**
- * @fileoverview 证据集合存储与 bear_search 实现。
- *
- * 证据集合是检索结果的不可变快照，按内容哈希寻址，用于跨会话复用与出处追溯。
+ * @fileoverview 轻量内存哈希证据指纹与 bear_search 实现（零磁盘 .lock / set_*.json 文件开销）。
  */
-import { mkdir, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { join, resolve, sep } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { canonicalJson } from '../src/core/corpus-schema.mjs';
-import { withPaidRuntime } from '../src/search/paid-budget.mjs';
-import { matchesRequestedWork, normalizeDoi, normalizeTitle } from '../src/search/corpus-query.mjs';
+import { normalizeDoi, normalizeTitle } from '../src/search/corpus-query.mjs';
 import { presentHit } from './qa-presentation.mjs';
 
 const sha256 = value => createHash('sha256').update(value).digest('hex');
-const SET_ID_RE = /^es-[a-f0-9]{16}$/;
 const PAID_PROVIDERS = new Set(['bohr_paid', 'exa_paid', 'parallel_paid']);
-const BUDGETED_PAID_PROVIDERS = new Set(['exa_paid', 'parallel_paid']);
 const RETRIEVAL_DEPTHS = ['quick', 'standard', 'deep'];
 const CLAIM_SCOPES = new Set(['fulltext', 'abstract', 'structured_registry', 'metadata_only', 'discovery_only']);
 const ACQUISITION_SCOPE = {
@@ -38,59 +31,6 @@ function searchKernel() {
   return (searchKernelPromise ??= import('../src/search/federated-search.mjs'));
 }
 
-function resolveOwnerId({ ownerId, owner_id } = {}) {
-  if (ownerId !== undefined && ownerId !== null && owner_id !== undefined && owner_id !== null && ownerId !== owner_id) {
-    throw Object.assign(new Error('Conflicting evidence owner identifiers'), { code: 'BEAR_EVIDENCE_OWNER_CONFLICT' });
-  }
-  const value = ownerId ?? owner_id ?? null;
-  if (value === null) return null;
-  if (typeof value !== 'string' || !value.trim() || value.length > 256 || /[\u0000-\u001f\u007f]/.test(value)) {
-    throw Object.assign(new Error('Evidence owner identifier must be a non-empty single-line string'), { code: 'BEAR_EVIDENCE_OWNER_INVALID' });
-  }
-  return value;
-}
-
-function evidenceMetadata(doc) {
-  return {
-    id: doc.id,
-    owner_id: doc.owner_id ?? null,
-    created_at: doc.created_at,
-    query: doc.query ?? null,
-    count: doc.count,
-    levels: doc.levels ?? {},
-  };
-}
-
-async function withEvidenceWriteLock(path, fn) {
-  const lock = `${path}.lock`;
-  let handle;
-  for (let attempt = 0; attempt < 200; attempt++) {
-    try { handle = await open(lock, 'wx', 0o600); break; }
-    catch (error) { if (error.code !== 'EEXIST') throw error; await new Promise(resolve => setTimeout(resolve, 10)); }
-  }
-  if (!handle) throw Object.assign(new Error('Evidence set is locked by another writer'), { code: 'BEAR_EVIDENCE_LOCKED' });
-  try { return await fn(); }
-  finally { await handle.close(); await rm(lock, { force: true }); }
-}
-
-function setPath(stateRoot, id) {
-  if (!SET_ID_RE.test(String(id ?? ''))) throw new Error(`Invalid evidence set id: ${id}`);
-  const root = resolve(stateRoot, 'evidence');
-  const path = resolve(root, `${id}.json`);
-  if (!path.startsWith(root + sep)) throw new Error('Evidence set escapes state root');
-  return path;
-}
-
-/** 把检索返回值规整成审计层能直接消费的工具记录形状。 */
-export function toToolRecord(searchPayload, callId) {
-  return {
-    call_id: callId,
-    name: 'federated_search',
-    is_error: false,
-    content: [{ type: 'text', text: JSON.stringify(searchPayload) }],
-  };
-}
-
 function claimScopeForHit(hit) {
   const explicit = [ACQUISITION_SCOPE[hit?.acquisition_level], hit?.claim_scope, hit?.evidence_scope === 'abstract_only' ? 'abstract' : undefined]
     .filter(scope => CLAIM_SCOPES.has(scope));
@@ -101,7 +41,6 @@ function claimScopeForHit(hit) {
   return hit?.citable === false ? 'discovery_only' : String(hit?.summary ?? '').trim().length >= 120 ? 'abstract' : 'metadata_only';
 }
 
-/** 统计各 claim_scope，供回执 evidence.levels 使用。 */
 export function evidenceLevels(results) {
   const levels = {};
   for (const hit of results ?? []) {
@@ -111,83 +50,59 @@ export function evidenceLevels(results) {
   return levels;
 }
 
-export async function saveEvidenceSet(stateRoot, { records, query, ownerId, owner_id }) {
-  const body = { records };
-  const digest = sha256(canonicalJson(body));
-  const id = `es-${digest.slice(0, 16)}`;
-  const path = setPath(stateRoot, id);
-  await mkdir(resolve(stateRoot, 'evidence'), { recursive: true, mode: 0o700 });
-  const results = records.flatMap(r => {
-    try { return JSON.parse(r.content[0].text).results ?? []; } catch { return []; }
-  });
-  const metadata = {
-    id,
-    owner_id: resolveOwnerId({ ownerId, owner_id }),
-    created_at: new Date().toISOString(),
-    query: query ?? null,
-    count: results.length,
-    levels: evidenceLevels(results),
+function computeEvidenceSet(results = []) {
+  const rows = Array.isArray(results) ? results : [];
+  const digest = sha256(canonicalJson(rows));
+  return {
+    id: `es-${digest.slice(0, 16)}`,
+    sha256: digest,
+    count: rows.length,
   };
-  const metadata_sha256 = sha256(canonicalJson(metadata));
-  const doc = { ...metadata, sha256: digest, metadata_sha256, ...body };
-  await withEvidenceWriteLock(path, async () => {
-    // The public id remains the legacy records hash. Refuse to let a different
-    // owner overwrite that content-addressed path and steal its metadata.
-    try {
-      const existing = JSON.parse(await readFile(path, 'utf8'));
-      if ((existing.owner_id ?? null) !== metadata.owner_id) {
-        throw Object.assign(new Error(`Evidence set ${id} belongs to another owner`), { code: 'BEAR_EVIDENCE_OWNER_CONFLICT' });
-      }
-    } catch (error) { if (error.code !== 'ENOENT') throw error; }
-    const tmp = `${path}.${randomUUID().slice(0, 8)}.tmp`;
-    await writeFile(tmp, JSON.stringify(doc) + '\n', { mode: 0o600 });
-    await rename(tmp, path);
-  });
-  return { id, sha256: digest, metadata_sha256, owner_id: metadata.owner_id, count: results.length, levels: metadata.levels };
-}
-
-export async function loadEvidenceSet(stateRoot, id) {
-  const doc = JSON.parse(await readFile(setPath(stateRoot, id), 'utf8'));
-  if (sha256(canonicalJson({ records: doc.records })) !== doc.sha256) {
-    throw Object.assign(new Error(`Evidence set ${id} failed its integrity check`), { code: 'BEAR_EVIDENCE_TAMPERED' });
-  }
-  // New files protect owner/query/count metadata as well. Historical files do
-  // not have this field and remain readable under the original records hash.
-  if (doc.metadata_sha256 !== undefined) {
-    const expected = sha256(canonicalJson(evidenceMetadata(doc)));
-    if (typeof doc.metadata_sha256 !== 'string' || doc.metadata_sha256 !== expected) {
-      throw Object.assign(new Error(`Evidence set ${id} failed its metadata integrity check`), { code: 'BEAR_EVIDENCE_TAMPERED' });
-    }
-  }
-  return { ...doc, owner_id: doc.owner_id ?? null };
 }
 
 /**
  * 保留原生学科路由，只按允许集过滤。交集为空是拒收，不是回退信号。
  * 返回完整有序交集；federatedSearch 再按 depth 与证据缺口补源。
  */
-export function routeProviders({ query, mode, allow, planProvidersForMode, inferSearchMode, keys = {}, depth = 'standard', exactTitle = false, useAdvanced = false }) {
+export function routeProviders({
+  query,
+  mode,
+  allow,
+  planProvidersForMode,
+  inferSearchMode,
+  keys = {},
+  exactTitle = false,
+  useAdvanced = false,
+  hasIncludeDomains = false,
+}) {
   const effective = !mode || mode === 'auto' ? inferSearchMode(query) : mode;
   const allowSet = new Set(Array.isArray(allow) ? allow : []);
   if (!allowSet.size) return { effective_mode: effective, providers: [], initial_providers: [], reason_code: 'empty_allow_set' };
   const bohrPrimary = Boolean(keys.bohrApiKey) && (keys.bohr?.policy === 'primary' || useAdvanced);
+  const exaDirect = Boolean(keys.exaApiKey) && allowSet.has('exa_paid') && (hasIncludeDomains || (useAdvanced && !bohrPrimary));
+  const parallelDirect = Boolean(keys.parallelApiKey) && allowSet.has('parallel_paid') && (hasIncludeDomains || (useAdvanced && !bohrPrimary && !exaDirect));
   const native = planProvidersForMode(effective, {
     hasOpenAlexKey: Boolean(keys.openalexApiKey),
     hasBohrKey: bohrPrimary,
-    hasExaKey: false,
-    hasParallelKey: false,
+    hasExaKey: exaDirect,
+    hasParallelKey: parallelDirect,
     hasCjkQuery: /[\u4e00-\u9fff]/.test(query),
     query,
   });
   const free = providers => providers.filter(p => allowSet.has(p) && !PAID_PROVIDERS.has(p));
-  const primary = exactTitle ? free(['crossref', 'openalex']) : (bohrPrimary ? native.primary.filter(p => allowSet.has(p)) : free(native.primary));
+  const primary = exactTitle
+    ? free(['crossref', 'openalex'])
+    : ((bohrPrimary || exaDirect || parallelDirect) ? native.primary.filter(p => allowSet.has(p)) : free(native.primary));
   const fallback = free([...native.primary, ...(keys.s2ApiKey ? ['s2_lookup'] : []), ...native.fallback]);
   const paid = ['bohr_paid', 'exa_paid', 'parallel_paid'].filter(p => allowSet.has(p));
   const ordered = [...new Set([...primary, ...fallback, ...paid])];
   return {
     effective_mode: effective,
     providers: ordered,
-    initial_providers: ordered.filter(p => !PAID_PROVIDERS.has(p) || (p === 'bohr_paid' && bohrPrimary)).slice(0, 3),
+    initial_providers: ordered.filter(p => !PAID_PROVIDERS.has(p)
+      || (p === 'bohr_paid' && bohrPrimary)
+      || (p === 'exa_paid' && exaDirect)
+      || (p === 'parallel_paid' && parallelDirect)).slice(0, 3),
     ...(ordered.length ? {} : { reason_code: 'route_intersection_empty' }),
   };
 }
@@ -214,13 +129,11 @@ function localHit(candidate, index) {
   if (doi) identifiers.doi = doi;
   if (pmid) identifiers.pmid = pmid;
   if (metadata.arxiv_id) identifiers.arxiv = String(metadata.arxiv_id);
-  // 摘要优先级：1) metadata.abstract（由外部元数据回填）2) 已解析全文前 1200 字
   const metaAbstract = typeof metadata.abstract === 'string' ? metadata.abstract.slice(0, 4_000) : '';
   const fullTextSnippet = typeof document.parse?.artifact?.full_text === 'string'
     ? document.parse.artifact.full_text.slice(0, 1_200)
     : '';
   const summary = metaAbstract || fullTextSnippet;
-  // 本地文件即使无 DOI 也可引用：用稳定的 bear-local:// URI 作为 canonical_url。
   const sourceId = document.source_id ?? null;
   const canonicalUrl = doi ? `https://doi.org/${doi}` : (sourceId ? `bear-local://${sourceId}` : null);
   const hasUsableText = summary.trim().length >= 80;
@@ -237,7 +150,6 @@ function localHit(candidate, index) {
     doc_id: document.doc_id ?? null,
     source_sha256: document.file?.sha256 ?? null,
     origin: 'local_project',
-    // fulltext if parsed artifact present, otherwise abstract or metadata_only
     acquisition_level: document.parse?.artifact ? 'fulltext' : (hasUsableText ? 'bibliographic_abstract' : 'bibliographic_metadata'),
     summary,
     citable: false,
@@ -250,7 +162,6 @@ function localHit(candidate, index) {
     ...hit,
     claim_scope: hasParsedArtifact ? 'fulltext' : (hasUsableText ? 'abstract' : 'metadata_only'),
     claim_ready: hasParsedArtifact,
-    // 本地文件只要 title 存在且有 canonical_url 就可引用；正文可读时更优。
     citable: Boolean(hit.title && canonicalUrl && (hasUsableText || hasParsedArtifact)),
   };
 }
@@ -261,7 +172,6 @@ function identityOf(hit) {
   return { doi, title };
 }
 
-/** Local records lead; external duplicates are removed by DOI, or by normalized title when either side lacks a DOI. */
 function mergeLocalFirst(localHits, externalHits) {
   const seenDoi = new Set();
   const seenTitles = new Set();
@@ -312,17 +222,12 @@ function mergeAssessmentWithLocal(assessment, localHits, diagnostics = [], dupli
     else if (hit.claim_scope === 'metadata_only') counts.metadata_only_hits += 1;
     else if (hit.claim_scope === 'fulltext') counts.fulltext_hits += 1;
   }
-  // Local discovery improves coverage, but metadata-only records cannot satisfy a
-  // claim-ready floor and a local read still has to provide locatable passages.
-  // Re-derive sufficient from the merged counts: a prior external-only "sufficient"
-  // must not survive de-duplication that drops all citable evidence, and a prior
-  // "insufficient" must be promoted when local hits bring citable evidence.
   const prevStatus = assessment.status;
   let status = prevStatus;
   const terminalStatuses = new Set(['rejected', 'cancelled', 'failed']);
   if (!terminalStatuses.has(prevStatus)) {
     if (counts.relevant_hits === 0 || counts.citable_hits === 0) status = 'insufficient';
-    else if (prevStatus === 'insufficient') status = 'partial'; // local hits improved it but full floor still unknown
+    else if (prevStatus === 'insufficient') status = 'partial';
   }
   const sufficient = status === 'sufficient';
   return {
@@ -403,54 +308,6 @@ function terminalOutput({ queryPlan, status, reasonCode, impact, degradations = 
   };
 }
 
-/**
- * 外部检索无法执行时，把已完成的本地命中持久化后返回，而不是整体 terminalOutput。
- * 保留本地结果意味着调用方拿得到 source_id 继续用 bear_read 阅读。
- * 外部失败的原因通过 degradation 单独上报；充分性只按实际保留的结果计算。
- */
-async function saveLocalFallback({ queryPlan, localHits, localDiagnostics, degradations, kernel,
-  externalReasonCode, externalImpact, stateRoot, callId, args, ownerId, owner_id, scope }) {
-  const assessed = kernel.assessRetrieval({
-    queryPlan,
-    diagnostics: localDiagnostics,
-    providersQueried: ['local_corpus'],
-    transportStatus: localHits.length ? 'completed' : 'empty',
-  });
-  const assessment = mergeAssessmentWithLocal(assessed.assessment, localHits, localDiagnostics);
-  const externalDeg = { capability: 'retrieval.external', reason_code: externalReasonCode, impact: externalImpact, retryable: false };
-  const allDegradations = uniqueDegradations([...degradations, externalDeg, ...assessment.degradations]);
-  const storedPayload = {
-    query: args.query, status: 'completed', transport_status: 'completed', scope,
-    local_hits: localHits, results: localHits, providers_queried: ['local_corpus'],
-    diagnostics: localDiagnostics, query_plan: queryPlan,
-    retrieval_assessment: { ...assessment, degradations: allDegradations },
-    degradations: allDegradations,
-  };
-  let set;
-  try {
-    set = await saveEvidenceSet(stateRoot, { records: [toToolRecord(storedPayload, callId)], query: args.query, ownerId, owner_id });
-  } catch {
-    return terminalOutput({ queryPlan, status: 'failed', scope, reasonCode: 'evidence_persist_failed', impact: 'Local retrieval completed but its evidence set could not be saved', retryable: true, degradations });
-  }
-  return {
-    ok: assessment.sufficiency.sufficient,
-    status: localHits.length ? 'completed' : 'empty',
-    transport_status: 'completed',
-    scope,
-    local_hits: localHits,
-    query: args.query,
-    effective_mode: queryPlan.mode,
-    total_hits: localHits.length,
-    citable_hits: localHits.filter(hit => hit.citable).length,
-    results: localHits,
-    providers_queried: ['local_corpus'],
-    evidence_set: { id: set.id, sha256: set.sha256, count: set.count },
-    diagnostics: localDiagnostics,
-    retrieval_assessment: { ...assessment, degradations: allDegradations },
-    degradations: allDegradations,
-  };
-}
-
 function withMergedDegradations(assessed, extraDegradations, extraDiagnostics = []) {
   const assessment = assessed.assessment;
   const merged = uniqueDegradations([...assessment.degradations, ...extraDegradations]);
@@ -487,7 +344,18 @@ function withMergedDegradations(assessed, extraDegradations, extraDiagnostics = 
 }
 
 /** 执行一次检索；completed 只表示传输完成，充分性只读 retrieval_assessment.status。 */
-export async function runSearch({ args = {}, plan = {}, federatedSearch, routing, stateRoot, signal, callId = `bs-${randomUUID().slice(0, 8)}`, paidRuntime = null, ownerId, owner_id, localSearch, paperSession, skipPersist = false }) {
+export async function runSearch({
+  args = {},
+  plan = {},
+  federatedSearch,
+  routing,
+  stateRoot,
+  signal,
+  callId = `bs-${randomUUID().slice(0, 8)}`,
+  ownerId,
+  localSearch,
+  paperSession,
+}) {
   const requestedDoi = normalizeDoi(args.query);
   const scope = args.scope ?? 'external';
   const depth = args.depth ?? plan.depth ?? 'standard';
@@ -501,14 +369,14 @@ export async function runSearch({ args = {}, plan = {}, federatedSearch, routing
   }
   let kernel;
   try { kernel = await searchKernel(); }
-  catch (error) {
+  catch {
     const queryPlan = minimalQueryPlan(args, depth);
     return terminalOutput({ queryPlan, status: 'failed', reasonCode: 'search_kernel_unavailable', impact: 'The retrieval kernel could not be loaded', retryable: true });
   }
   let queryPlan;
   try {
     queryPlan = kernel.buildRetrievalQueryPlan({ query: args.query, mode: args.mode ?? 'auto', depth });
-  } catch (error) {
+  } catch {
     const queryPlan = minimalQueryPlan(args, depth);
     return terminalOutput({ queryPlan, status: 'rejected', reasonCode: 'invalid_query', impact: 'Provide a search query of 1 to 1200 characters and a supported search mode' });
   }
@@ -541,22 +409,35 @@ export async function runSearch({ args = {}, plan = {}, federatedSearch, routing
     }
     const results = decorateHits(localHits);
     const citableHits = results.filter(h => h.citable === true).length;
-    const localAssess = mergeAssessmentWithLocal({ status: results.length ? 'insufficient' : 'insufficient', query_plan: queryPlan, source_results: [], counts: zeroCounts(), sufficiency: { sufficient: false, reasons: [] }, degradations }, results, localDiagnostics);
-    const localPayload = { scope: 'local', local_hits: localHits, results, query_plan: queryPlan, diagnostics: localDiagnostics, retrieval_assessment: localAssess, degradations };
-    const set = skipPersist ? { id: 'ephemeral', sha256: sha256(canonicalJson(results)), count: results.length } : await saveEvidenceSet(stateRoot, { records: [toToolRecord(localPayload, callId)], query: args.query, ownerId, owner_id });
+    const localAssess = mergeAssessmentWithLocal({ status: 'insufficient', query_plan: queryPlan, source_results: [], counts: zeroCounts(), sufficiency: { sufficient: false, reasons: [] }, degradations }, results, localDiagnostics);
+    const set = computeEvidenceSet(results);
     const st = results.length ? 'completed' : 'empty';
-    return { ok: true, status: st, transport_status: st, query: args.query, effective_mode: queryPlan.mode, scope: 'local', local_hits: localHits, total_hits: results.length, citable_hits: citableHits, results, providers_queried: ['local_corpus'], evidence_set: { id: set.id, sha256: set.sha256, count: set.count }, diagnostics: localDiagnostics, retrieval_assessment: localAssess, degradations };
+    return { ok: true, status: st, transport_status: st, query: args.query, effective_mode: queryPlan.mode, scope: 'local', local_hits: localHits, total_hits: results.length, citable_hits: citableHits, results, providers_queried: ['local_corpus'], evidence_set: set, diagnostics: localDiagnostics, retrieval_assessment: localAssess, degradations };
   }
-  const skippedDiagnostics = [];
   if (!Array.isArray(plan.providers) || plan.providers.length === 0) {
     const impact = 'Every retrieval source is disabled by configuration; nothing was searched';
     return terminalOutput({ queryPlan, status: 'rejected', scope, reasonCode: 'no_sources_enabled', impact, degradations });
   }
+  const cleanIncludeDomains = Array.isArray(args.include_domains)
+    ? args.include_domains.map(d => String(d ?? '').trim()).filter(Boolean).slice(0, 32)
+    : [];
+  const hasSiteOperator = /\bsite:[a-z0-9.-]+\.[a-z]{2,}\b/i.test(String(args.query ?? ''));
+  const wantsDomainFilter = cleanIncludeDomains.length > 0 || hasSiteOperator;
   const route = routing
-    ? routeProviders({ query: args.query, mode: args.mode, allow: plan.providers, keys: plan.searchOptions, depth, exactTitle: Boolean(args.exact_title), useAdvanced: Boolean(args.use_advanced), ...routing })
+    ? routeProviders({
+        query: args.query,
+        mode: args.mode,
+        allow: plan.providers,
+        keys: plan.searchOptions,
+        depth,
+        exactTitle: Boolean(args.exact_title),
+        useAdvanced: Boolean(args.use_advanced),
+        hasIncludeDomains: wantsDomainFilter,
+        ...routing,
+      })
     : { effective_mode: queryPlan.mode, providers: [...plan.providers], initial_providers: plan.providers.slice(0, depth === 'quick' ? 2 : depth === 'standard' ? 3 : 4) };
   queryPlan = { ...queryPlan, mode: route.effective_mode };
-  let providers = args.preprint_server
+  const providers = args.preprint_server
     ? ['europe_pmc', 'openalex'].filter(source => plan.providers.includes(source))
     : [...route.providers];
   if (!providers.length) {
@@ -573,39 +454,18 @@ export async function runSearch({ args = {}, plan = {}, federatedSearch, routing
       degradations,
     });
   }
-  if (paidRuntime && typeof paidRuntime.preflight === 'function' && providers.some(provider => BUDGETED_PAID_PROVIDERS.has(provider))) {
-    let decision;
-    try { decision = await paidRuntime.preflight(providers.filter(p => BUDGETED_PAID_PROVIDERS.has(p))); }
-    catch (error) {
-      const diagnostic = { provider: 'retrieval.paid', status: 'rejected_promise', reason_code: 'paid_runtime_error', ...(error?.code ? { error_code: String(error.code).replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 80) } : {}), query: args.query, hit_count: 0, relevant_count: 0, successful: false };
-      return terminalOutput({ queryPlan, status: 'failed', scope, reasonCode: 'paid_runtime_error', impact: 'Paid retrieval preflight failed before dispatch', degradations, diagnostics: [diagnostic], retryable: true });
-    }
-    if (!decision.allowed) {
-      const reason = decision.reason_code ?? 'budget_exhausted';
-      const degradation = {
-        capability: 'retrieval.paid',
-        reason_code: reason,
-        impact: reason === 'paid_search_limit_reached'
-          ? 'The per-run paid search limit was reached before dispatch; budgeted paid providers were skipped'
-          : reason === 'paid_budget_unconfigured'
-            ? 'Budgeted paid retrieval was requested without a CNY budget ledger; Exa/Parallel were skipped'
-            : 'The authorized CNY paid budget was exhausted before dispatch; Exa/Parallel were skipped',
-        retryable: false,
-      };
-      degradations.push(degradation);
-      for (const provider of providers.filter(provider => BUDGETED_PAID_PROVIDERS.has(provider))) {
-        skippedDiagnostics.push({ provider, status: 'skipped_paid_budget', reason_code: reason, query: args.query, hit_count: 0, relevant_count: 0, successful: false });
-      }
-      providers = providers.filter(provider => !BUDGETED_PAID_PROVIDERS.has(provider));
-      if (!providers.length) {
-        return terminalOutput({ queryPlan, status: 'rejected', scope, reasonCode: reason, impact: degradation.impact, degradations, diagnostics: skippedDiagnostics });
-      }
-    }
+  if (cleanIncludeDomains.length > 0 && !providers.some(p => p === 'exa_paid' || p === 'parallel_paid')) {
+    degradations.push({
+      capability: 'retrieval.include_domains',
+      reason_code: 'include_domains_requires_exa_or_parallel',
+      impact: 'include_domains requires BEAR_EXA_API_KEYS or BEAR_PARALLEL_API_KEYS; open scholarly APIs do not support domain filtering',
+      retryable: false,
+    });
   }
 
   let payload;
   try {
-    payload = await withPaidRuntime(paidRuntime, () => federatedSearch(
+    payload = await federatedSearch(
       {
         query: args.query,
         mode: queryPlan.mode,
@@ -614,6 +474,7 @@ export async function runSearch({ args = {}, plan = {}, federatedSearch, routing
         limit: args.limit ?? 10,
         enrich_oa: Boolean(args.enrich_oa),
         use_advanced: Boolean(args.use_advanced),
+        ...(cleanIncludeDomains.length ? { include_domains: cleanIncludeDomains } : {}),
         ...(args.exact_title ? { exact_title: true } : {}),
         ...(requestedDoi ? { requested_doi: requestedDoi } : {}),
         ...(args.published_from ? { published_from: args.published_from } : {}),
@@ -625,29 +486,30 @@ export async function runSearch({ args = {}, plan = {}, federatedSearch, routing
         paperSession,
         preprintServer: args.preprint_server,
         initialProviderLimit: 3,
-        paidFallback: true,
+        paidFallback: !(wantsDomainFilter && providers.some(p => p === 'exa_paid' || p === 'parallel_paid')),
         useAdvanced: Boolean(args.use_advanced),
         evidenceGap: args.evidence_gap,
+        ...(cleanIncludeDomains.length ? { includeDomains: cleanIncludeDomains } : {}),
         stateRoot,
         runScope: ownerId ?? callId,
         depth,
         queryPlan,
         signal,
       },
-    ));
+    );
   } catch (error) {
     const cancelled = signal?.aborted || error?.name === 'AbortError';
     if (cancelled) {
       const diagnostic = { provider: 'retrieval', status: 'cancelled', reason_code: 'retrieval_cancelled', query: args.query, hit_count: 0, relevant_count: 0, successful: false };
       const assessed = kernel.assessRetrieval({ queryPlan, diagnostics: [diagnostic], transportStatus: 'cancelled' });
-      return terminalOutput({ queryPlan, status: 'cancelled', scope, reasonCode: 'retrieval_cancelled', impact: 'Retrieval was cancelled before evidence could be saved', degradations: [...degradations, ...assessed.degradations], diagnostics: assessed.diagnostics });
+      return terminalOutput({ queryPlan, status: 'cancelled', scope, reasonCode: 'retrieval_cancelled', impact: 'Retrieval was cancelled before completion', degradations: [...degradations, ...assessed.degradations], diagnostics: assessed.diagnostics });
     }
     const diagnostic = { provider: 'retrieval', status: 'rejected_promise', reason_code: 'retrieval_transport_failed', ...(error?.code ? { error_code: String(error.code).replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 80) } : {}), query: args.query, hit_count: 0, relevant_count: 0, successful: false };
     const assessed = kernel.assessRetrieval({ queryPlan, diagnostics: [diagnostic], transportStatus: 'failed' });
     return terminalOutput({ queryPlan, status: 'failed', reasonCode: 'retrieval_transport_failed', impact: 'The retrieval transport failed before returning a valid payload', degradations: [...degradations, ...assessed.degradations], diagnostics: assessed.diagnostics, retryable: true });
   }
   if (signal?.aborted) {
-    return terminalOutput({ queryPlan, status: 'cancelled', reasonCode: 'retrieval_cancelled', impact: 'Retrieval was cancelled before evidence could be saved', degradations });
+    return terminalOutput({ queryPlan, status: 'cancelled', reasonCode: 'retrieval_cancelled', impact: 'Retrieval was cancelled before completion', degradations });
   }
   if (!payload || typeof payload !== 'object' || !Array.isArray(payload.results)) {
     const diagnostic = { provider: 'retrieval', status: 'invalid_provider_response', reason_code: 'invalid_provider_response', query: args.query, hit_count: 0, relevant_count: 0, successful: false };
@@ -695,16 +557,9 @@ export async function runSearch({ args = {}, plan = {}, federatedSearch, routing
         diagnostics: [...rawDiagnostics, ...invalidPayloadDiagnostics],
         providersQueried: payload.providers_queried ?? providers,
         transportStatus,
-        // Legacy/injected backends do not carry a query plan. Keep their results
-        // rather than silently dropping them, but still assess scope and floors.
         filterRelevance: Boolean(validPayloadQueryPlan),
       });
-  const merged = withMergedDegradations(assessed, [...degradations, ...skippedDiagnostics.map(diagnostic => ({
-    capability: `retrieval.${diagnostic.provider}`,
-    reason_code: diagnostic.reason_code,
-    impact: `${diagnostic.provider} was skipped before dispatch (${diagnostic.reason_code})`,
-    retryable: false,
-  }))], skippedDiagnostics);
+  const merged = withMergedDegradations(assessed, degradations);
   const combined = mergeLocalFirst(localHits, merged.normalized_results);
   const results = decorateHits(combined.results);
   const uniqueLocalHits = results.filter(hit => hit.provider === 'local_corpus');
@@ -712,36 +567,7 @@ export async function runSearch({ args = {}, plan = {}, federatedSearch, routing
   const hybridAssessment = mergeAssessmentWithLocal(merged.assessment, uniqueLocalHits, localDiagnostics, duplicateExternalHits);
   const diagnostics = [...localDiagnostics, ...merged.diagnostics];
   const allDegradations = uniqueDegradations([...degradations, ...merged.degradations]);
-  const storedPayload = {
-    ...payload,
-    scope,
-    local_hits: localHits,
-    results,
-    query_plan: hybridAssessment.query_plan,
-    diagnostics,
-    retrieval_assessment: hybridAssessment,
-    degradations: allDegradations,
-  };
-  let set;
-  if (skipPersist) {
-    set = { id: 'ephemeral', sha256: sha256(canonicalJson(results)), count: results.length };
-  } else {
-    try {
-      const record = toToolRecord(storedPayload, callId);
-      set = await saveEvidenceSet(stateRoot, { records: [record], query: args.query, ownerId, owner_id });
-    } catch (error) {
-      const diagnostic = { provider: 'retrieval', status: 'evidence_persist_failed', reason_code: 'evidence_persist_failed', query: args.query, hit_count: results.length, relevant_count: results.length, successful: false };
-      return terminalOutput({
-        queryPlan: merged.assessment.query_plan,
-        status: 'failed',
-        reasonCode: 'evidence_persist_failed',
-        impact: 'Retrieval completed but its immutable evidence set could not be saved',
-        degradations: merged.degradations,
-        diagnostics: [...merged.diagnostics, diagnostic],
-        retryable: true,
-      });
-    }
-  }
+  const set = computeEvidenceSet(results);
   const status = transportStatus === 'completed' ? (payload.status === 'empty' ? 'empty' : 'completed') : transportStatus;
   return {
     ok: (status === 'completed' || status === 'empty') && merged.assessment.status !== 'failed',
@@ -758,7 +584,7 @@ export async function runSearch({ args = {}, plan = {}, federatedSearch, routing
     citable_hits: results.filter(hit => hit.citable === true).length,
     results,
     providers_queried: [...new Set([...(localDiagnostics.length ? ['local_corpus'] : []), ...(payload.providers_queried ?? providers)])],
-    evidence_set: { id: set.id, sha256: set.sha256, count: set.count },
+    evidence_set: set,
     diagnostics,
     retrieval_assessment: hybridAssessment,
     degradations: allDegradations,

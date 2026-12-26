@@ -141,12 +141,11 @@ test('[P0 防护] presentReview <8000 chars 防 8192 腰斩、MCP 二次修订�
         excerpts: [enIds[i]],
       })),
     }, { ownerId: 'p0-en' });
-    assert.ok(rawEnReview.workflow_plan && rawEnReview.workflow_gates, 'raw runtime.review must retain shadow fields for offline telemetry');
+    assert.ok(rawEnReview.workflow_gates, 'raw runtime.review must retain deterministic workflow_gates');
     const renderedEn = presentReview(rawEnReview);
     const renderedEnJson = JSON.stringify(renderedEn);
     assert.ok(renderedEnJson.length < 8000, `Expected English review < 8000 chars, got ${renderedEnJson.length}`);
     assert.equal(JSON.parse(renderedEnJson).draft, enDraft, 'presentReview must preserve draft for client/review.js');
-    assert.equal('workflow_plan' in renderedEn, false);
     assert.equal('workflow_gates' in renderedEn, false);
 
     const zhIds = [];

@@ -4,7 +4,6 @@ import {
   readPublicBytes,
   resetApiKeyPoolState,
 } from './public-literature.mjs';
-import { currentPaidRuntime, paidSearchDenial, reservePaidSearch, settlePaidSearch } from './paid-budget.mjs';
 
 let exaQuotaCircuitOpen = false;
 let exaCircuitStatus = null;
@@ -13,6 +12,48 @@ const exaCooldownUntil = new Map();
 let exaLastKeyConsecutive402 = 0;
 let exaPaidSearchCalls = 0;
 export const EXA_MAX_PAID_SEARCHES_PER_TASK = 20;
+
+const DEFAULT_EXA_EXCLUDE_DOMAINS = [
+  'wikipedia.org',
+  'zhihu.com',
+  'csdn.net',
+  'baidu.com',
+  'reddit.com',
+  'quora.com',
+  'medium.com',
+  'researchgate.net',
+];
+
+const NON_PUBLICATION_REGISTRY_HOST_RE = /(?:^|\.)(?:clinicaltrials\.gov|fda\.gov|ema\.europa\.eu|who\.int|cdc\.gov|nih\.gov)$/i;
+const VALID_DOMAIN_ENTRY_RE = /^(?:\*\.)?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}(?:\/[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=-]*)?$/i;
+
+function normalizeDomainEntry(raw) {
+  if (typeof raw !== 'string') return '';
+  let s = raw.trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+  if (!s || s.length > 200) return '';
+  return VALID_DOMAIN_ENTRY_RE.test(s) ? s.toLowerCase() : '';
+}
+
+export function extractQueryDomainDirectives(rawQuery, explicitIncludeDomains = []) {
+  const domains = [];
+  const pushDomain = cand => {
+    const clean = normalizeDomainEntry(cand);
+    if (clean && !domains.includes(clean)) domains.push(clean);
+  };
+  for (const item of (Array.isArray(explicitIncludeDomains) ? explicitIncludeDomains : [])) {
+    pushDomain(item);
+  }
+  let stripped = String(rawQuery ?? '');
+  stripped = stripped.replace(/(?:^|\s)site:([^\s"'()<>]+)/gi, (_full, captured) => {
+    pushDomain(captured);
+    return ' ';
+  });
+  const cleanQuery = stripped.replace(/\s+/g, ' ').trim() || String(rawQuery ?? '').trim();
+  return {
+    cleanQuery,
+    includeDomains: domains.slice(0, 64),
+  };
+}
 
 function sleepExaAbortable(ms, signal) {
   const waitMs = Math.max(0, Number(ms) || 0);
@@ -32,9 +73,7 @@ function sleepExaAbortable(ms, signal) {
 
 function resolvedExaTaskCap() {
   const n = Number(process.env.BEAR_EXA_MAX_SEARCHES);
-  const runtimeCap = currentPaidRuntime()?.maxSearchesPerRun;
-  const legacyDefault = Number.isSafeInteger(runtimeCap) && runtimeCap > EXA_MAX_PAID_SEARCHES_PER_TASK ? runtimeCap : EXA_MAX_PAID_SEARCHES_PER_TASK;
-  return Number.isSafeInteger(n) && n > 0 ? n : legacyDefault;
+  return Number.isSafeInteger(n) && n > 0 ? n : EXA_MAX_PAID_SEARCHES_PER_TASK;
 }
 
 export function getExaSearchStats() {
@@ -90,17 +129,33 @@ export function resetExaCircuit() {
   resetApiKeyPoolState('exa');
 }
 
+function shouldUsePublicationCategory({ mode, category, includeDomains }) {
+  if (category !== undefined) return category;
+  if (mode === 'web_discovery') return null;
+  // PubMed / PMC / Europe PMC / arXiv / journal domains are scholarly publications;
+  // non-paper trial/regulatory portals (e.g. clinicaltrials.gov, fda.gov) omit category so registry pages are retained.
+  const hasNonPubRegistry = includeDomains.some(d => {
+    const host = d.split('/')[0];
+    if (host === 'pubmed.ncbi.nlm.nih.gov' || host === 'pmc.ncbi.nlm.nih.gov') return false;
+    return NON_PUBLICATION_REGISTRY_HOST_RE.test(host);
+  });
+  if (hasNonPubRegistry || mode === 'clinical_trial') return null;
+  return 'publication';
+}
+
 /**
- * Rich paid Exa /search client returning full/truncated text and highlights for federated search.
+ * Rich Exa /search client tailored for scholarly paper & targeted academic site discovery.
  */
 export async function searchExaRich(query, {
   apiKey,
   mode = 'auto',
   type = 'auto',
+  category = undefined,
+  includeDomains = [],
+  excludeDomains = DEFAULT_EXA_EXCLUDE_DOMAINS,
   limit = 8,
   from,
   to,
-  excludeDomains = ['wikipedia.org', 'zhihu.com', 'csdn.net', 'baidu.com', 'reddit.com', 'quora.com', 'medium.com'],
   maxTextChars = 4500,
   allowTransient402Retry = true,
   signal,
@@ -116,7 +171,6 @@ export async function searchExaRich(query, {
     exaCircuitStatus = exaCircuitStatus ?? 401;
     return { status: 'exa_circuit_open', http_status: exaCircuitStatus, results: [] };
   }
-  // If a healthy non-cooling key remains in pool, clear stale non-429 circuit flag so failover proceeds
   if (exaQuotaCircuitOpen && initialSel.key && exaCircuitStatus !== 429) {
     exaQuotaCircuitOpen = false;
     exaCircuitStatus = null;
@@ -134,27 +188,37 @@ export async function searchExaRich(query, {
     throw new Error('Provide an Exa search query of 1 to 1200 characters');
   }
   publicationWindow(from, to);
+
+  const { cleanQuery, includeDomains: effectiveIncludeDomains } = extractQueryDomainDirectives(query, includeDomains);
+  const resolvedCategory = shouldUsePublicationCategory({
+    mode,
+    category,
+    includeDomains: effectiveIncludeDomains,
+  });
+  const cleanExcludeDomains = effectiveIncludeDomains.length === 0 && Array.isArray(excludeDomains)
+    ? excludeDomains.map(normalizeDomainEntry).filter(Boolean)
+    : [];
+
   const numResults = Math.min(10, Math.max(6, Number(limit) || 8));
-  const searchType = ['auto', 'lite', 'instant', 'fast'].includes(type) ? type : 'auto';
+  const searchType = ['auto', 'lite', 'deep-lite', 'deep', 'instant', 'fast'].includes(type) ? type : 'auto';
   const body = {
-    query: query.trim().slice(0, 1000),
+    query: cleanQuery.slice(0, 1000),
     type: searchType,
     numResults,
+    ...(resolvedCategory ? { category: resolvedCategory } : {}),
+    ...(effectiveIncludeDomains.length ? { includeDomains: effectiveIncludeDomains } : {}),
+    ...(cleanExcludeDomains.length ? { excludeDomains: cleanExcludeDomains } : {}),
     contents: {
       text: { maxCharacters: Math.min(12000, Math.max(1000, maxTextChars)) },
-      highlights: { numSentences: 4, highlightsPerUrl: 2 },
+      highlights: true,
     },
     ...(from ? { startPublishedDate: new Date(Date.parse(from) - 1).toISOString() } : {}),
     ...(to ? { endPublishedDate: new Date(Date.parse(to) + 86400000).toISOString() } : {}),
-    ...(mode === 'web_discovery' && Array.isArray(excludeDomains) && excludeDomains.length ? { excludeDomains } : {}),
   };
 
-  const paid = await reservePaidSearch({ tool: 'exa_paid' });
-  if (!paid.allowed) return paidSearchDenial(paid);
   let activeKey = initialSel.key;
   let retriedLastKey402 = false;
   exaPaidSearchCalls += 1;
-  try {
   const maxAttempts = pool.length > 1 ? Math.min(pool.length + 2, 5) : 2;
   for (let retry = 0; retry < maxAttempts; retry++) {
     try {
@@ -278,7 +342,4 @@ export async function searchExaRich(query, {
     }
   }
   return { status: 'exa_request_failed', results: [] };
-  } finally {
-    await settlePaidSearch(paid.reservation, { amount: null, state: 'charge_unknown_no_service_receipt' });
-  }
 }

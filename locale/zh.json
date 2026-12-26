@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "有据可查 · 论文查证与科研问答",
-    "description": "基于真实学术论文回答科研问题、逐句核对初稿与 AI 生成内容。默认免密钥检索 14 个公开学术库并支持挂载本地 PDF / Zotero 文献库，推荐填入玻尔 AccessKey 启用玻尔 CLI（bohr-cli）论文检索，同时支持 Exa 与 Parallel。",
+    "description": "基于真实学术论文回答科研问题、逐句核对初稿与 AI 生成内容。默认免密钥检索核心公开学术库并支持挂载本地 PDF / Zotero 文献库，推荐填入玻尔 AccessKey 启用玻尔 CLI（bohr-cli）论文检索，同时支持自定义 Exa、Parallel 学术检索与 Firecrawl 全文抓取。",
     "detail": "docs/DETAIL.md"
   }
 }

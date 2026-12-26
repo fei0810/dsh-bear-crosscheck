@@ -105,7 +105,7 @@ test('[DSH 插件] 注册恰好 3 个工具，不带比赛遗产工具，并支�
   };
   const fakeConfigForms = {
     get: ns => ({
-      getSnapshot: () => ({ status: 'ready', writable: true, revision: 3, value: { retrieval: { tier: 'keyless', depth: 'standard', paid: { budget_cny: 0 }, bohr: { mode: 'mid', policy: 'gap_or_deep', preference: 'auto', payment_source: 'auto' } } } }),
+      getSnapshot: () => ({ status: 'ready', writable: true, revision: 3, value: { retrieval: { tier: 'keyless', depth: 'standard', bohr: { mode: 'mid', policy: 'gap_or_deep', preference: 'auto', payment_source: 'auto' } } } }),
       subscribe: () => () => {},
       mutate: async (ops, rev) => { fakeMutates.push({ ns, ops, rev }); return true; },
     }),
@@ -187,7 +187,8 @@ test('[DSH 插件] 注册恰好 3 个工具，不带比赛遗产工具，并支�
   assert.ok(cfgVisibleText.includes('公开学术库（免密钥，默认）'));
   assert.ok(cfgVisibleText.includes('玻尔 AccessKey（推荐，填入后自动开启进阶检索）'));
   assert.ok(cfgVisibleText.includes('本地 PDF / Zotero 文献库（可选，免联网精读）'));
-  for (const bannedUi of ['检索档位 (tier)', 'ultra_low', 'gap_or_deep', '来源 user-env', 'budget_cny', '强推', 'SciMaster AccessKey', '同源']) {
+  assert.ok(cfgVisibleText.includes('Firecrawl API Key'));
+  for (const bannedUi of ['检索档位 (tier)', 'ultra_low', 'gap_or_deep', '来源 user-env', 'budget_cny', '消费上限', '强推', 'SciMaster AccessKey', '同源']) {
     assert.equal(cfgVisibleText.includes(bannedUi), false, `BundleConfig visible text must not contain "${bannedUi}"`);
   }
   const zhMeta = JSON.parse(await readFile(join(ROOT, 'locale/zh.json'), 'utf8'));

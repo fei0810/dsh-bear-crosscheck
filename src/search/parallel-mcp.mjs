@@ -1,22 +1,13 @@
 import { literatureDoi, readPublicBytes, resetApiKeyPoolState, withOutboundHttpPermit } from './public-literature.mjs';
-import { currentPaidRuntime, paidSearchDenial, reservePaidSearch, settlePaidSearch } from './paid-budget.mjs';
+import { extractQueryDomainDirectives } from './exa-search.mjs';
 
-const PARALLEL_MCP_ENDPOINT = 'https://mcp.parallel.ai/mcp';
 const PARALLEL_API_ORIGIN = 'https://api.parallel.ai';
 const PARALLEL_SEARCH_ENDPOINT = `${PARALLEL_API_ORIGIN}/v1/search`;
 const USER_AGENT = 'bear-harness/1.0';
 
 const SCHOLARLY_MARKET_NEWS_DOMAINS = [
-  'news.smm.cn',
-  'smm.cn',
-  'mysteel.com',
-  '100ppi.com',
-  'sci99.com',
-  'eastmoney.com',
-  'sina.com.cn',
-  'sohu.com',
-  '163.com',
-  'qq.com',
+  'news.smm.cn', 'smm.cn', 'mysteel.com', '100ppi.com', 'sci99.com',
+  'eastmoney.com', 'sina.com.cn', 'sohu.com', '163.com', 'qq.com',
 ];
 
 function isMarketNewsAggregatorDomain(urlStr) {
@@ -31,134 +22,49 @@ function isMarketNewsAggregatorDomain(urlStr) {
 
 export function resolveParallelApiKey(apiKey = undefined) {
   if (apiKey !== undefined) return typeof apiKey === 'string' ? apiKey.trim() : '';
-  return (process.env.PARALLEL_API_KEYS?.trim() || process.env.PARALLEL_API_KEY?.trim() || '');
+  return (process.env.BEAR_PARALLEL_API_KEYS?.trim() || process.env.PARALLEL_API_KEYS?.trim() || process.env.PARALLEL_API_KEY?.trim() || '');
 }
 
 export const NOISE_UGC_DOMAINS = [
-  'wikipedia.org',
-  'wikimedia.org',
-  'wikidata.org',
-  'zhihu.com',
-  'csdn.net',
-  'baidu.com',
-  'medium.com',
-  'reddit.com',
-  'quora.com',
-  'researchgate.net',
-  'academia.edu',
-  'scribd.com',
-  'coursehero.com',
-  'studocu.com',
-  'brainly.com',
-  'chegg.com',
-  'cnblogs.com',
-  'jianshu.com',
-  'bilibili.com',
-  'youtube.com',
-  'facebook.com',
-  'twitter.com',
-  'x.com',
-  'tiktok.com',
-  'linkedin.com',
-  'pinterest.com',
+  'wikipedia.org', 'wikimedia.org', 'wikidata.org', 'zhihu.com', 'csdn.net', 'baidu.com',
+  'medium.com', 'reddit.com', 'quora.com', 'researchgate.net', 'academia.edu', 'scribd.com',
+  'coursehero.com', 'studocu.com', 'brainly.com', 'chegg.com', 'cnblogs.com', 'jianshu.com',
+  'bilibili.com', 'youtube.com', 'facebook.com', 'twitter.com', 'x.com', 'tiktok.com',
+  'linkedin.com', 'pinterest.com',
 ];
 
 export const ACADEMIC_DOMAIN_PROFILES = {
   biomed: [
-    'pubmed.ncbi.nlm.nih.gov',
-    'pmc.ncbi.nlm.nih.gov',
-    'nature.com',
-    'thelancet.com',
-    'nejm.org',
-    'cell.com',
-    'science.org',
-    'europepmc.org',
-    'biorxiv.org',
-    'medrxiv.org',
+    'pubmed.ncbi.nlm.nih.gov', 'pmc.ncbi.nlm.nih.gov', 'nature.com', 'thelancet.com',
+    'nejm.org', 'cell.com', 'science.org', 'europepmc.org', 'biorxiv.org', 'medrxiv.org',
   ],
   materials_chem: [
-    'pubs.acs.org',
-    'onlinelibrary.wiley.com',
-    'pubs.rsc.org',
-    'sciencedirect.com',
-    'nature.com',
-    'link.springer.com',
-    'science.org',
-    'chemrxiv.org',
-    'hal.science',
+    'pubs.acs.org', 'onlinelibrary.wiley.com', 'pubs.rsc.org', 'sciencedirect.com',
+    'nature.com', 'link.springer.com', 'science.org', 'chemrxiv.org',
   ],
   chemical: [
-    'pubs.acs.org',
-    'pubs.rsc.org',
-    'onlinelibrary.wiley.com',
-    'sciencedirect.com',
-    'pubmed.ncbi.nlm.nih.gov',
-    'chemrxiv.org',
+    'pubs.acs.org', 'pubs.rsc.org', 'onlinelibrary.wiley.com',
+    'sciencedirect.com', 'pubmed.ncbi.nlm.nih.gov', 'chemrxiv.org',
   ],
   cs_physics: [
-    'arxiv.org',
-    'ieeexplore.ieee.org',
-    'dl.acm.org',
-    'aps.org',
-    'pubs.aip.org',
-    'iopscience.iop.org',
-    'link.springer.com',
-    'nature.com',
+    'arxiv.org', 'openreview.net', 'aclanthology.org', 'ieeexplore.ieee.org', 'dl.acm.org',
+    'aps.org', 'pubs.aip.org', 'iopscience.iop.org', 'link.springer.com', 'nature.com',
   ],
   econ_policy: [
-    'nber.org',
-    'worldbank.org',
-    'oecd.org',
-    'ssrn.com',
-    'sciencedirect.com',
-    'onlinelibrary.wiley.com',
-    'cso.ie',
+    'nber.org', 'oecd.org', 'ssrn.com', 'sciencedirect.com',
+    'onlinelibrary.wiley.com', 'academic.oup.com',
   ],
   clinical_trial: [
-    'clinicaltrials.gov',
-    'fda.gov',
-    'nejm.org',
-    'thelancet.com',
-    'pubmed.ncbi.nlm.nih.gov',
-    'pmc.ncbi.nlm.nih.gov',
+    'clinicaltrials.gov', 'fda.gov', 'nejm.org', 'thelancet.com',
+    'pubmed.ncbi.nlm.nih.gov', 'pmc.ncbi.nlm.nih.gov',
   ],
-  patents_standards: [
-    'rfc-editor.org',
-    'datatracker.ietf.org',
-    'nist.gov',
-    'bipm.org',
-    'w3.org',
-    'fidoalliance.org',
-    'patents.google.com',
-    'ieeexplore.ieee.org',
-  ],
+  patents_standards: ['nist.gov', 'bipm.org', 'w3.org', 'ieeexplore.ieee.org'],
   default: [
-    'pubmed.ncbi.nlm.nih.gov',
-    'arxiv.org',
-    'nature.com',
-    'science.org',
-    'pubs.acs.org',
-    'onlinelibrary.wiley.com',
-    'sciencedirect.com',
-    'link.springer.com',
-    'ieeexplore.ieee.org',
-    'dl.acm.org',
-    'cell.com',
-    'thelancet.com',
-    'nejm.org',
-    'pubs.rsc.org',
-    'aps.org',
-    'pubs.aip.org',
-    'iopscience.iop.org',
-    'pmc.ncbi.nlm.nih.gov',
-    'europepmc.org',
-    'biorxiv.org',
-    'medrxiv.org',
-    'chemrxiv.org',
-    'nber.org',
-    'ssrn.com',
-    'hal.science',
-    'zenodo.org',
+    'pubmed.ncbi.nlm.nih.gov', 'pmc.ncbi.nlm.nih.gov', 'arxiv.org', 'nature.com', 'science.org',
+    'cell.com', 'thelancet.com', 'nejm.org', 'pubs.acs.org', 'onlinelibrary.wiley.com',
+    'sciencedirect.com', 'link.springer.com', 'ieeexplore.ieee.org', 'dl.acm.org',
+    'openreview.net', 'aclanthology.org', 'pubs.rsc.org', 'aps.org', 'europepmc.org',
+    'biorxiv.org', 'medrxiv.org', 'nber.org',
   ],
 };
 
@@ -245,13 +151,11 @@ export function isSafePublicUrl(value) {
   ) {
     if (!host.startsWith('[')) return false;
   }
-  // Reject integer/hex/octal encoded IPv4 tricks
   if (/^(?:0x[\da-f]+|\d+)$/i.test(host)) return false;
   if (/^\d+(?:\.\d+){1,3}$/.test(host)) {
     if (host.split('.').some(seg => seg.length > 1 && seg.startsWith('0'))) return false;
     if (isPrivateOrReservedIpv4(host)) return false;
   }
-  // Reject IPv6 loopback, link-local, unique-local, unspecified, or IPv4-mapped
   if (host.startsWith('[') && host.endsWith(']')) {
     const ipv6 = host.slice(1, -1).toLowerCase();
     if (
@@ -324,33 +228,7 @@ export function extractEmbeddedIdentifiers(url, text = '') {
   return { doi, pmid, pmcid, arxiv, nct };
 }
 
-export function parseParallelMcpMessages(rawText) {
-  if (typeof rawText !== 'string' || !rawText.trim()) return [];
-  const trimmed = rawText.trimStart();
-  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
-    try {
-      const parsed = JSON.parse(trimmed);
-      return Array.isArray(parsed) ? parsed : [parsed];
-    } catch {
-      // Fall through to line-by-line SSE parsing if mixed stream
-    }
-  }
-  const out = [];
-  for (const line of rawText.split(/\r?\n/)) {
-    if (!line.startsWith('data:')) continue;
-    const payload = line.slice(5).trim();
-    if (!payload || payload === '[DONE]') continue;
-    try {
-      const parsed = JSON.parse(payload);
-      if (parsed && typeof parsed === 'object') out.push(parsed);
-    } catch {
-      // Ignore malformed SSE comment/partial line
-    }
-  }
-  return out;
-}
-
-export function buildParallelSearchQueries(query, { searchQueries = [], domains = [] } = {}) {
+export function buildParallelSearchQueries(query, { searchQueries = [], domains = [], strictDomains = false } = {}) {
   const sanitizeKeywordPhrase = raw => {
     const cleaned = String(raw ?? '')
       .replace(/https?:\/\/([^\s/]+)(?:\/\S*)?/gi, '$1')
@@ -361,7 +239,7 @@ export function buildParallelSearchQueries(query, { searchQueries = [], domains 
       .trim();
     if (!cleaned) return '';
     const tokens = cleaned.split(' ').filter(Boolean);
-    return tokens.slice(0, 6).join(' ').slice(0, 140);
+    return tokens.slice(0, 8).join(' ').slice(0, 160);
   };
 
   const out = [];
@@ -380,30 +258,24 @@ export function buildParallelSearchQueries(query, { searchQueries = [], domains 
     .filter(Boolean);
 
   if (baseTokens.length > 0) {
-    pushUnique(baseTokens.slice(0, 6).join(' '));
-    if (baseTokens.length > 6) {
-      pushUnique(baseTokens.slice(0, 3).concat(baseTokens.slice(6, 9)).join(' '));
+    pushUnique(baseTokens.slice(0, 7).join(' '));
+    if (baseTokens.length > 7) {
+      pushUnique(baseTokens.slice(0, 3).concat(baseTokens.slice(7, 11)).join(' '));
     }
   }
 
-  const validDomains = (Array.isArray(domains) ? domains : [])
-    .filter(d => typeof d === 'string' && /^(?:[a-z0-9-]+\.)+[a-z]{2,63}$/i.test(d.trim()))
-    .slice(0, 3);
-  for (const d of validDomains) {
-    const core = baseTokens.slice(0, 5).join(' ');
-    if (core) pushUnique(`site:${d.trim().toLowerCase()} ${core}`);
+  if (!strictDomains) {
+    const validDomains = (Array.isArray(domains) ? domains : [])
+      .filter(d => typeof d === 'string' && /^(?:[a-z0-9-]+\.)+[a-z]{2,63}$/i.test(d.trim()))
+      .slice(0, 2);
+    for (const d of validDomains) {
+      const core = baseTokens.slice(0, 5).join(' ');
+      if (core) pushUnique(`site:${d.trim().toLowerCase()} ${core}`);
+    }
   }
 
   return out.length ? out.slice(0, 4) : ['scientific research study'];
 }
-
-const mcpCircuit = {
-  quotaOpen: false,
-  quotaReason: null,
-  cooldownUntil: 0,
-  consecutive429: 0,
-  consecutive5xx: 0,
-};
 
 const paidCircuit = {
   quotaOpen: false,
@@ -478,9 +350,7 @@ export const PARALLEL_MAX_PAID_SEARCHES_PER_TASK = 20;
 
 function resolvedParallelTaskCap() {
   const n = Number(process.env.BEAR_PARALLEL_MAX_SEARCHES);
-  const runtimeCap = currentPaidRuntime()?.maxSearchesPerRun;
-  const legacyDefault = Number.isSafeInteger(runtimeCap) && runtimeCap > PARALLEL_MAX_PAID_SEARCHES_PER_TASK ? runtimeCap : PARALLEL_MAX_PAID_SEARCHES_PER_TASK;
-  return Number.isSafeInteger(n) && n > 0 ? n : legacyDefault;
+  return Number.isSafeInteger(n) && n > 0 ? n : PARALLEL_MAX_PAID_SEARCHES_PER_TASK;
 }
 
 function selectPriorityParallelKey(rawPool, now = Date.now()) {
@@ -503,14 +373,12 @@ function selectPriorityParallelKey(rawPool, now = Date.now()) {
 }
 
 export function resetParallelMcpCircuit() {
-  for (const c of [mcpCircuit, paidCircuit]) {
-    c.quotaOpen = false;
-    c.quotaReason = null;
-    c.cooldownUntil = 0;
-    c.consecutive429 = 0;
-    c.consecutive5xx = 0;
-  }
+  paidCircuit.quotaOpen = false;
+  paidCircuit.quotaReason = null;
+  paidCircuit.cooldownUntil = 0;
   paidCircuit.consecutive402 = 0;
+  paidCircuit.consecutive429 = 0;
+  paidCircuit.consecutive5xx = 0;
   parallelPaidActive = 0;
   parallelPaidMaxObservedInFlight = 0;
   parallelPaidWaiters.length = 0;
@@ -535,18 +403,6 @@ export function getParallelPaidCircuitState() {
     paidSearchCalls: parallelPaidSearchCalls,
     maxPaidSearches,
     taskBudgetOpen: parallelPaidSearchCalls >= maxPaidSearches,
-  };
-}
-
-export function getParallelMcpCircuitState() {
-  return {
-    quotaOpen: mcpCircuit.quotaOpen,
-    quotaReason: mcpCircuit.quotaReason,
-    cooldownUntil: mcpCircuit.cooldownUntil,
-    inCooldown: Date.now() < mcpCircuit.cooldownUntil,
-    consecutive429: mcpCircuit.consecutive429,
-    consecutive5xx: mcpCircuit.consecutive5xx,
-    paid: getParallelPaidCircuitState(),
   };
 }
 
@@ -754,241 +610,41 @@ function extractPrioritizedIdentifiers(url, title = '', excerpt = '') {
   };
 }
 
-async function callParallelMcpTool(toolName, toolArgs, {
-  signal,
-  request = fetch,
-  timeoutMs = 10000,
-  maxBytes = 512 * 1024,
-  defaultCooldownMs = 35000,
-} = {}) {
-  if (mcpCircuit.quotaOpen) {
-    return { ok: false, status: 'parallel_quota_open', reason: mcpCircuit.quotaReason, payload: null };
-  }
-  const now = Date.now();
-  if (now < mcpCircuit.cooldownUntil) {
-    return { ok: false, status: 'parallel_cooldown', retry_after_ms: mcpCircuit.cooldownUntil - now, payload: null };
-  }
-
-  const target = new URL(PARALLEL_MCP_ENDPOINT);
-  if (target.origin !== 'https://mcp.parallel.ai' || target.username || target.password) {
-    throw new Error('Unexpected Parallel MCP origin');
-  }
-
-  const requestId = 1;
-  let response;
-  let callSignal = signal;
-  try {
-    response = await withOutboundHttpPermit(() => {
-      callSignal = AbortSignal.any([
-        ...(signal ? [signal] : []),
-        AbortSignal.timeout(Math.max(500, Math.min(30000, timeoutMs))),
-      ]);
-      return request(target.href, {
-        method: 'POST',
-        redirect: 'error',
-        signal: callSignal,
-        headers: {
-          'content-type': 'application/json',
-          accept: 'application/json, text/event-stream',
-          'user-agent': USER_AGENT,
-        },
-        body: JSON.stringify({
-          jsonrpc: '2.0',
-          id: requestId,
-          method: 'tools/call',
-          params: {
-            name: toolName,
-            arguments: toolArgs,
-          },
-        }),
-      });
-    }, { maxConcurrent: 8, signal });
-  } catch {
-    return {
-      ok: false,
-      status: signal?.aborted || callSignal?.aborted ? 'parallel_timeout' : 'parallel_network_error',
-      payload: null,
-    };
-  }
-
-  if (!response.ok) {
-    let errText = '';
-    try {
-      const errBytes = await readPublicBytes(response, 16 * 1024);
-      errText = errBytes ? errBytes.toString('utf8') : '';
-    } catch {
-      await response.body?.cancel?.().catch(() => {});
-    }
-    if (isQuotaExhaustedSignal(response.status, errText)) {
-      mcpCircuit.quotaOpen = true;
-      mcpCircuit.quotaReason = `http_${response.status}`;
-      return { ok: false, status: 'parallel_quota_open', http_status: response.status, payload: null };
-    }
-    if (response.status === 429) {
-      mcpCircuit.consecutive429 += 1;
-      const baseCooldownMs = parseRetryAfterMs(response.headers, defaultCooldownMs);
-      const cooldownMs = Math.min(120000, baseCooldownMs * Math.min(3, mcpCircuit.consecutive429));
-      mcpCircuit.cooldownUntil = Math.max(mcpCircuit.cooldownUntil, Date.now() + cooldownMs);
-      return { ok: false, status: 'parallel_http_429', retry_after_ms: cooldownMs, payload: null };
-    }
-    if (response.status >= 500) {
-      mcpCircuit.consecutive5xx += 1;
-      const cooldownMs = mcpCircuit.consecutive5xx >= 2 ? 15000 : 5000;
-      mcpCircuit.cooldownUntil = Math.max(mcpCircuit.cooldownUntil, Date.now() + cooldownMs);
-    }
-    return { ok: false, status: `parallel_http_${response.status}`, payload: null };
-  }
-
-  const bytes = await readPublicBytes(response, maxBytes);
-  if (!bytes) {
-    return { ok: false, status: 'parallel_response_too_large', payload: null };
-  }
-
-  const rawText = bytes.toString('utf8');
-  const frames = parseParallelMcpMessages(rawText);
-  const envelope = frames.find(row => row?.id === requestId) ?? frames[0] ?? null;
-  if (!envelope) {
-    return { ok: false, status: 'parallel_invalid_envelope', payload: null };
-  }
-
-  if (envelope.error || envelope.result?.isError) {
-    const errDetail = JSON.stringify(envelope.error ?? envelope.result ?? '');
-    if (isQuotaExhaustedSignal(200, errDetail)) {
-      mcpCircuit.quotaOpen = true;
-      mcpCircuit.quotaReason = 'rpc_quota_error';
-      return { ok: false, status: 'parallel_quota_open', payload: null };
-    }
-    return { ok: false, status: 'parallel_rpc_error', payload: null };
-  }
-
-  mcpCircuit.consecutive429 = 0;
-  mcpCircuit.consecutive5xx = 0;
-
-  const contentBlocks = Array.isArray(envelope.result?.content) ? envelope.result.content : [];
-  const textBlocks = contentBlocks
-    .filter(b => b && (!b.type || b.type === 'text') && typeof b.text === 'string' && b.text.trim())
-    .map(b => b.text);
-
-  let structured = envelope.result?.structuredContent ?? null;
-  if (!structured && textBlocks.length > 0) {
-    try {
-      structured = JSON.parse(textBlocks[0]);
-    } catch {
-      structured = null;
-    }
-  }
-
-  return {
-    ok: true,
-    status: 'completed',
-    payload: structured,
-    textBlocks,
-  };
-}
-
 export async function discoverParallelWeb(query, {
   objective,
   searchQueries,
   domains = [],
+  includeDomains = [],
+  from,
   mode = 'auto',
   searchMode = 'basic',
   maxResults = 10,
   apiKey = undefined,
-  allowPaid = true,
-  fallbackToMcp = true,
   signal,
   request = fetch,
-  timeoutMs = 10000,
+  timeoutMs = 9000,
   maxBytes = 512 * 1024,
-  defaultCooldownMs = 35000,
 } = {}) {
   if (typeof query !== 'string' || !query.trim() || query.length > 1200) {
     throw new Error('Provide a Parallel web search query of 1 to 1200 characters');
   }
-  const cleanQuery = query.trim();
-  const effectiveDomains = Array.isArray(domains) && domains.length > 0
-    ? domains
-    : academicDomainsForMode(mode);
+  const { cleanQuery, includeDomains: strictIncludeDomains } = extractQueryDomainDirectives(query, includeDomains);
+  const effectiveDomains = strictIncludeDomains.length > 0
+    ? strictIncludeDomains
+    : (Array.isArray(domains) && domains.length > 0 ? domains : academicDomainsForMode(mode));
   const domainHint = effectiveDomains.slice(0, 10).join(', ');
   const resolvedObjective = typeof objective === 'string' && objective.trim()
     ? objective.trim().slice(0, 800)
-    : `Find peer-reviewed academic papers (with DOIs/PMIDs/arXiv IDs), preprints, and authoritative primary standards/registries from scholarly domains (${domainHint}) for: ${cleanQuery}. Exclude blogs, forums, encyclopedias, ResearchGate login walls, Medium, Reddit, Quora, Zhihu, and CSDN.`;
-  const queries = buildParallelSearchQueries(cleanQuery, { searchQueries, domains: effectiveDomains });
+    : `Find peer-reviewed academic papers (with DOIs/PMIDs/arXiv IDs), preprints, and authoritative primary registries from scholarly domains (${domainHint}) for: ${cleanQuery}. Exclude blogs, forums, encyclopedias, ResearchGate login walls, Medium, Reddit, Quora, Zhihu, and CSDN.`;
+  const queries = buildParallelSearchQueries(cleanQuery, {
+    searchQueries,
+    domains: effectiveDomains,
+    strictDomains: strictIncludeDomains.length > 0,
+  });
 
-  const resolvedKey = allowPaid ? resolveParallelApiKey(apiKey) : '';
+  const resolvedKey = resolveParallelApiKey(apiKey);
   const taskBudgetReached = parallelPaidSearchCalls >= resolvedParallelTaskCap();
-  const paidEligible = Boolean(resolvedKey && !paidCircuit.quotaOpen && Date.now() >= paidCircuit.cooldownUntil && !taskBudgetReached);
-  let transportUsed = 'parallel_mcp';
-  let callResult = null;
-
-  if (paidEligible) {
-    const paid = await reservePaidSearch({ tool: 'parallel_paid' });
-    if (!paid.allowed) {
-      if (!fallbackToMcp) {
-        return {
-          ...paidSearchDenial(paid),
-          transport: 'parallel_paid',
-          acquisition_level: 'discovery_only',
-        };
-      }
-    } else {
-    try {
-    const paidTimeoutMs = Math.min(9000, Math.max(1000, timeoutMs));
-    const cappedMaxResults = Math.min(10, Math.max(1, Number(maxResults) || 10));
-    const effectivePaidMode = searchMode === 'fast' ? 'fast' : 'basic';
-    const paidBody = {
-      objective: resolvedObjective,
-      search_queries: queries,
-      mode: effectivePaidMode,
-      max_chars_total: 12000,
-      advanced_settings: { max_results: cappedMaxResults },
-    };
-    parallelPaidSearchCalls += 1;
-    callResult = await callParallelPaidRest(PARALLEL_SEARCH_ENDPOINT, paidBody, {
-      apiKey: resolvedKey,
-      signal,
-      request,
-      timeoutMs: paidTimeoutMs,
-      maxBytes,
-      defaultCooldownMs: 25000,
-    });
-    if (!callResult.ok && callResult.http_status === 422) {
-      callResult = await callParallelPaidRest(
-        PARALLEL_SEARCH_ENDPOINT,
-        {
-          objective: resolvedObjective,
-          search_queries: queries,
-          mode: effectivePaidMode,
-          max_chars_total: 12000,
-          max_results: cappedMaxResults,
-        },
-        {
-          apiKey: resolvedKey,
-          signal,
-          request,
-          timeoutMs: paidTimeoutMs,
-          maxBytes,
-          defaultCooldownMs: 25000,
-        },
-      );
-    }
-    if (callResult.ok) {
-      transportUsed = 'parallel_paid';
-    } else if (!fallbackToMcp) {
-      return {
-        status: callResult.status,
-        transport: 'parallel_paid',
-        acquisition_level: 'discovery_only',
-        results: [],
-        ...(callResult.http_status ? { http_status: callResult.http_status } : {}),
-        ...(callResult.retry_after_ms ? { retry_after_ms: callResult.retry_after_ms } : {}),
-      };
-    }
-    } finally {
-      await settlePaidSearch(paid.reservation, { amount: null, state: 'charge_unknown_no_service_receipt' });
-    }
-    }
-  } else if (!fallbackToMcp) {
+  if (!resolvedKey || paidCircuit.quotaOpen || Date.now() < paidCircuit.cooldownUntil || taskBudgetReached) {
     const status = !resolvedKey
       ? 'parallel_paid_missing_key'
       : (taskBudgetReached ? 'parallel_paid_task_budget_reached' : (paidCircuit.quotaOpen ? 'parallel_paid_quota_open' : 'parallel_paid_cooldown'));
@@ -1001,21 +657,61 @@ export async function discoverParallelWeb(query, {
     };
   }
 
-  if (!callResult || !callResult.ok) {
-    transportUsed = 'parallel_mcp';
-    callResult = await callParallelMcpTool(
-      'web_search',
-      { objective: resolvedObjective, search_queries: queries },
-      { signal, request, timeoutMs, maxBytes, defaultCooldownMs },
+  const paidTimeoutMs = Math.min(9000, Math.max(1000, timeoutMs));
+  const cappedMaxResults = Math.min(10, Math.max(1, Number(maxResults) || 10));
+  const effectivePaidMode = searchMode === 'fast' ? 'fast' : 'basic';
+  const sourcePolicy = {
+    ...(strictIncludeDomains.length > 0
+      ? { include_domains: strictIncludeDomains }
+      : { exclude_domains: NOISE_UGC_DOMAINS.slice(0, 16) }),
+    ...(typeof from === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(from) ? { after_date: from } : {}),
+  };
+  const paidBody = {
+    objective: resolvedObjective,
+    search_queries: queries,
+    mode: effectivePaidMode,
+    max_chars_total: 12000,
+    advanced_settings: {
+      max_results: cappedMaxResults,
+      source_policy: sourcePolicy,
+    },
+  };
+  parallelPaidSearchCalls += 1;
+  let callResult = await callParallelPaidRest(PARALLEL_SEARCH_ENDPOINT, paidBody, {
+    apiKey: resolvedKey,
+    signal,
+    request,
+    timeoutMs: paidTimeoutMs,
+    maxBytes,
+    defaultCooldownMs: 25000,
+  });
+  if (!callResult.ok && callResult.http_status === 422) {
+    callResult = await callParallelPaidRest(
+      PARALLEL_SEARCH_ENDPOINT,
+      {
+        objective: resolvedObjective,
+        search_queries: queries,
+        mode: effectivePaidMode,
+        max_chars_total: 12000,
+        max_results: cappedMaxResults,
+      },
+      {
+        apiKey: resolvedKey,
+        signal,
+        request,
+        timeoutMs: paidTimeoutMs,
+        maxBytes,
+        defaultCooldownMs: 25000,
+      },
     );
   }
-
   if (!callResult.ok) {
     return {
       status: callResult.status,
-      transport: transportUsed,
+      transport: 'parallel_paid',
       acquisition_level: 'discovery_only',
       results: [],
+      ...(callResult.http_status ? { http_status: callResult.http_status } : {}),
       ...(callResult.retry_after_ms ? { retry_after_ms: callResult.retry_after_ms } : {}),
     };
   }
@@ -1049,7 +745,7 @@ export async function discoverParallelWeb(query, {
     results.push({
       citable: false,
       acquisition_level: 'discovery_only',
-      transport: transportUsed,
+      transport: 'parallel_paid',
       title: titleStr,
       url: u.href,
       publish_date: publishDate,
@@ -1063,7 +759,7 @@ export async function discoverParallelWeb(query, {
 
   return scrubParallelPayload({
     status: results.length ? 'completed' : 'empty',
-    transport: transportUsed,
+    transport: 'parallel_paid',
     acquisition_level: 'discovery_only',
     search_id: typeof callResult.payload?.search_id === 'string' ? callResult.payload.search_id.slice(0, 120) : null,
     results,

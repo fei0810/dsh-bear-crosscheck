@@ -128,7 +128,7 @@ export async function runDoctorCheck({ config, resolveCredential, stateRoot, ver
     dirChecks.push({ configured: Boolean(d), readable });
   }
   const creds = {};
-  for (const [k, ref] of [['bohrium', 'BEAR_BOHRIUM_ACCESS_KEY'], ['openalex', 'BEAR_OPENALEX_API_KEYS'], ['ncbi', 'BEAR_NCBI_API_KEY'], ['s2', 'BEAR_S2_API_KEYS'], ['exa', 'BEAR_EXA_API_KEYS'], ['parallel', 'BEAR_PARALLEL_API_KEYS']]) {
+  for (const [k, ref] of [['bohrium', 'BEAR_BOHRIUM_ACCESS_KEY'], ['openalex', 'BEAR_OPENALEX_API_KEYS'], ['ncbi', 'BEAR_NCBI_API_KEY'], ['s2', 'BEAR_S2_API_KEYS'], ['exa', 'BEAR_EXA_API_KEYS'], ['parallel', 'BEAR_PARALLEL_API_KEYS'], ['firecrawl', 'BEAR_FIRECRAWL_API_KEY']]) {
     const val = resolveCredential ? await resolveCredential(ref) : undefined;
     creds[k] = Boolean(val);
   }

@@ -23,17 +23,9 @@ const num = (description, extra = {}) => ({ type: 'number', ...desc(description)
 const nullable = spec => ({ oneOf: [spec, { type: 'null' }] });
 const oneOfEnum = (values, description) => ({ type: 'string', enum: [...values], ...desc(description) });
 
-const WORKFLOW_PLAN_SCHEMA = obj({}, {
-  additionalProperties: true,
-  description: '宿主模型无关的风险感知工作流影子计划',
-});
 const WORKFLOW_GATES_SCHEMA = obj({}, {
   additionalProperties: true,
-  description: '确定性质量门禁结果。影子模式只报告，不改变工具执行',
-});
-const WORKFLOW_EXPERIMENT_SCHEMA = obj({}, {
-  additionalProperties: true,
-  description: '受控一次性定向补读实验的执行元数据',
+  description: '确定性质量门禁结果',
 });
 
 export const SEARCH_MODES = Object.freeze([
@@ -110,6 +102,7 @@ export const bear_search = {
     preprint_server: oneOfEnum(['bioRxiv', 'medRxiv'], '仅查该预印本平台收录的记录'),
     exact_title: bool('已知完整题名时启用，query 只填题名；探索性问题请省略'),
     enrich_oa: bool('是否为命中补取开放获取全文链接'),
+    include_domains: arr(str('域名或路径前缀（如 pubmed.ncbi.nlm.nih.gov、arxiv.org、nature.com）'), '可选。已配置 Exa 或 Parallel 检索密钥时，精确限定检索学术站点列表。'),
     published_from: str('发表时间下界，YYYY-MM-DD'),
     published_to: str('发表时间上界，YYYY-MM-DD'),
   }, { required: ['query'], description: 'bear_search 参数' }),
@@ -133,9 +126,7 @@ export const bear_search = {
       diagnostics: arr(SOURCE_RESULT_SCHEMA, '逐源诊断'),
       retrieval_assessment: RETRIEVAL_ASSESSMENT_SCHEMA,
       degradations: arr(DEGRADATION_SCHEMA, '降级明细'),
-      workflow_plan: WORKFLOW_PLAN_SCHEMA,
       workflow_gates: WORKFLOW_GATES_SCHEMA,
-      workflow_experiment: WORKFLOW_EXPERIMENT_SCHEMA,
       session_context: obj({}, { additionalProperties: true, description: '会话已积累文献与本轮进阶检索配额状态' }),
     }, {
       required: ['ok', 'status', 'transport_status', 'query', 'total_hits', 'citable_hits', 'results', 'providers_queried', 'evidence_set', 'diagnostics', 'retrieval_assessment', 'degradations'],
@@ -146,7 +137,7 @@ export const bear_search = {
 export const bear_read = {
   name: 'bear_read',
   description:
-    'Read bounded passages from an open-access paper (PubMed Central, Europe PMC, arXiv, or open DOI/PDF) or a configured local PDF / Zotero library file and return locatable evidence cards. '
+    'Read bounded passages from an open-access paper (PubMed Central, Europe PMC, arXiv, or open DOI/PDF), a configured local PDF / Zotero library file, or (when BEAR_FIRECRAWL_API_KEY is configured) clean full-text Markdown scraped via Firecrawl, and return locatable evidence cards. '
     + 'Pass doc_id, path, doi, or url together with query to locate key findings, and add qualifier_query to surface competing subgroups, controls, or conditions before citing or revising a draft.',
   parameters: obj({
     doc_id: str('可选本地文献 ID（由 bear_search local_hits 返回，与 path/doi/url 互斥）'),
@@ -160,7 +151,6 @@ export const bear_read = {
     offset: int('canonical full_text 的 UTF-16 起始偏移'),
     max_chars: int('返回正文上限，默认 6000，最大 12000', { default: 6000 }),
     context_chars: int('摘录两侧上下文上限，默认 200，最大 600', { default: 200 }),
-    experimental_targeted_reread: bool('受控实验参数。设为 true 时对高风险同一来源读取自动执行至多一次定向补读，默认 false。'),
   }, { description: 'bear_read 参数' }),
   output: {
     schema: obj({
@@ -177,9 +167,7 @@ export const bear_read = {
       wording_check: obj({}, { additionalProperties: true }),
       design_coverage: obj({}, { additionalProperties: true, description: '当前返回摘录的样本量/分组覆盖诊断与定向补读提示' }),
       evidence_cards: arr(obj({}, { additionalProperties: true })),
-      workflow_plan: WORKFLOW_PLAN_SCHEMA,
       workflow_gates: WORKFLOW_GATES_SCHEMA,
-      workflow_experiment: WORKFLOW_EXPERIMENT_SCHEMA,
     }, { required: ['ok', 'status', 'source', 'passages', 'anchors', 'candidates', 'next', 'cache', 'degradations', 'evidence_cards'] }),
   },
 };

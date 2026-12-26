@@ -10,7 +10,6 @@ import { selectReadSource } from '../plugin/read-selector.mjs';
 import { runRead } from '../plugin/read.mjs';
 import { createCrossCheckRuntime } from '../plugin/core-runtime.mjs';
 import { createReviewLedger } from '../plugin/draft-review.mjs';
-import { createPaidRuntime } from '../src/search/paid-budget.mjs';
 
 test('[锚点] extractStudySignals 正确识别 meta_analysis / replication 与不熟悉亚组提示', () => {
   const gronau = extractStudySignals({
@@ -476,20 +475,7 @@ test('[3.7.0 护栏] sentences 防 %/倍率混淆降级、拒绝新增裸 URL、
   assert.equal(urlRev.ok, false);
   assert.match(urlRev.error, /bare URLs/i);
 
-  // 3. paid-budget readStatus() must NOT create a 0-CNY ledger file
-  const tmpBudget = await mkdtemp(join(tmpdir(), 'bear-budget-ro-'));
-  try {
-    const ledgerPath = join(tmpBudget, 'ledger.json');
-    const rt0 = createPaidRuntime({ ledgerPath, budgetCny: 0 });
-    const ro = await rt0.readStatus();
-    assert.equal(ro.configured, false);
-    assert.equal(ro.limit_fen, 0);
-    await assert.rejects(access(ledgerPath), { code: 'ENOENT' });
-  } finally {
-    await rm(tmpBudget, { recursive: true, force: true });
-  }
-
-  // 4. summarizeSearch final payload with long Chinese title_candidates stays <= 7400 bytes
+  // 3. summarizeSearch final payload with long Chinese title_candidates stays <= 7400 bytes
   const bigSummary = summarizeSearch({
     status: 'completed',
     scope: 'external',

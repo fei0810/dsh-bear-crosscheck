@@ -2,18 +2,20 @@ import { projectPmcSections } from './pmc-sections.mjs';
 import { findWordingEvidence } from './passage-link.mjs';
 import { arxivId, doiFromUrl, pmcIdFromUrl } from './paper-identifiers.mjs';
 /**
- * @fileoverview Explicit external OA reader for bear_read.
+ * @fileoverview Explicit external reader for bear_read.
  *
- * DOI lookups use the public OpenAlex record. Full text is obtained only from a
- * listed open PDF for the DOI, or from verified open PMC full text
- * for a known PMCID. Arbitrary publisher URLs are not fetched and paywalls are
- * never probed, redirected around, or retried with credentials.
+ * Primary zero-cost paths: PMC / Europe PMC JATS XML & HTML, arXiv PDFs, and
+ * OpenAlex-listed open PDF copies. When the user optionally configures
+ * BEAR_FIRECRAWL_API_KEY, falls back to Firecrawl (/v2/scrape, markdown +
+ * onlyMainContent) on public HTTPS article URLs while rejecting paywall/login stubs.
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { validateParseArtifact } from '../src/core/corpus-schema.mjs';
 import { normalizeDoi, selectCorpusPassages } from '../src/search/corpus-query.mjs';
+import { extractEmbeddedIdentifiers } from '../src/search/parallel-mcp.mjs';
+import { isSafeHttpsArticleUrl, scrapeViaFirecrawl } from './firecrawl-reader.mjs';
 
 const OPENALEX = 'https://api.openalex.org/works/https://doi.org/';
 const EUROPE_PMC_METADATA = 'https://www.ebi.ac.uk/europepmc/webservices/rest/search';
@@ -22,6 +24,7 @@ const MAX_PDF_BYTES = 32 * 1024 * 1024;
 const MAX_PARSE_CHARS = 400_000;
 const SESSION_META_TTL_MS = 15 * 60_000;
 const DISK_CACHE_VERSION = 1;
+
 const digest = value => createHash('sha256').update(value).digest('hex');
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const bounded = (value, limit) => typeof value === 'string' ? value.slice(0, limit) : null;
@@ -93,7 +96,6 @@ function failure(status, code, message, degradations = []) {
   };
 }
 
-/** 全文不可用时：有摘要就作为 abstract_only 交付并保留失败原因；都没有才 unavailable。 */
 function abstractFallback(source, code, message, args) {
   const hasAbstract = typeof source?.abstract === 'string' && source.abstract.trim().length > 0;
   const result = {
@@ -198,12 +200,13 @@ function sourceFromMetadata(metadata, doi) {
   const best = metadata?.best_oa_location && isObject(metadata.best_oa_location) ? metadata.best_oa_location : null;
   const candidates = [best, ...locations].filter(Boolean);
   const pdfUrls = [...new Set(candidates.filter(row => row?.is_oa === true && typeof row.pdf_url === 'string').map(row => row.pdf_url))].slice(0, 3);
-  const landing = candidates.find(row => row?.is_oa === true && typeof row?.landing_page_url === 'string');
+  const landing = candidates.find(row => row?.is_oa === true && typeof row?.landing_page_url === 'string')
+    ?? candidates.find(row => typeof row?.landing_page_url === 'string');
   return {
     source_id: `ext_${digest(`${doi ?? ''}\n${metadata?.id ?? ''}`).slice(0, 32)}`,
     title: bounded(metadata?.title, 1_000),
     authors: Array.isArray(metadata?.authorships) ? metadata.authorships.slice(0, 50).map(row => row?.author?.display_name).filter(Boolean) : [],
-    year: Number.isSafeInteger(metadata?.publication_year) ? metadata.publication_year : null,
+    year: Number.isSafeInteger(metadata?.publication_year) ? metadata?.publication_year : null,
     doi: normalizeDoi(doi ?? metadata?.doi),
     url: `https://doi.org/${normalizeDoi(doi ?? metadata?.doi) ?? ''}`,
     abstract: abstractFromIndex(metadata),
@@ -311,7 +314,7 @@ function textResult({ source, text, artifact, args, cacheHit }) {
   const unpaginatedPageDeg = {
     capability: 'read.external',
     reason_code: 'OA_PAGE_UNVERIFIED_NON_PAGINATED',
-    impact: 'This OA full text (HTML/JATS XML) has no physical pagination; matched passages were searched across full text without page verification',
+    impact: 'This OA full text (HTML/JATS XML/Markdown) has no physical pagination; matched passages were searched across full text without page verification',
     retryable: false,
   };
 
@@ -354,10 +357,8 @@ function textResult({ source, text, artifact, args, cacheHit }) {
       cache, artifact, evidence_cards: [], degradations: [],
     };
   }
-  // XML/HTML 全文没有物理分页：仅传 pages（无 query/quote）仍返回 page_unavailable；
-  // 带 quote 时在全文检索该引文并返回 status:'partial', page_verified:false。
   if (hasPagesArg && !args.quote) {
-    return { ...failure('page_unavailable', 'OA_PAGE_UNAVAILABLE', 'This OA full text (JATS XML/HTML) has no physical pagination; read it with query, quote, or offset instead of page numbers'), source: { ...source, read_scope: 'full_text' }, cache };
+    return { ...failure('page_unavailable', 'OA_PAGE_UNAVAILABLE', 'This OA full text (JATS XML/HTML/Markdown) has no physical pagination; read it with query, quote, or offset instead of page numbers'), source: { ...source, read_scope: 'full_text' }, cache };
   }
   const selected = selectText(text, args);
   if (selected.quote_not_found) return { ...failure('quote_not_found', 'OA_QUOTE_NOT_FOUND', 'The requested quote was not found in the OA full text'), source };
@@ -396,7 +397,6 @@ function textResult({ source, text, artifact, args, cacheHit }) {
   };
 }
 
-// Try only copies explicitly listed as open for this DOI. Record the copy actually read.
 async function acquireListedCopy(candidates, { acquire, directory, request, signal }) {
   let lastError;
   for (let pdfUrl of candidates) {
@@ -426,7 +426,6 @@ async function acquireListedCopy(candidates, { acquire, directory, request, sign
 
 async function readPmcBody(source, { fetchXml, signal, request }) {
   const documentUrl = `https://pmc.ncbi.nlm.nih.gov/articles/${source.pmcid}/`;
-  // Prefer structured JATS XML first (NCBI efetch 3.5s -> Europe PMC 3.5s) for clean tables & <sec id> anchors.
   try {
     const xml = await fetchXml(source, { signal, request, contactEmail: openAlexEmail() });
     if (xml?.text) {
@@ -452,7 +451,15 @@ async function readPmcBody(source, { fetchXml, signal, request }) {
   return null;
 }
 
-export function createOpenAccessReader({ stateRoot, acquirePdf, fetchOpenArticle, parsePdfBytes, request = fetch } = {}) {
+export function createOpenAccessReader({
+  stateRoot,
+  acquirePdf,
+  fetchOpenArticle,
+  parsePdfBytes,
+  resolveFirecrawlKey = null,
+  firecrawlBaseUrl = process.env.BEAR_FIRECRAWL_BASE_URL || 'https://api.firecrawl.dev',
+  request = fetch,
+} = {}) {
   const cache = new Map();
   const byKeyDir = stateRoot ? join(stateRoot, 'open-access', 'by-key') : null;
   const artifactsDir = stateRoot ? join(stateRoot, 'open-access', 'artifacts') : null;
@@ -507,24 +514,48 @@ export function createOpenAccessReader({ stateRoot, acquirePdf, fetchOpenArticle
     if (fetchOpenArticle) return { fetchOpenArticle };
     return import('../src/search/public-literature.mjs');
   }
+  async function currentFirecrawlKey() {
+    if (typeof resolveFirecrawlKey !== 'function') return '';
+    return String((await resolveFirecrawlKey()) || '').trim();
+  }
+
   async function readOpenAccess(args = {}) {
     const timeoutSignal = AbortSignal.timeout(45_000);
     const signal = args.signal ? AbortSignal.any([args.signal, timeoutSignal]) : timeoutSignal;
-    const doi = normalizeDoi(args.doi ?? doiFromUrl(args.url));
+    const firecrawlKey = await currentFirecrawlKey();
+    const embeddedFromUrl = typeof args.url === 'string' && args.url.trim() ? extractEmbeddedIdentifiers(args.url) : {};
+    const doi = normalizeDoi(args.doi ?? doiFromUrl(args.url) ?? (firecrawlKey ? embeddedFromUrl.doi : null));
     const pmcid = String(args.pmcid ?? '').toUpperCase() || pmcIdFromUrl(args.url);
     const arxiv = arxivId(args.url, doi);
-    if (!doi && !pmcid && !arxiv) return failure('unavailable', 'OA_SOURCE_NOT_IDENTIFIED', 'Only a DOI, arXiv paper or Europe PMC/PMC OA URL can be read; arbitrary publisher URLs are not fetched');
+    const directFirecrawlUrl = (!doi && !pmcid && !arxiv && firecrawlKey && isSafeHttpsArticleUrl(args.url))
+      ? new URL(args.url.trim()).href
+      : null;
 
-    const key = arxiv ? `arxiv:${arxiv}` : doi ?? pmcid;
-    // Fast path: within the same session (15-min TTL) reuse verified OA cache without re-querying metadata.
-    const memHit = cache.get(key);
-    if (memHit && Date.now() - memHit.metaVerifiedAt < SESSION_META_TTL_MS && (!args.check_doi || memHit.source?.doi === args.check_doi)) {
-      cache.delete(key);
-      cache.set(key, memHit);
-      return textResult({ source: memHit.source, text: memHit.text, artifact: memHit.artifact, args, cacheHit: true });
+    if (!doi && !pmcid && !arxiv && !directFirecrawlUrl) {
+      return failure('unavailable', 'OA_SOURCE_NOT_IDENTIFIED', 'Only a DOI, arXiv paper or Europe PMC/PMC OA URL can be read unless BEAR_FIRECRAWL_API_KEY is configured for a public HTTPS article URL');
     }
 
-    let source = { source_id: `ext_${digest(`${doi ?? ''}\n${pmcid ?? ''}`).slice(0, 32)}`, title: null, authors: [], year: null, doi, url: doi ? `https://doi.org/${doi}` : args.url, abstract: null, pmid: null, pmcid };
+    const key = arxiv ? `arxiv:${arxiv}` : (doi ?? pmcid ?? `url:${directFirecrawlUrl}`);
+    const memHit = cache.get(key);
+    if (memHit && Date.now() - memHit.metaVerifiedAt < SESSION_META_TTL_MS && (!args.check_doi || memHit.source?.doi === args.check_doi)) {
+      if (!(memHit.artifact?.parser?.name === 'firecrawl-markdown' && !firecrawlKey)) {
+        cache.delete(key);
+        cache.set(key, memHit);
+        return textResult({ source: memHit.source, text: memHit.text, artifact: memHit.artifact, args, cacheHit: true });
+      }
+    }
+
+    let source = {
+      source_id: `ext_${digest(`${doi ?? ''}\n${pmcid ?? ''}\n${directFirecrawlUrl ?? ''}`).slice(0, 32)}`,
+      title: null,
+      authors: [],
+      year: null,
+      doi,
+      url: doi ? `https://doi.org/${doi}` : (directFirecrawlUrl ?? args.url),
+      abstract: null,
+      pmid: embeddedFromUrl.pmid ?? null,
+      pmcid: pmcid || null,
+    };
     const reqTag = requestFlightTag(request);
     if (arxiv) {
       const url = `https://arxiv.org/abs/${arxiv}`;
@@ -556,7 +587,9 @@ export function createOpenAccessReader({ stateRoot, acquirePdf, fetchOpenArticle
         source = sourceFromMetadata(metadata, doi);
       } catch (error) {
         if (signal?.aborted) throw error;
-        if (!pmcid) return { ...failure('unavailable', 'OA_METADATA_UNAVAILABLE', 'OA metadata could not be verified; no publisher or paywall URL was tried'), source };
+        if (!pmcid && !firecrawlKey) {
+          return { ...failure('unavailable', 'OA_METADATA_UNAVAILABLE', 'OA metadata could not be verified; no publisher or paywall URL was tried'), source };
+        }
       }
     }
     if (!doi && pmcid) {
@@ -577,22 +610,27 @@ export function createOpenAccessReader({ stateRoot, acquirePdf, fetchOpenArticle
       }
     }
 
-    // Rights-tightening compliance check: never serve cached full text if open_access became false.
-    if (source.open_access === false) {
+    if (source.open_access === false && !firecrawlKey) {
       cache.delete(key);
       return abstractFallback(source, 'OA_NOT_OPEN_ACCESS', 'No verified OA full text is available; only the supplied abstract may be used', args);
     }
 
-    if (memHit) {
-      const mergedSource = { ...memHit.source, ...source, document_url: memHit.source.document_url, read_scope: memHit.source.read_scope, extraction: memHit.source.extraction, source_sha256: memHit.source.source_sha256, artifact_sha256: memHit.source.artifact_sha256 };
+    const allowCachedEntry = entry => {
+      const isFc = entry?.artifact?.parser?.name === 'firecrawl-markdown';
+      if (isFc && !firecrawlKey) return false;
+      if (source.open_access === false && !isFc) return false;
+      return true;
+    };
+
+    if (memHit && allowCachedEntry(memHit)) {
+      const mergedSource = { ...memHit.source, ...source, open_access: memHit.source.open_access, document_url: memHit.source.document_url, read_scope: memHit.source.read_scope, extraction: memHit.source.extraction, source_sha256: memHit.source.source_sha256, artifact_sha256: memHit.source.artifact_sha256 };
       rememberMemory(key, { source: mergedSource, text: memHit.text, artifact: memHit.artifact });
       return textResult({ source: mergedSource, text: memHit.text, artifact: memHit.artifact, args, cacheHit: true });
     }
 
-    // Cross-session sharded disk cache (after lightweight metadata compliance check above).
     const diskHit = await loadShardedCache(key);
-    if (diskHit) {
-      const mergedSource = { ...diskHit.source, ...source, document_url: diskHit.source.document_url, read_scope: diskHit.source.read_scope, extraction: diskHit.source.extraction, source_sha256: diskHit.source.source_sha256, artifact_sha256: diskHit.source.artifact_sha256 };
+    if (diskHit && allowCachedEntry(diskHit)) {
+      const mergedSource = { ...diskHit.source, ...source, open_access: diskHit.source.open_access, document_url: diskHit.source.document_url, read_scope: diskHit.source.read_scope, extraction: diskHit.source.extraction, source_sha256: diskHit.source.source_sha256, artifact_sha256: diskHit.source.artifact_sha256 };
       rememberMemory(key, { source: mergedSource, text: diskHit.text, artifact: diskHit.artifact });
       return textResult({ source: mergedSource, text: diskHit.text, artifact: diskHit.artifact, args, cacheHit: true });
     }
@@ -622,40 +660,87 @@ export function createOpenAccessReader({ stateRoot, acquirePdf, fetchOpenArticle
         }
       } catch (error) { if (signal?.aborted) throw error; }
     }
-    if ((!source.pdf_url && !source.pmcid && !pmcid) || source.open_access === false) {
-      return abstractFallback(source, source.open_access === false ? 'OA_NOT_OPEN_ACCESS' : 'OA_FULLTEXT_UNAVAILABLE', 'No verified OA full text is available; only the supplied abstract may be used', args);
-    }
-    try {
-      const { acquirePdf: acquire, parsePdfBytes: parse } = await pdfModule();
-      const directory = join(stateRoot, 'open-access');
-      const candidates = source.pdf_urls?.length ? source.pdf_urls : [source.pdf_url ?? `https://europepmc.org/articles/${source.pmcid ?? pmcid}?pdf=render`];
-      const { acquired, pdfUrl, pdfArxiv } = await acquireListedCopy(candidates, { acquire, directory, request, signal });
-      const rawArtifact = (acquired._parsed && !acquired._parsed.truncated)
-        ? acquired._parsed
-        : await parse(await readFile(acquired.path), { signal, maxPages: 200, maxChars: MAX_PARSE_CHARS });
-      const normalizedPages = Array.isArray(rawArtifact.pages)
-        ? rawArtifact.pages.map(p => ({ ...p, printed_page: p.printed_page !== undefined ? p.printed_page : null }))
-        : rawArtifact.pages;
-      const fullArtifact = { ...rawArtifact, pages: normalizedPages, schema_version: 1, doc_id: source.source_id, source_id: source.source_id, source_sha256: acquired.sha256 };
-      const artifactSha = digest(JSON.stringify(fullArtifact));
-      let documentUrl = pdfUrl;
-      if (pdfArxiv && !/v\d+$/i.test(pdfUrl)) {
-        const stamp = [...fullArtifact.full_text.matchAll(/arXiv:\s*([^\s]+?v\d+)\b/gi)].map(m => m[1]).find(id => id.replace(/v\d+$/i, '') === pdfArxiv);
-        documentUrl = stamp ? 'https://arxiv.org/pdf/' + stamp : null;
+
+    let pdfFailCode = source.open_access === false ? 'OA_NOT_OPEN_ACCESS' : 'OA_FULLTEXT_UNAVAILABLE';
+    if ((source.pdf_url || source.pdf_urls?.length || source.pmcid || pmcid) && source.open_access !== false) {
+      try {
+        const { acquirePdf: acquire, parsePdfBytes: parse } = await pdfModule();
+        const directory = join(stateRoot, 'open-access');
+        const candidates = source.pdf_urls?.length ? source.pdf_urls : [source.pdf_url ?? `https://europepmc.org/articles/${source.pmcid ?? pmcid}?pdf=render`];
+        const { acquired, pdfUrl, pdfArxiv } = await acquireListedCopy(candidates, { acquire, directory, request, signal });
+        const rawArtifact = (acquired._parsed && !acquired._parsed.truncated)
+          ? acquired._parsed
+          : await parse(await readFile(acquired.path), { signal, maxPages: 200, maxChars: MAX_PARSE_CHARS });
+        const normalizedPages = Array.isArray(rawArtifact.pages)
+          ? rawArtifact.pages.map(p => ({ ...p, printed_page: p.printed_page !== undefined ? p.printed_page : null }))
+          : rawArtifact.pages;
+        const fullArtifact = { ...rawArtifact, pages: normalizedPages, schema_version: 1, doc_id: source.source_id, source_id: source.source_id, source_sha256: acquired.sha256 };
+        const artifactSha = digest(JSON.stringify(fullArtifact));
+        let documentUrl = pdfUrl;
+        if (pdfArxiv && !/v\d+$/i.test(pdfUrl)) {
+          const stamp = [...fullArtifact.full_text.matchAll(/arXiv:\s*([^\s]+?v\d+)\b/gi)].map(m => m[1]).find(id => id.replace(/v\d+$/i, '') === pdfArxiv);
+          documentUrl = stamp ? 'https://arxiv.org/pdf/' + stamp : null;
+        }
+        const sourceValue = { ...source, document_url: documentUrl, read_scope: 'full_text', source_sha256: acquired.sha256, extraction: 'pdf', artifact_sha256: artifactSha };
+        const result = textResult({
+          source: sourceValue,
+          text: fullArtifact.full_text, artifact: fullArtifact, args, cacheHit: false,
+        });
+        rememberMemory(key, { source: sourceValue, text: fullArtifact.full_text, artifact: fullArtifact });
+        await saveShardedCache(key, { source: sourceValue, artifact: fullArtifact });
+        return result;
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        pdfFailCode = /too large|byte limit/i.test(String(error?.message)) ? 'OA_PDF_TOO_LARGE' : 'OA_PDF_UNAVAILABLE';
       }
-      const sourceValue = { ...source, document_url: documentUrl, read_scope: 'full_text', source_sha256: acquired.sha256, extraction: 'pdf', artifact_sha256: artifactSha };
-      const result = textResult({
-        source: sourceValue,
-        text: fullArtifact.full_text, artifact: fullArtifact, args, cacheHit: false,
-      });
-      rememberMemory(key, { source: sourceValue, text: fullArtifact.full_text, artifact: fullArtifact });
-      await saveShardedCache(key, { source: sourceValue, artifact: fullArtifact });
-      return result;
-    } catch (error) {
-      if (signal?.aborted) throw error;
-      const code = /too large|byte limit/i.test(String(error?.message)) ? 'OA_PDF_TOO_LARGE' : 'OA_PDF_UNAVAILABLE';
-      return abstractFallback(source, code, 'The listed open PDF copies could not be read; only the supplied abstract is available', args);
     }
+
+    if (firecrawlKey) {
+      const fcCandidates = [...new Set([
+        directFirecrawlUrl,
+        typeof args.url === 'string' && isSafeHttpsArticleUrl(args.url) ? new URL(args.url.trim()).href : null,
+        typeof source.landing_page_url === 'string' && isSafeHttpsArticleUrl(source.landing_page_url) ? source.landing_page_url : null,
+        doi ? `https://doi.org/${doi}` : null,
+      ].filter(Boolean))];
+      if (fcCandidates.length > 0) {
+        const fc = await scrapeViaFirecrawl(fcCandidates, {
+          firecrawlKey,
+          firecrawlBaseUrl,
+          signal,
+          request,
+          abstractLen: typeof source.abstract === 'string' ? source.abstract.length : 0,
+        });
+        if (fc.ok && fc.text) {
+          const textHash = digest(fc.text);
+          const artifact = {
+            full_text: fc.text,
+            ...(fc.sections.length ? { sections: fc.sections } : {}),
+            text_sha256: textHash,
+            source_sha256: textHash,
+            parser: { name: 'firecrawl-markdown', version: 'v2', options_sha256: null },
+          };
+          const artifactSha = digest(JSON.stringify(artifact));
+          artifact.artifact_sha256 = artifactSha;
+          const sourceValue = {
+            ...source,
+            title: source.title ?? fc.title,
+            open_access: source.open_access === false ? null : source.open_access,
+            read_scope: 'full_text',
+            extraction: 'html',
+            document_url: fc.documentUrl,
+            source_sha256: textHash,
+            artifact_sha256: artifactSha,
+          };
+          const result = textResult({ source: sourceValue, text: fc.text, artifact, args, cacheHit: false });
+          rememberMemory(key, { source: sourceValue, text: fc.text, artifact });
+          await saveShardedCache(key, { source: sourceValue, artifact });
+          return result;
+        }
+        pdfFailCode = fc.code || pdfFailCode;
+      }
+    }
+
+    return abstractFallback(source, pdfFailCode, 'No verified full text could be extracted; only the supplied abstract is available', args);
   }
   return { readOpenAccess, dispose() { cache.clear(); } };
 }

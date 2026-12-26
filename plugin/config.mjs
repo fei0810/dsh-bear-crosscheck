@@ -7,14 +7,12 @@
 import { splitLocalDirList } from './local-paths.mjs';
 
 export const KEYLESS_PROVIDERS = Object.freeze([
-  'openalex', 'crossref', 'ncbi_eutils', 'europe_pmc', 'arxiv', 'openaire',
-  'datacite', 'hal', 'clinicaltrials_v2', 'pubchem_chembl', 'ietf',
-  'worldbank', 'google_patents', 'mediawiki_seed',
+  'openalex', 'crossref', 'ncbi_eutils', 'europe_pmc', 'arxiv', 'clinicaltrials_v2',
 ]);
 
 export const STANDARD_PROVIDERS = Object.freeze(['s2_lookup']);
 
-/** 默认优先路由玻尔 CLI（bohr-cli，推荐），同时保留 Exa 与 Parallel 供用户自由选择。 */
+/** 默认优先路由玻尔 CLI（bohr-cli，推荐），同时保留 Exa 与 Parallel 供高质量学术检索直接配置。 */
 export const PAID_PROVIDERS = Object.freeze(['bohr_paid', 'exa_paid', 'parallel_paid']);
 
 export const SELECTABLE_PROVIDERS = Object.freeze([
@@ -35,6 +33,7 @@ export const DEFAULT_CREDENTIAL_REFS = Object.freeze({
   bohrium: 'BEAR_BOHRIUM_ACCESS_KEY',
   exa: 'BEAR_EXA_API_KEYS',
   parallel: 'BEAR_PARALLEL_API_KEYS',
+  firecrawl: 'BEAR_FIRECRAWL_API_KEY',
   s2: 'BEAR_S2_API_KEYS',
   ncbi: 'BEAR_NCBI_API_KEY',
   openalex: 'BEAR_OPENALEX_API_KEYS',
@@ -51,6 +50,7 @@ export const DEFAULT_CONFIG = Object.freeze({
       bohrium: null,
       exa: null,
       parallel: null,
+      firecrawl: null,
       s2: null,
       ncbi: null,
       openalex: null,
@@ -62,10 +62,6 @@ export const DEFAULT_CONFIG = Object.freeze({
       attachment_roots: Object.freeze([]),
       zotero_bib: null,
       max_files: 200,
-    }),
-    paid: Object.freeze({
-      budget_cny: 0,
-      max_searches_per_run: 40,
     }),
     bohr: Object.freeze({
       mode: 'auto',
@@ -81,12 +77,8 @@ export const DEFAULT_CONFIG = Object.freeze({
     }),
   }),
   storage: Object.freeze({
-    keep_runs: 20,
     state_dir: null,
     workspace_roots: Object.freeze([]),
-  }),
-  workflow: Object.freeze({
-    targeted_reread_experiment: false,
   }),
 });
 
@@ -96,7 +88,7 @@ export function buildConfigSchema(Schema) {
   return Schema.object({
     retrieval: markVolatile(Schema.object({
       tier: Schema.union(TIERS.map(t => Schema.const(t))).default('keyless')
-        .description('keyless 公开学术库（免密钥）；standard 启用免费提速密钥；paid 启用玻尔 CLI（bohr-cli，推荐）或 Exa/Parallel 进阶检索'),
+        .description('keyless 公开学术库（免密钥）；standard 启用免费提速密钥；paid 启用玻尔 CLI（bohr-cli，推荐）或 Exa/Parallel 进阶学术检索'),
       depth: Schema.union(RETRIEVAL_DEPTHS.map(d => Schema.const(d))).default('standard')
         .description('quick 快速核查；standard 常规检索（默认）；deep 深度扩展检索词与补充源'),
       enable: Schema.array(Schema.union(SELECTABLE_PROVIDERS.map(p => Schema.const(p)))).default([])
@@ -105,12 +97,13 @@ export function buildConfigSchema(Schema) {
         .description('在档位基础上剔除的检索源；优先于 enable'),
       credentials: Schema.object({
         bohrium: credRef('玻尔 AccessKey（推荐，用于启用玻尔 CLI 论文检索）'),
-        exa: credRef('Exa'),
-        parallel: credRef('Parallel'),
+        exa: credRef('Exa 学术检索'),
+        parallel: credRef('Parallel 学术检索'),
+        firecrawl: credRef('Firecrawl 全文抓取（可选，用于 PMC/OA PDF 之外的网页全文提取）'),
         ncbi: credRef('PubMed NCBI'),
         s2: credRef('Semantic Scholar'),
         openalex: credRef('OpenAlex'),
-      }).description('检索密钥引用名'),
+      }).description('检索与全文读取密钥引用名'),
       contact_email: Schema.boolean().default(false)
         .description('为真时从宿主凭据读取联系邮箱，用于 Crossref/NCBI 礼貌池'),
       local_library: Schema.object({
@@ -125,12 +118,6 @@ export function buildConfigSchema(Schema) {
         max_files: Schema.natural().min(1).max(2000).default(200)
           .description('本地索引最多收录的 PDF 文件数（1-2000）'),
       }).description('本地 PDF / Zotero 文献库（可选）'),
-      paid: Schema.object({
-        budget_cny: Schema.number().min(0).default(0)
-          .description('Exa / Parallel 单次会话消费上限（元）；玻尔 CLI 使用平台自身额度，不受此项限制'),
-        max_searches_per_run: Schema.natural().default(40)
-          .description('单次运行 Exa/Parallel 检索次数上限'),
-      }).description('Exa/Parallel 预算'),
       bohr: Schema.object({
         mode: Schema.union(BOHR_MODES.map(m => Schema.const(m))).default('auto')
           .description('玻尔 CLI 检索规格：auto（推荐，日常走 low、深度自动升 mid）/ ultra_low / low / mid / high'),
@@ -155,14 +142,9 @@ export function buildConfigSchema(Schema) {
       }).description('玻尔 CLI（bohr-cli）论文检索（推荐）'),
     }).description('检索')),
     storage: Schema.object({
-      keep_runs: Schema.natural().min(1).default(20).description('保留缓存文件数'),
-      state_dir: Schema.string().default(null).description('证据集合与状态目录；留空用 ~/.bear-crosscheck/state'),
+      state_dir: Schema.string().default(null).description('缓存与状态目录；留空用 ~/.bear-crosscheck/state'),
       workspace_roots: Schema.array(Schema.string()).default([]).description('授权 bear_review 直读稿件与写出核验报告的工作区目录'),
     }).description('存储'),
-    workflow: Schema.object({
-      targeted_reread_experiment: Schema.boolean().default(false)
-        .description('实验开关。高风险 bear_read 自动执行至多一次同一来源定向补读，默认关闭'),
-    }).description('风险感知工作流实验'),
   });
 }
 
@@ -224,12 +206,6 @@ export function retrievalAllowSet(retrieval) {
   }
   for (const name of retrieval.disable) allow.delete(name);
 
-  // 仅当用户排除了 bohr_paid 且只保留 exa_paid/parallel_paid 时才硬性要求 budget_cny > 0。
-  const wantsBudgetedPaid = allow.has('exa_paid') || allow.has('parallel_paid');
-  if (tier === 'paid' && !allow.has('bohr_paid') && wantsBudgetedPaid && !(retrieval.paid.budget_cny > 0)) {
-    throw new BearConfigError('BEAR_PAID_WITHOUT_BUDGET', 'exa_paid/parallel_paid enabled without positive retrieval.paid.budget_cny');
-  }
-
   const credentialKeys = tier === 'keyless'
     ? []
     : tier === 'standard'
@@ -258,8 +234,11 @@ export async function resolveRetrievalPlan(config, resolveCredential) {
   }
   const allowSet = new Set(allow);
   const explicitEnable = new Set(config.retrieval.enable ?? []);
-  const hasActivePaidProvider = Boolean(keys.bohrium && allowSet.has('bohr_paid'))
-    || Boolean((config.retrieval.paid.budget_cny > 0) && ((keys.exa && allowSet.has('exa_paid')) || (keys.parallel && allowSet.has('parallel_paid'))));
+  const hasActivePaidProvider = Boolean(
+    (keys.bohrium && allowSet.has('bohr_paid'))
+    || (keys.exa && allowSet.has('exa_paid'))
+    || (keys.parallel && allowSet.has('parallel_paid')),
+  );
   const hasActiveStandardCred = Boolean(keys.s2 || keys.openalex || keys.ncbi);
   const shouldReportMissing = provider => explicitEnable.has(provider)
     || (tier === 'paid' && !hasActivePaidProvider && (provider === 'bohr_paid' || (!allowSet.has('bohr_paid') && PAID_PROVIDERS.includes(provider))))
@@ -282,22 +261,6 @@ export async function resolveRetrievalPlan(config, resolveCredential) {
   dropIfNoKey('parallel_paid', 'parallel');
   dropIfNoKey('s2_lookup', 's2');
 
-  if (tier === 'paid' && !(config.retrieval.paid.budget_cny > 0)) {
-    for (const budgeted of ['exa_paid', 'parallel_paid']) {
-      if (allowSet.has(budgeted)) {
-        allowSet.delete(budgeted);
-        if (explicitEnable.has(budgeted)) {
-          degradations.push({
-            capability: `retrieval.${budgeted}`,
-            reason_code: 'paid_budget_unconfigured',
-            impact: `${budgeted} was skipped because retrieval.paid.budget_cny is 0 (bohr-cli uses Bohrium quota independently)`,
-            retryable: false,
-          });
-        }
-      }
-    }
-  }
-
   let contactEmail = '';
   if (config.retrieval.contact_email && resolveCredential) {
     contactEmail = String((await resolveCredential(credentialRef(config, 'contact_email'))) ?? '').trim();
@@ -315,10 +278,6 @@ export async function resolveRetrievalPlan(config, resolveCredential) {
     depth: config.retrieval.depth,
     providers: [...allowSet],
     degradations,
-    paid: {
-      budget_cny: config.retrieval.paid.budget_cny,
-      max_searches_per_run: config.retrieval.paid.max_searches_per_run,
-    },
     contactEmail,
     searchOptions: {
       ...(contactEmail ? { contactEmail } : {}),
@@ -347,12 +306,13 @@ export async function resolveRetrievalPlan(config, resolveCredential) {
 
 /**
  * 从环境变量构建配置与凭据解析器（供 MCP Server 与独立运行脚本使用）。
- * 只要设置了 BEAR_BOHRIUM_ACCESS_KEY / BOHR_ACCESS_KEY 即自动启用 paid + bohr_paid。
+ * 设置 BEAR_BOHRIUM_ACCESS_KEY / BEAR_EXA_API_KEYS / BEAR_PARALLEL_API_KEYS 任一即可自动开启 paid 档位。
  */
 export function fromEnvConfig(env = process.env) {
   const bohriumKey = (env.BEAR_BOHRIUM_ACCESS_KEY || env.BOHR_ACCESS_KEY || env.BOHRIUM_ACCESS_KEY || '').trim();
   const exaKey = (env.BEAR_EXA_API_KEYS || env.EXA_API_KEYS || env.EXA_API_KEY || '').trim();
   const parallelKey = (env.BEAR_PARALLEL_API_KEYS || env.PARALLEL_API_KEYS || env.PARALLEL_API_KEY || '').trim();
+  const firecrawlKey = (env.BEAR_FIRECRAWL_API_KEY || env.FIRECRAWL_API_KEY || '').trim();
   const s2Key = (env.BEAR_S2_API_KEYS || env.S2_API_KEYS || env.S2_API_KEY || '').trim();
   const openalexKey = (env.BEAR_OPENALEX_API_KEYS || env.OPENALEX_API_KEYS || env.OPENALEX_API_KEY || '').trim();
   const ncbiKey = (env.BEAR_NCBI_API_KEY || env.NCBI_API_KEY || '').trim();
@@ -361,9 +321,7 @@ export function fromEnvConfig(env = process.env) {
     process.env.BEAR_POLITE_CONTACT = contactEmail;
   }
 
-  const rawBudget = Number(env.BEAR_PAID_BUDGET_CNY ?? 0);
-  const budgetCny = Number.isFinite(rawBudget) && rawBudget > 0 ? rawBudget : 0;
-  const hasPaidCreds = Boolean(bohriumKey || ((exaKey || parallelKey) && budgetCny > 0));
+  const hasPaidCreds = Boolean(bohriumKey || exaKey || parallelKey);
   const hasStandardCreds = Boolean(s2Key || openalexKey || ncbiKey);
   const tier = env.BEAR_RETRIEVAL_TIER && TIERS.includes(env.BEAR_RETRIEVAL_TIER)
     ? env.BEAR_RETRIEVAL_TIER
@@ -391,10 +349,6 @@ export function fromEnvConfig(env = process.env) {
         zotero_bib: zoteroBib,
         ...(Number.isSafeInteger(rawLocalMax) && rawLocalMax >= 1 && rawLocalMax <= 2000 ? { max_files: rawLocalMax } : {}),
       },
-      paid: {
-        budget_cny: budgetCny,
-        max_searches_per_run: Number.isSafeInteger(Number(env.BEAR_MAX_PAID_SEARCHES_PER_RUN)) ? Number(env.BEAR_MAX_PAID_SEARCHES_PER_RUN) : 40,
-      },
       bohr: {
         ...(BOHR_MODES.includes(env.BEAR_BOHR_MODE) ? { mode: env.BEAR_BOHR_MODE } : {}),
         ...(BOHR_PREFERENCES.includes(env.BEAR_BOHR_PREFERENCE) ? { preference: env.BEAR_BOHR_PREFERENCE } : {}),
@@ -418,6 +372,7 @@ export function fromEnvConfig(env = process.env) {
     [DEFAULT_CREDENTIAL_REFS.bohrium]: bohriumKey,
     [DEFAULT_CREDENTIAL_REFS.exa]: exaKey,
     [DEFAULT_CREDENTIAL_REFS.parallel]: parallelKey,
+    [DEFAULT_CREDENTIAL_REFS.firecrawl]: firecrawlKey,
     [DEFAULT_CREDENTIAL_REFS.s2]: s2Key,
     [DEFAULT_CREDENTIAL_REFS.openalex]: openalexKey,
     [DEFAULT_CREDENTIAL_REFS.ncbi]: ncbiKey,

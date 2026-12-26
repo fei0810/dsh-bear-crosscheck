@@ -131,42 +131,8 @@ async function* appendLocations(stream, cards) {
   }
 }
 
-// Only the immediately preceding, sole tool call may finish a standalone
-// manuscript check. An auxiliary request or a new user message stays with DSH.
-function terminalReview(messages) {
-  const result = messages.at(-1), request = messages.at(-2);
-  if (result?.role !== 'tool' || result.isError || request?.role !== 'assistant') return null;
-  const calls = request.content?.filter(block => block.type === 'tool-call');
-  if (calls?.length !== 1 || calls[0].name !== 'bear_review' || calls[0].id !== result.toolCallId) return null;
-  try {
-    const card = JSON.parse(result.content.find(block => block.type === 'text').text);
-    if (card.ok && card.done === true && card.format === 'crosscheck.review.v1' && card.items?.length) return card;
-  } catch { /* Older or truncated results use the normal host flow. */ }
-  return null;
-}
-
-async function* renderReview(card) {
-  const text = card.items.map(item => {
-    const sentence = item.revision || '待核实：' + item.reason;
-    const sources = item.evidence.map(ref => {
-      const isHttps = typeof ref.url === 'string' && ref.url.startsWith('https://');
-      const srcTag = isHttps
-        ? `[${ref.layout === 'region' ? '打开原页区域' : '原文出处'}](<${ref.url}>)`
-        : `（本地文献库${ref.page ? ` · 第 ${ref.page} 页` : ''}）`;
-      return ref.layout === 'region' ? srcTag : `> ${ref.quote}\n\n${srcTag}`;
-    });
-    return [sentence, ...sources].join('\n\n');
-  }).join('\n\n');
-  yield { type: 'block-start', index: 0, blockType: 'text' };
-  yield { type: 'text-delta', index: 0, text };
-  yield { type: 'block-end', index: 0, block: { type: 'text', text } };
-  yield { type: 'finish', reason: { kind: 'stop' } };
-}
-
 export function citationStream(options, next) {
   if (!options.sessionId || options.purpose || !options.toolHistory || !Array.isArray(options.messages)) return next();
-  const review = terminalReview(options.messages);
-  if (review && !options.signal?.aborted) return renderReview(review);
   const stream = next();
   const cards = locatedCards(options.messages);
   return cards.length ? appendLocations(stream, cards) : stream;

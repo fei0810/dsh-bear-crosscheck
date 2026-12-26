@@ -11,6 +11,7 @@ window.__ModuleLoader__.load({
       'BEAR_BOHRIUM_ACCESS_KEY',
       'BEAR_EXA_API_KEYS',
       'BEAR_PARALLEL_API_KEYS',
+      'BEAR_FIRECRAWL_API_KEY',
       'BEAR_S2_API_KEYS',
       'BEAR_NCBI_API_KEY',
       'BEAR_OPENALEX_API_KEYS',
@@ -497,7 +498,6 @@ window.__ModuleLoader__.load({
       const smPolicy = draft.policy ?? sm.policy ?? 'gap_or_deep';
       const smPref = draft.preference ?? sm.preference ?? 'auto';
       const smPay = draft.payment_source ?? sm.payment_source ?? 'auto';
-      const budgetCny = draft.budget_cny ?? r.paid?.budget_cny ?? 0;
       const localLib = r.local_library || {};
       const localEnabled = draft.local_enabled ?? (localLib.enabled !== false);
       const localDirsText = draft.local_dirs ?? (Array.isArray(localLib.dirs) ? localLib.dirs.join('\n') : '');
@@ -510,7 +510,9 @@ window.__ModuleLoader__.load({
       const setSecret = (ref, v) => {
         setNotice('');
         setSecrets(s => ({ ...s, [ref]: v }));
-        if (ref === 'BEAR_BOHRIUM_ACCESS_KEY' && v.trim() && tier === 'keyless') setDraft(d => ({ ...d, tier: 'paid' }));
+        if (['BEAR_BOHRIUM_ACCESS_KEY', 'BEAR_EXA_API_KEYS', 'BEAR_PARALLEL_API_KEYS'].includes(ref) && v.trim() && tier !== 'paid') {
+          setDraft(d => ({ ...d, tier: 'paid' }));
+        }
       };
       async function onSave() {
         setSaving(true);
@@ -524,7 +526,6 @@ window.__ModuleLoader__.load({
             const ops = [];
             if (draft.tier !== undefined) ops.push({ op: 'set', path: ['retrieval', 'tier'], value: draft.tier });
             if (draft.depth !== undefined) ops.push({ op: 'set', path: ['retrieval', 'depth'], value: draft.depth });
-            if (draft.budget_cny !== undefined) ops.push({ op: 'set', path: ['retrieval', 'paid', 'budget_cny'], value: draft.budget_cny });
             if (draft.local_enabled !== undefined) ops.push({ op: 'set', path: ['retrieval', 'local_library', 'enabled'], value: Boolean(draft.local_enabled) });
             if (draft.local_dirs !== undefined) {
               const dirs = String(draft.local_dirs).split(/[\n,;]+/).map(s => s.trim()).filter(Boolean);
@@ -644,17 +645,14 @@ window.__ModuleLoader__.load({
                 onChange: e => { const n = Math.trunc(Number(e.target.value)); setField('local_max_files', Number.isFinite(n) && n >= 1 ? Math.min(2000, n) : 200); } }),
               h('small', null, '默认 200 篇，按文件修改时间增量更新索引')))),
         h('details', null,
-          h('summary', null, '其他可选检索源与限额（Exa / Parallel / Semantic Scholar / PubMed / OpenAlex）'),
+          h('summary', null, '自定义搜索引擎与全文抓取（Exa / Parallel / Firecrawl / 免费提速密钥）'),
           h('div', { className: 'grid' },
-            secretRow('BEAR_EXA_API_KEYS', 'Exa API Key', '留空则保留当前已存密钥'),
-            secretRow('BEAR_PARALLEL_API_KEYS', 'Parallel API Key', '留空则保留当前已存密钥'),
+            secretRow('BEAR_EXA_API_KEYS', 'Exa API Key（高质量学术论文与指定站点检索）', '留空则保留当前已存密钥'),
+            secretRow('BEAR_PARALLEL_API_KEYS', 'Parallel API Key（高质量学术网页检索）', '留空则保留当前已存密钥'),
+            secretRow('BEAR_FIRECRAWL_API_KEY', 'Firecrawl API Key（可选，抓取网页论文全文 Markdown）', '留空则保留当前已存密钥'),
             secretRow('BEAR_S2_API_KEYS', 'Semantic Scholar API Key（免费提速）', '留空则保留当前已存密钥'),
             secretRow('BEAR_NCBI_API_KEY', 'NCBI PubMed API Key（免费提速）', '留空则保留当前已存密钥'),
-            secretRow('BEAR_OPENALEX_API_KEYS', 'OpenAlex API Key（免费提速）', '留空则保留当前已存密钥'),
-            h('label', null, 'Exa / Parallel 单次会话消费上限（元）',
-              h('input', { type: 'number', min: 0, step: 0.5, value: String(budgetCny), disabled: saving || snap.writable === false,
-                onChange: e => { const n = Number(e.target.value); setField('budget_cny', Number.isFinite(n) && n >= 0 ? n : 0); } }),
-              h('small', null, '仅限制 Exa 与 Parallel；玻尔 CLI 论文检索使用玻尔账户自身额度，不受此项影响')))),
+            secretRow('BEAR_OPENALEX_API_KEYS', 'OpenAlex API Key（免费提速）', '留空则保留当前已存密钥'))),
         h('div', { className: 'actions' },
           h('button', { type: 'button', className: 'primary', disabled: saving || (!canSaveCfg && !hasSecretInput), onClick: onSave }, saving ? '保存中…' : '保存设置'),
           btn('放弃修改', () => { setDraft({}); setSecrets({}); setNotice(''); }, { disabled: saving || (!Object.keys(draft).length && !hasSecretInput) })),

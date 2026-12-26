@@ -4,9 +4,6 @@ import { reusablePaper } from './session-papers.mjs';
 import { matchesRequestedWork, normalizeDoi as normalizeCanonicalDoi } from './corpus-query.mjs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { literatureDoi, markPooledKeyCooldown, pickPooledApiKey, publicationWindow, readPublicBytes, withOutboundHttpPermit } from './public-literature.mjs';
 import { clearExaCircuitOnly, cooldownExaKey, disableExaKey, getExaSearchStats, resetExaCircuit, searchExaRich } from './exa-search.mjs';
 import {
@@ -15,22 +12,17 @@ import {
   academicDomainsForMode,
   discoverParallelWeb,
   extractEmbeddedIdentifiers,
-  getParallelMcpCircuitState,
   getParallelPaidCircuitState,
   isNoiseOrBlockedDomain,
   isSafePublicUrl,
-  parseParallelMcpMessages,
   resetParallelMcpCircuit,
 } from './parallel-mcp.mjs';
 
 export { ACADEMIC_DOMAIN_PROFILES, NOISE_UGC_DOMAINS, academicDomainsForMode, isNoiseOrBlockedDomain };
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
 const s2RequestQueues = new WeakMap();
 const POLITE_USER_AGENT = 'bear-harness/1.0';
 const politeContactEmail = (explicit = '') => String(explicit || process.env.BEAR_POLITE_CONTACT || process.env.BEAR_CONTACT_EMAIL || '').trim();
-const DEFAULT_ANCHOR_DB_CONTAINER = '/opt/harness/data/methodology-anchors.sqlite';
-const DEFAULT_ANCHOR_DB_LOCAL = resolve(__dirname, '../../data/methodology-anchors.sqlite');
 
 export const SUPPORTED_SEARCH_MODES = [
   'auto',
@@ -48,7 +40,6 @@ export const SUPPORTED_SEARCH_MODES = [
 // Only endpoints that passed live probe verification in search-probe/API_CAPABILITY_MATRIX.json.
 // DOAJ is intentionally excluded due to live HTTP 502 Bad Gateway origin failures.
 export const VERIFIED_PROVIDERS = [
-  'methodology_anchors',
   'bohr_paid',
   'exa_paid',
   'parallel_paid',
@@ -58,19 +49,8 @@ export const VERIFIED_PROVIDERS = [
   'ncbi_eutils',
   'europe_pmc',
   'arxiv',
-  'openaire',
-  'datacite',
-  'hal',
   'unpaywall',
   'clinicaltrials_v2',
-  'pubchem',
-  'chembl',
-  'ietf',
-  'worldbank',
-  'mediawiki_seed',
-  'parallel_mcp',
-  'exa_mcp',
-  'google_patents',
 ];
 
 export function sanitizeDiagnosticUrl(rawUrl) {
@@ -291,7 +271,6 @@ const BUCKET_CONFIGS = {
   s2: { capacity: 2, refillPerSec: 0.9, defaultCooldownMs: 45000 },
   europe_pmc: { capacity: 4, refillPerSec: 2.0, defaultCooldownMs: 45000 },
   unpaywall: { capacity: 8, refillPerSec: 5.0, defaultCooldownMs: 35000 },
-  exa_mcp: { capacity: 4, refillPerSec: 1.5, defaultCooldownMs: 35000 },
   default: { capacity: 6, refillPerSec: 3.5, defaultCooldownMs: 35000 },
 };
 
@@ -379,7 +358,7 @@ function refillTokens(state, now = Date.now()) {
   }
 }
 
-function acquireProviderSlot(provider, { maxWaitMs = provider === 'crossref' ? 600 : (provider === 'exa_mcp' ? 1500 : 35) } = {}) {
+function acquireProviderSlot(provider, { maxWaitMs = provider === 'crossref' ? 600 : 35 } = {}) {
   const now = Date.now();
   const state = getProviderState(provider);
   if (state.quotaOpen) {
@@ -448,7 +427,7 @@ function recordProviderHttpOutcome(provider, response, bodyPreview = '') {
     httpStatus === 429;
   const quotaBodyMatch = /(?:quota\s+exceeded|daily\s+limit|monthly\s+limit|insufficient_quota|billing|payment\s+required|account\s+required)/i.test(bodyPreview);
 
-  const KEYLESS_PUBLIC_PROVIDERS = new Set(['openalex', 'openalex_lookup', 'crossref', 'ncbi_eutils', 'europe_pmc', 'arxiv', 'openaire', 'datacite', 'hal']);
+  const KEYLESS_PUBLIC_PROVIDERS = new Set(['openalex', 'openalex_lookup', 'crossref', 'ncbi_eutils', 'europe_pmc', 'arxiv']);
   const quotaTtlMs = KEYLESS_PUBLIC_PROVIDERS.has(provider) ? 45000 : 180000;
 
   if (httpStatus === 402 && (provider === 'parallel_paid' || provider === 'exa_paid')) {
@@ -475,10 +454,7 @@ function recordProviderHttpOutcome(provider, response, bodyPreview = '') {
 
   if (httpStatus === 429) {
     state.consecutive429 += 1;
-    const rawRetryMs = parseRetryAfterHeaderMs(response.headers, state.defaultCooldownMs);
-    const baseCooldownMs = (provider === 'exa_mcp' && state.consecutive429 === 1 && rawRetryMs === state.defaultCooldownMs)
-      ? 8000
-      : rawRetryMs;
+    const baseCooldownMs = parseRetryAfterHeaderMs(response.headers, state.defaultCooldownMs);
     const cooldownMs = Math.min(120000, baseCooldownMs * Math.min(3, state.consecutive429));
     state.cooldownUntil = Math.max(state.cooldownUntil, Date.now() + cooldownMs);
     return { status: 'circuit_transient_cooldown', tier: 'transient', retry_after_ms: cooldownMs };
@@ -502,7 +478,7 @@ function recordProviderTimeout(provider) {
   state.consecutiveErrors += 1;
   if (state.consecutiveErrors >= 3 || (provider === 'europe_pmc' && state.consecutiveErrors >= 2)) {
     state.cooldownUntil = Math.max(state.cooldownUntil, Date.now() + 180000);
-  } else if (provider === 'europe_pmc' || provider === 'google_patents') {
+  } else if (provider === 'europe_pmc') {
     state.cooldownUntil = Math.max(state.cooldownUntil, Date.now() + 60000);
   } else if (state.consecutiveTimeouts >= 2) {
     state.cooldownUntil = Math.max(state.cooldownUntil, Date.now() + 45000);
@@ -514,7 +490,7 @@ function recordProviderNetworkError(provider) {
   state.consecutiveErrors += 1;
   if (state.consecutiveErrors >= 3 || (provider === 'europe_pmc' && state.consecutiveErrors >= 2)) {
     state.cooldownUntil = Math.max(state.cooldownUntil, Date.now() + 180000);
-  } else if (provider === 'europe_pmc' || provider === 'google_patents') {
+  } else if (provider === 'europe_pmc') {
     state.cooldownUntil = Math.max(state.cooldownUntil, Date.now() + 60000);
   }
 }
@@ -543,7 +519,6 @@ export function getFederatedCircuitSnapshot() {
     };
   }
   out.bohr_paid_internal = getBohrCircuitState();
-  out.parallel_mcp_internal = getParallelMcpCircuitState();
   out.parallel_paid_internal = getParallelPaidCircuitState();
   return out;
 }
@@ -577,7 +552,7 @@ async function guardedJsonOrTextFetch(provider, rawUrl, {
   request = fetch,
   timeoutMs = 9000,
   maxBytes = 1536 * 1024,
-  maxBucketWaitMs = provider === 'crossref' ? 600 : (provider === 'exa_mcp' ? 1500 : 35),
+  maxBucketWaitMs = provider === 'crossref' ? 600 : 35,
   headers = {},
   method = 'GET',
   body,
@@ -965,26 +940,22 @@ export function mergeCanonicalHits(rawHits = []) {
     const bestLevelHit = [...pool].sort((a, b) => (LEVEL_PRIORITY[b.acquisition_level] ?? 0) - (LEVEL_PRIORITY[a.acquisition_level] ?? 0))[0];
 
     const crossrefHit = verifiedMembers.find(h => h.sources_matched.includes('crossref'));
-    const anchorHit = verifiedMembers.find(h => h.sources_matched.includes('methodology_anchors'));
 
-    // Authors: prefer Crossref exact author list, then anchor/PubMed/OpenAlex with most authors
+    // Authors: prefer Crossref exact author list, then PubMed/OpenAlex with most authors
     const authors = (crossrefHit?.authors?.length ? crossrefHit.authors : null)
       ?? [...pool].sort((a, b) => b.authors.length - a.authors.length)[0]?.authors
       ?? [];
 
-    // Venue & Year: prefer Crossref exact journal metadata, then anchor/verified
+    // Venue & Year: prefer Crossref exact journal metadata, then verified
     const venue = crossrefHit?.venue
-      ?? anchorHit?.venue
       ?? pool.find(h => h.venue)?.venue
       ?? null;
     const year = crossrefHit?.year
-      ?? anchorHit?.year
       ?? pool.find(h => h.year)?.year
       ?? null;
 
     // Title: prefer verified scholarly title over truncated web title
     const title = crossrefHit?.title
-      || anchorHit?.title
       || pool.find(h => h.title)?.title
       || group[0].title;
 
@@ -1048,228 +1019,6 @@ export function mergeCanonicalHits(rawHits = []) {
     const lp = (LEVEL_PRIORITY[b.acquisition_level] ?? 0) - (LEVEL_PRIORITY[a.acquisition_level] ?? 0);
     if (lp !== 0) return lp;
     return b.sources_matched.length - a.sources_matched.length;
-  });
-}
-
-// ============================================================================
-// SQLite FTS5 Methodology Anchor Search (Python3 built-in sqlite3, zero npm deps)
-// ============================================================================
-
-const DISCIPLINE_ALIASES = {
-  biomed: 'biomedicine_pharmacy',
-  clinical_trial: 'biomedicine_pharmacy',
-  chemical: 'materials_chemistry',
-  materials_chem: 'materials_chemistry',
-  cs_physics: 'info_electronics_cs',
-  econ_policy: 'economics_management_stats',
-};
-
-const ANCHOR_CJK_EXPANSIONS = [
-  [/双重差分|平行趋势/, ['difference', 'differences', 'parallel', 'trends', 'staggered']],
-  [/工具变量|弱工具/, ['instrumental', 'variable', 'weak', 'instrument']],
-  [/断点回归/, ['regression', 'discontinuity']],
-  [/合成控制/, ['synthetic', 'control']],
-  [/倾向得分/, ['propensity', 'score', 'matching']],
-  [/生存分析|比例风险|竞争风险/, ['survival', 'Cox', 'proportional', 'hazards', 'competing', 'risk']],
-  [/随机对照|临床试验/, ['CONSORT', 'randomised', 'randomized', 'trial']],
-  [/系统综述|荟萃分析|元分析/, ['PRISMA', 'systematic', 'meta', 'bias']],
-  [/观察性研究|队列研究/, ['STROBE', 'observational', 'cohort']],
-  [/诊断试验/, ['STARD', 'diagnostic', 'accuracy']],
-  [/预测模型/, ['TRIPOD', 'prediction', 'calibration']],
-  [/动物实验|临床前/, ['ARRIVE', 'preclinical', 'animal']],
-  [/证据分级|偏倚风险/, ['GRADE', 'Cochrane', 'bias', 'ROBINS']],
-  [/塔菲尔|法拉第效率|过电位|电催化/, ['Tafel', 'Faradaic', 'efficiency', 'overpotential', 'electrocatalyst', 'ECSA']],
-  [/钙钛矿|光伏稳定性/, ['ISOS', 'perovskite', 'photovoltaic', 'stability']],
-  [/库仑效率|电池测试/, ['coulombic', 'efficiency', 'battery', 'cycling']],
-  [/光电子能谱|衍射|比表面积/, ['XPS', 'XRD', 'BET', 'characterization']],
-  [/密度泛函|泛函基准/, ['DFT', 'density', 'functional', 'benchmark']],
-  [/生命周期评价|功能单位|系统边界/, ['lifecycle', 'assessment', 'LCA', 'allocation', 'boundary']],
-  [/不确定度|误差传递|蒙特卡洛/, ['uncertainty', 'GUM', 'Monte', 'Carlo', 'calibration']],
-  [/编码者间信度|内容分析/, ['Krippendorff', 'kappa', 'intercoder', 'reliability']],
-  [/测量等值性|项目反应/, ['measurement', 'invariance', 'psychometric', 'IRT']],
-  [/微生物组|共现网络|组成型数据/, ['microbiome', 'compositional', 'SPIEC', 'SparCC', 'rarefaction']],
-  [/加速寿命|威布尔|阿伦尼乌斯/, ['accelerated', 'Weibull', 'Arrhenius', 'reliability']],
-  [/数据泄露|交叉验证|模型校准/, ['leakage', 'validation', 'calibration', 'benchmark']],
-  [/亚阈值摆幅|接触电阻/, ['subthreshold', 'contact', 'resistance', 'semiconductor']],
-  [/两相流|沸腾传热|压降/, ['boiling', 'two', 'phase', 'heat', 'transfer', 'pressure']],
-];
-
-const ANCHOR_STOPWORDS = new Set([
-  'the', 'and', 'for', 'with', 'from', 'that', 'this', 'into', 'using', 'based',
-  'study', 'analysis', 'method', 'methods', 'review', 'paper', 'doi', 'https', 'org',
-]);
-
-function cleanAnchorDoiToken(raw) {
-  let s = String(raw ?? '').replace(/[.,;:>\]]+$/, '');
-  while (s.endsWith(')') && (s.match(/\)/g)?.length ?? 0) > (s.match(/\(/g)?.length ?? 0)) {
-    s = s.slice(0, -1).replace(/[.,;:>\]]+$/, '');
-  }
-  while (s.endsWith('}') && (s.match(/\}/g)?.length ?? 0) > (s.match(/\{/g)?.length ?? 0)) {
-    s = s.slice(0, -1).replace(/[.,;:>\]]+$/, '');
-  }
-  return s;
-}
-
-async function queryAnchorsSqliteSync(resolvedDbPath, rawQuery, mappedDiscipline, boundedLimit) {
-  let DatabaseSync;
-  try { ({ DatabaseSync } = await import('node:sqlite')); } catch { return []; }
-  const cleanQ = rawQuery.trim();
-  const limit = Math.max(1, Math.min(25, Number(boundedLimit) || 6));
-  const expandedEn = [];
-  for (const [pattern, words] of ANCHOR_CJK_EXPANSIONS) {
-    if (pattern.test(cleanQ)) expandedEn.push(...words);
-  }
-  const rawEnTokens = (cleanQ.match(/[A-Za-z0-9_]{2,}/g) ?? []).filter(t => !ANCHOR_STOPWORDS.has(t.toLowerCase()));
-  const tokens = [];
-  const seenLower = new Set();
-  for (const t of [...rawEnTokens, ...expandedEn]) {
-    const low = t.toLowerCase();
-    if (!seenLower.has(low)) {
-      seenLower.add(low);
-      tokens.push(t);
-    }
-    if (tokens.length >= 10) break;
-  }
-
-  const doiCandidates = (cleanQ.match(/10\.\d{4,9}\/[A-Za-z0-9._;()/:+-]+/g) ?? []).map(cleanAnchorDoiToken).filter(Boolean);
-  const strippedNonDoi = cleanQ.replace(/(?:https?:\/\/(?:dx\.)?doi\.org\/|doi\s*[:=]?\s*)?10\.\d{4,9}\/[A-Za-z0-9._;()/:+-]+/gi, ' ');
-  const pureDoiQuery = doiCandidates.length > 0 && !/[A-Za-z]{3,}|[\u4e00-\u9fff]{2,}/.test(strippedNonDoi);
-
-  const db = new DatabaseSync(resolvedDbPath, { readOnly: true });
-  try {
-    const tableRows = db.prepare("SELECT name, sql FROM sqlite_master WHERE type IN ('table', 'view')").all();
-    const tables = new Map(tableRows.map(r => [r.name, r.sql || '']));
-    const mainTable = tables.has('anchors') ? 'anchors' : (tables.has('methodology_anchors') ? 'methodology_anchors' : null);
-    if (!mainTable) return [];
-    const ftsTable = tables.has('anchors_fts') ? 'anchors_fts' : (tables.has('methodology_anchors_fts') ? 'methodology_anchors_fts' : null);
-
-    const rows = [];
-    const seenDois = new Set();
-    const appendRows = list => {
-      for (const r of list) {
-        const d = r?.doi;
-        if (d && !seenDois.has(d)) {
-          seenDois.add(d);
-          rows.push({ ...r });
-          if (rows.length >= limit) break;
-        }
-      }
-    };
-
-    const cols = 'a.doi, a.discipline, a.subtopic, a.title, a.authors_json, a.year, a.venue, a.abstract, a.cited_by_count, a.canonical_url, a.oa_url';
-
-    if (doiCandidates.length > 0) {
-      const sliceDois = doiCandidates.slice(0, 8);
-      const placeholders = sliceDois.map(() => '?').join(',');
-      const paramsDoi = sliceDois.map(d => d.toLowerCase());
-      if (mappedDiscipline) {
-        const sqlDoi = `SELECT ${cols} FROM ${mainTable} a WHERE lower(a.doi) IN (${placeholders}) AND a.discipline = ? LIMIT ?`;
-        appendRows(db.prepare(sqlDoi).all(...paramsDoi, mappedDiscipline, limit));
-      } else {
-        const sqlDoi = `SELECT ${cols} FROM ${mainTable} a WHERE lower(a.doi) IN (${placeholders}) LIMIT ?`;
-        appendRows(db.prepare(sqlDoi).all(...paramsDoi, limit));
-      }
-    }
-
-    if (pureDoiQuery) return rows;
-
-    if (ftsTable && tokens.length > 0 && rows.length < limit) {
-      const ftsTokens = tokens.slice(0, 6).map(t => t.replace(/[^A-Za-z0-9_]/g, '')).filter(Boolean);
-      for (const joiner of [' AND ', ' OR ']) {
-        if (rows.length >= limit || ftsTokens.length === 0) break;
-        const ftsExpr = ftsTokens.map(t => `"${t}"`).join(joiner);
-        try {
-          if (mappedDiscipline) {
-            const sql = `SELECT ${cols} FROM ${ftsTable} f JOIN ${mainTable} a ON a.rowid = f.rowid WHERE ${ftsTable} MATCH ? AND a.discipline = ? ORDER BY bm25(${ftsTable}) ASC, a.cited_by_count DESC LIMIT ?`;
-            appendRows(db.prepare(sql).all(ftsExpr, mappedDiscipline, limit));
-          } else {
-            const sql = `SELECT ${cols} FROM ${ftsTable} f JOIN ${mainTable} a ON a.rowid = f.rowid WHERE ${ftsTable} MATCH ? ORDER BY bm25(${ftsTable}) ASC, a.cited_by_count DESC LIMIT ?`;
-            appendRows(db.prepare(sql).all(ftsExpr, limit));
-          }
-        } catch {}
-      }
-    }
-
-    if (rows.length < limit && tokens.length > 0) {
-      const likeClauses = [];
-      const likeParams = [];
-      for (const t of tokens.slice(0, 5)) {
-        const pat = `%${t}%`;
-        likeClauses.push('(CASE WHEN a.title LIKE ? THEN 3 ELSE 0 END + CASE WHEN a.subtopic LIKE ? THEN 2 ELSE 0 END + CASE WHEN a.abstract LIKE ? THEN 1 ELSE 0 END)');
-        likeParams.push(pat, pat, pat);
-      }
-      const scoreExpr = likeClauses.join(' + ');
-      const whereParts = [`(${scoreExpr}) > 0`];
-      const whereParams = [...likeParams];
-      if (mappedDiscipline) {
-        whereParts.push('a.discipline = ?');
-        whereParams.push(mappedDiscipline);
-      }
-      const sql = `SELECT ${cols}, (${scoreExpr}) AS _score FROM ${mainTable} a WHERE ${whereParts.join(' AND ')} ORDER BY _score DESC, a.cited_by_count DESC LIMIT ?`;
-      try {
-        appendRows(db.prepare(sql).all(...likeParams, ...whereParams, limit));
-      } catch {}
-    }
-
-    return rows;
-  } finally {
-    try { db.close(); } catch {}
-  }
-}
-
-export async function searchMethodologyAnchors(query, {
-  dbPath,
-  discipline,
-  limit = 6,
-  signal,
-} = {}) {
-  if (typeof query !== 'string' || !query.trim() || signal?.aborted) return [];
-  const resolvedDbPath = dbPath !== undefined
-    ? dbPath
-    : (existsSync(DEFAULT_ANCHOR_DB_CONTAINER) ? DEFAULT_ANCHOR_DB_CONTAINER : DEFAULT_ANCHOR_DB_LOCAL);
-
-  if (!resolvedDbPath || !existsSync(resolvedDbPath)) return [];
-
-  const mappedDiscipline = discipline
-    ? (DISCIPLINE_ALIASES[discipline] ?? discipline)
-    : null;
-
-  let rawRows = [];
-  try {
-    rawRows = await queryAnchorsSqliteSync(resolvedDbPath, query.trim().slice(0, 600), mappedDiscipline, limit);
-  } catch {
-    rawRows = [];
-  }
-
-  return rawRows.map((row, idx) => {
-    let authors = [];
-    try {
-      const parsedAuthors = typeof row.authors_json === 'string' ? JSON.parse(row.authors_json) : row.authors_json;
-      if (Array.isArray(parsedAuthors)) {
-        authors = parsedAuthors.map(a => typeof a === 'string' ? a : (a?.name ?? '')).filter(Boolean);
-      }
-    } catch {}
-    const doi = normalizeDoi(row.doi);
-    const oaUrl = typeof row.oa_url === 'string' && isSafePublicUrl(row.oa_url) ? row.oa_url : null;
-    return normalizeCanonicalHit({
-      kind: 'methodology_anchor',
-      acquisition_level: row.abstract ? 'bibliographic_abstract' : 'bibliographic_metadata',
-      citable: true,
-      title: row.title,
-      authors,
-      year: Number(row.year) || null,
-      venue: row.venue || null,
-      identifiers: { doi },
-      canonical_url: row.canonical_url || (doi ? `https://doi.org/${doi}` : ''),
-      fulltext_urls: oaUrl ? [{ format: oaUrl.toLowerCase().endsWith('.pdf') ? 'pdf' : 'landing', url: oaUrl, source: 'methodology_anchors' }] : [],
-      summary: row.abstract || '',
-      structured_fields: {
-        discipline: row.discipline ?? null,
-        subtopic: row.subtopic ?? null,
-        cited_by_count: Number.isFinite(Number(row.cited_by_count)) ? Number(row.cited_by_count) : null,
-      },
-      sources_matched: ['methodology_anchors'],
-    }, idx + 1);
   });
 }
 
@@ -2065,144 +1814,6 @@ async function adapterArxiv(query, { limit = 6, signal, request, timeoutMs }) {
   return { provider: 'arxiv', status: hits.length ? 'completed' : 'empty', url: res.url, hits };
 }
 
-async function adapterOpenAire(query, { from, to, limit = 5, signal, request, timeoutMs }) {
-  const url = new URL('https://api.openaire.eu/graph/v2/researchProducts');
-  url.search = new URLSearchParams({
-    search: query,
-    type: 'publication',
-    pageSize: String(Math.min(8, Math.max(2, limit))),
-    ...(from ? { fromPublicationDate: from } : {}),
-    ...(to ? { toPublicationDate: to } : {}),
-  });
-  const res = await guardedJsonOrTextFetch('openaire', url.href, { signal, request, timeoutMs });
-  if (!res.ok) return { provider: 'openaire', status: res.status, url: res.url, hits: [] };
-
-  const rows = Array.isArray(res.payload?.results) ? res.payload.results : [];
-  const hits = rows.map(row => {
-    if (!row || typeof row.mainTitle !== 'string' || !row.mainTitle.trim()) return null;
-    const pids = Array.isArray(row.pids) ? row.pids : [];
-    const doi = normalizeDoi(pids.find(p => p?.scheme === 'doi')?.value);
-    const pmid = normalizePmid(pids.find(p => p?.scheme === 'pmid')?.value);
-    const pmcid = normalizePmcid(pids.find(p => p?.scheme === 'pmc')?.value);
-    if (!doi && !pmid) return null;
-    const desc = Array.isArray(row.descriptions) && typeof row.descriptions[0] === 'string'
-      ? stripXmlTags(row.descriptions[0])
-      : '';
-    const authors = (Array.isArray(row.authors) ? row.authors : [])
-      .map(a => a?.fullName ?? [a?.name, a?.surname].filter(Boolean).join(' '))
-      .filter(Boolean);
-    const fulltextUrls = [];
-    for (const inst of (Array.isArray(row.instances) ? row.instances : [])) {
-      const rightCode = String(inst?.accessright?.code ?? '').toUpperCase();
-      if (rightCode && rightCode !== 'OPEN') continue;
-      for (const u of (Array.isArray(inst?.urls) ? inst.urls : [])) {
-        if (typeof u !== 'string' || !isSafePublicUrl(u) || /^https?:\/\/(?:dx\.)?doi\.org\//i.test(u)) continue;
-        fulltextUrls.push({ format: /\.pdf(?:$|[?#])/i.test(u) ? 'pdf' : 'landing', url: u, source: 'openaire' });
-        if (fulltextUrls.length >= 3) break;
-      }
-      if (fulltextUrls.length >= 3) break;
-    }
-    return normalizeCanonicalHit({
-      kind: 'scholarly_work',
-      acquisition_level: desc.length >= 80 ? 'bibliographic_abstract' : 'bibliographic_metadata',
-      citable: true,
-      ...(desc.length < 80 ? { metadata_only: true } : {}),
-      open_access: fulltextUrls.length > 0 || Boolean(pmcid),
-      title: row.mainTitle,
-      authors,
-      year: parseYear(row.publicationDate),
-      venue: row.container?.name ?? row.publisher ?? null,
-      identifiers: { doi, pmid, pmcid },
-      canonical_url: doi ? `https://doi.org/${doi}` : `https://pubmed.ncbi.nlm.nih.gov/${pmid}/`,
-      fulltext_urls: fulltextUrls,
-      summary: desc.length >= 80 ? desc : '',
-      sources_matched: ['openaire'],
-    });
-  }).filter(Boolean);
-  return { provider: 'openaire', status: hits.length ? 'completed' : 'empty', url: res.url, hits };
-}
-
-async function adapterDataCite(query, { limit = 5, signal, request, timeoutMs }) {
-  const url = new URL('https://api.datacite.org/dois');
-  url.search = new URLSearchParams({
-    query,
-    'page[size]': String(Math.min(8, Math.max(2, limit))),
-  });
-  const res = await guardedJsonOrTextFetch('datacite', url.href, { signal, request, timeoutMs });
-  if (!res.ok) return { provider: 'datacite', status: res.status, url: res.url, hits: [] };
-
-  const rows = Array.isArray(res.payload?.data) ? res.payload.data : [];
-  const hits = rows.map(item => {
-    const attr = item?.attributes;
-    const doi = normalizeDoi(attr?.doi);
-    const title = attr?.titles?.[0]?.title;
-    if (!doi || typeof title !== 'string' || !title.trim()) return null;
-    const desc = (Array.isArray(attr.descriptions) ? attr.descriptions : [])
-      .map(d => typeof d?.description === 'string' ? stripXmlTags(d.description) : '')
-      .filter(Boolean)
-      .join(' ');
-    const authors = (Array.isArray(attr.creators) ? attr.creators : [])
-      .map(c => [c?.givenName, c?.familyName].filter(Boolean).join(' ') || c?.name || '')
-      .filter(Boolean);
-    return normalizeCanonicalHit({
-      kind: 'scholarly_work',
-      acquisition_level: desc.length >= 40 ? 'bibliographic_abstract' : 'bibliographic_metadata',
-      citable: true,
-      title,
-      authors,
-      year: attr.publicationYear,
-      venue: typeof attr.publisher === 'string' ? attr.publisher : attr.publisher?.name ?? null,
-      identifiers: { doi },
-      canonical_url: `https://doi.org/${doi}`,
-      summary: desc,
-      sources_matched: ['datacite'],
-    });
-  }).filter(Boolean);
-  return { provider: 'datacite', status: hits.length ? 'completed' : 'empty', url: res.url, hits };
-}
-
-async function adapterHal(query, { limit = 5, signal, request, timeoutMs }) {
-  const url = new URL('https://api.archives-ouvertes.fr/search/');
-  url.search = new URLSearchParams({
-    q: query,
-    rows: String(Math.min(8, Math.max(2, limit))),
-    wt: 'json',
-    fl: 'docid,title_s,authFullName_s,doiId_s,producedDateY_i,journalTitle_s,abstract_s,uri_s,fileMain_s',
-  });
-  const res = await guardedJsonOrTextFetch('hal', url.href, { signal, request, timeoutMs });
-  if (!res.ok) return { provider: 'hal', status: res.status, url: res.url, hits: [] };
-
-  const docs = Array.isArray(res.payload?.response?.docs) ? res.payload.response.docs : [];
-  const hits = docs.map(doc => {
-    const title = Array.isArray(doc?.title_s) ? doc.title_s[0] : doc?.title_s;
-    if (typeof title !== 'string' || !title.trim()) return null;
-    const doi = normalizeDoi(doc.doiId_s);
-    const halUri = typeof doc.uri_s === 'string' && isSafePublicUrl(doc.uri_s) ? doc.uri_s : '';
-    if (!doi && !halUri) return null;
-    const abstract = Array.isArray(doc.abstract_s) ? doc.abstract_s[0] : (doc.abstract_s ?? '');
-    const fulltextUrls = [];
-    if (typeof doc.fileMain_s === 'string' && isSafePublicUrl(doc.fileMain_s)) {
-      fulltextUrls.push({ format: 'pdf', url: doc.fileMain_s, source: 'hal' });
-    }
-    if (halUri) fulltextUrls.push({ format: 'landing', url: halUri, source: 'hal' });
-    return normalizeCanonicalHit({
-      kind: 'scholarly_work',
-      acquisition_level: abstract ? 'bibliographic_abstract' : 'bibliographic_metadata',
-      citable: true,
-      title,
-      authors: Array.isArray(doc.authFullName_s) ? doc.authFullName_s : [],
-      year: doc.producedDateY_i,
-      venue: doc.journalTitle_s ?? 'HAL Open Archive',
-      identifiers: { doi },
-      canonical_url: doi ? `https://doi.org/${doi}` : halUri,
-      fulltext_urls: fulltextUrls,
-      summary: typeof abstract === 'string' ? abstract : '',
-      sources_matched: ['hal'],
-    });
-  }).filter(Boolean);
-  return { provider: 'hal', status: hits.length ? 'completed' : 'empty', url: res.url, hits };
-}
-
 function sanitizeClinicalTrialsEssieQuery(rawQuery) {
   const raw = String(rawQuery ?? '');
   const ncts = [...new Set((raw.match(/\bNCT\d{8}\b/gi) ?? []).map(s => s.toUpperCase()))];
@@ -2272,283 +1883,7 @@ async function adapterClinicalTrials(query, { limit = 5, signal, request, timeou
   return { provider: 'clinicaltrials_v2', status: hits.length ? 'completed' : 'empty', url: res.url, hits };
 }
 
-async function adapterPubChemAndChembl(query, { signal, request, timeoutMs = 8500 }) {
-  const compoundTerm = query.trim().replace(/\b(?:cas|smiles|inchikey|pubchem|chembl|properties|synthesis|mechanism|ic50)\b/gi, ' ').trim() || query.trim();
-  const encoded = encodeURIComponent(compoundTerm.split(/\s+/).slice(0, 3).join(' '));
-
-  const pcPropUrl = `https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/name/${encoded}/property/MolecularFormula,MolecularWeight,IUPACName,InChIKey,SMILES/JSON`;
-  const pcDescUrl = `https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/name/${encoded}/description/JSON`;
-  const chemblUrl = `https://www.ebi.ac.uk/chembl/api/data/molecule/search.json?q=${encoded}&limit=3`;
-
-  const [pcProp, pcDesc, chembl] = await Promise.all([
-    guardedJsonOrTextFetch('pubchem', pcPropUrl, { signal, request, timeoutMs }),
-    guardedJsonOrTextFetch('pubchem', pcDescUrl, { signal, request, timeoutMs }),
-    guardedJsonOrTextFetch('chembl', chemblUrl, { signal, request, timeoutMs }),
-  ]);
-
-  const hits = [];
-  const prop = pcProp.ok ? pcProp.payload?.PropertyTable?.Properties?.[0] : null;
-  if (prop?.CID) {
-    const descList = pcDesc.ok && Array.isArray(pcDesc.payload?.InformationList?.Information)
-      ? pcDesc.payload.InformationList.Information
-      : [];
-    const descEntry = descList.find(d => typeof d?.Description === 'string' && d.Description.length > 30);
-    const title = descList.find(d => d?.Title)?.Title ?? prop.IUPACName ?? `PubChem CID ${prop.CID}`;
-    const recordYear = parseYear(descEntry?.Date ?? descEntry?.PublicationDate) ?? 2026;
-    hits.push(normalizeCanonicalHit({
-      kind: 'chemical_compound',
-      acquisition_level: 'structured_registry',
-      citable: true,
-      title: `${title} (CID ${prop.CID})`,
-      authors: ['NCBI PubChem'],
-      year: recordYear,
-      venue: 'PubChem Compound Database',
-      canonical_url: `https://pubchem.ncbi.nlm.nih.gov/compound/${prop.CID}`,
-      summary: descEntry?.Description ?? `Molecular formula ${prop.MolecularFormula ?? 'N/A'}, MW ${prop.MolecularWeight ?? 'N/A'}, InChIKey ${prop.InChIKey ?? 'N/A'}.`,
-      structured_fields: {
-        cid: prop.CID,
-        molecular_formula: prop.MolecularFormula ?? null,
-        molecular_weight: prop.MolecularWeight ?? null,
-        iupac_name: prop.IUPACName ?? null,
-        inchikey: prop.InChIKey ?? null,
-        smiles: prop.SMILES ?? prop.ConnectivitySMILES ?? null,
-      },
-      sources_matched: ['pubchem'],
-    }));
-  }
-
-  const molecules = chembl.ok && Array.isArray(chembl.payload?.molecules) ? chembl.payload.molecules.slice(0, 3) : [];
-  for (const mol of molecules) {
-    const chemblId = mol?.molecule_chembl_id;
-    if (!chemblId) continue;
-    const name = mol.pref_name || chemblId;
-    const props = mol.molecule_properties ?? {};
-    hits.push(normalizeCanonicalHit({
-      kind: 'chemical_compound',
-      acquisition_level: 'structured_registry',
-      citable: true,
-      title: `${name} (${chemblId})`,
-      authors: ['EMBL-EBI ChEMBL'],
-      year: parseYear(mol.first_approval) ?? 2026,
-      venue: 'ChEMBL Bioactivity Database',
-      canonical_url: `https://www.ebi.ac.uk/chembl/compound_report_card/${encodeURIComponent(chemblId)}/`,
-      summary: `ChEMBL compound ${chemblId} (${name}): max clinical phase ${mol.max_phase ?? 'N/A'}, molecule type ${mol.molecule_type ?? 'N/A'}, formula ${props.full_molformula ?? 'N/A'}, MW ${props.full_mwt ?? 'N/A'}.`,
-      structured_fields: {
-        chembl_id: chemblId,
-        max_phase: mol.max_phase ?? null,
-        first_approval: mol.first_approval ?? null,
-        molecular_formula: props.full_molformula ?? null,
-        alogp: props.alogp ?? null,
-        smiles: mol.molecule_structures?.canonical_smiles ?? null,
-        inchikey: mol.molecule_structures?.standard_inchi_key ?? null,
-      },
-      sources_matched: ['chembl'],
-    }));
-  }
-
-  return {
-    provider: 'pubchem_chembl',
-    status: hits.length ? 'completed' : (!pcProp.ok && !chembl.ok ? pcProp.status : 'empty'),
-    url: pcProp.url,
-    hits,
-  };
-}
-
-async function adapterIetfRfc(query, { limit = 4, signal, request, timeoutMs }) {
-  const hits = [];
-  const exactRfc = /\brfc\s*[-#]?\s*(\d{3,5})\b/i.exec(query)?.[1];
-  if (exactRfc) {
-    const rfcRes = await guardedJsonOrTextFetch('ietf', `https://www.rfc-editor.org/rfc/rfc${exactRfc}.json`, { signal, request, timeoutMs });
-    if (rfcRes.ok && rfcRes.payload?.doc_id) {
-      const p = rfcRes.payload;
-      const num = exactRfc;
-      const doi = normalizeDoi(p.doi) ?? `10.17487/rfc${num}`;
-      hits.push(normalizeCanonicalHit({
-        kind: 'standard_or_policy',
-        acquisition_level: p.abstract ? 'bibliographic_abstract' : 'bibliographic_metadata',
-        citable: true,
-        title: `RFC ${num}: ${p.title ?? ''}`.trim(),
-        authors: Array.isArray(p.authors) ? p.authors : [],
-        year: parseYear(p.pub_date),
-        venue: 'IETF RFC',
-        identifiers: { doi },
-        canonical_url: `https://www.rfc-editor.org/info/rfc${num}`,
-        fulltext_urls: [
-          { format: 'html', url: `https://www.rfc-editor.org/rfc/rfc${num}.html`, source: 'ietf' },
-          { format: 'txt', url: `https://www.rfc-editor.org/rfc/rfc${num}.txt`, source: 'ietf' },
-        ],
-        summary: p.abstract ?? '',
-        structured_fields: { rfc_number: Number(num), pub_status: p.pub_status ?? null },
-        sources_matched: ['ietf'],
-      }));
-    }
-  }
-
-  const term = query.replace(/\b(?:ietf|rfc\s*\d*)\b/gi, ' ').trim();
-  if (term && hits.length < limit) {
-    const dtUrl = new URL('https://datatracker.ietf.org/api/v1/doc/document/');
-    dtUrl.search = new URLSearchParams({
-      title__icontains: term.split(/\s+/).slice(0, 3).join(' '),
-      type: 'rfc',
-      format: 'json',
-      limit: String(Math.min(5, limit)),
-    });
-    const dtRes = await guardedJsonOrTextFetch('ietf', dtUrl.href, { signal, request, timeoutMs });
-    const objs = dtRes.ok && Array.isArray(dtRes.payload?.objects) ? dtRes.payload.objects : [];
-    for (const obj of objs) {
-      const rfcNum = obj?.rfc_number ?? (/^rfc(\d+)$/i.exec(obj?.name ?? '')?.[1] ? Number(/^rfc(\d+)$/i.exec(obj.name)[1]) : null);
-      if (!rfcNum || !obj?.title) continue;
-      const doi = `10.17487/rfc${rfcNum}`;
-      hits.push(normalizeCanonicalHit({
-        kind: 'standard_or_policy',
-        acquisition_level: obj.abstract ? 'bibliographic_abstract' : 'bibliographic_metadata',
-        citable: true,
-        title: `RFC ${rfcNum}: ${obj.title}`,
-        authors: ['IETF'],
-        year: parseYear(obj.time),
-        venue: 'IETF RFC',
-        identifiers: { doi },
-        canonical_url: `https://www.rfc-editor.org/info/rfc${rfcNum}`,
-        fulltext_urls: [{ format: 'html', url: `https://www.rfc-editor.org/rfc/rfc${rfcNum}.html`, source: 'ietf' }],
-        summary: obj.abstract ?? '',
-        structured_fields: { rfc_number: rfcNum, pages: obj.pages ?? null },
-        sources_matched: ['ietf'],
-      }));
-    }
-  }
-  return { provider: 'ietf', status: hits.length ? 'completed' : 'empty', url: 'https://datatracker.ietf.org/api/v1/doc/document/', hits };
-}
-
-async function adapterWorldBank(query, { limit = 4, signal, request, timeoutMs }) {
-  const url = new URL('https://search.worldbank.org/api/v2/wds');
-  url.search = new URLSearchParams({
-    format: 'json',
-    qterm: query,
-    rows: String(Math.min(6, Math.max(2, limit))),
-  });
-  const res = await guardedJsonOrTextFetch('worldbank', url.href, { signal, request, timeoutMs });
-  if (!res.ok) return { provider: 'worldbank', status: res.status, url: res.url, hits: [] };
-
-  const docsObj = res.payload?.documents && typeof res.payload.documents === 'object' ? res.payload.documents : {};
-  const hits = [];
-  for (const [key, doc] of Object.entries(docsObj)) {
-    if (key === 'facets' || !doc || typeof doc !== 'object') continue;
-    const title = doc.display_title ?? doc.title;
-    const docUrl = typeof doc.url === 'string' && isSafePublicUrl(doc.url) ? doc.url : '';
-    const doi = normalizeDoi(doc.doi);
-    if (typeof title !== 'string' || !title.trim() || (!docUrl && !doi)) continue;
-    const authors = doc.authors && typeof doc.authors === 'object'
-      ? Object.values(doc.authors).map(a => a?.author).filter(Boolean)
-      : ['World Bank'];
-    const abstract = doc.abstracts?.['cdata!'] ?? '';
-    const fulltextUrls = [];
-    if (typeof doc.pdfurl === 'string' && isSafePublicUrl(doc.pdfurl)) {
-      fulltextUrls.push({ format: 'pdf', url: doc.pdfurl, source: 'worldbank' });
-    }
-    hits.push(normalizeCanonicalHit({
-      kind: 'standard_or_policy',
-      acquisition_level: abstract ? 'bibliographic_abstract' : 'bibliographic_metadata',
-      citable: true,
-      title,
-      authors: authors.length ? authors : ['World Bank'],
-      year: parseYear(doc.docdt),
-      venue: doc.colti ?? 'World Bank Publications',
-      identifiers: { doi },
-      canonical_url: doi ? `https://doi.org/${doi}` : docUrl,
-      fulltext_urls: fulltextUrls,
-      summary: typeof abstract === 'string' ? abstract : '',
-      sources_matched: ['worldbank'],
-    }));
-  }
-  return { provider: 'worldbank', status: hits.length ? 'completed' : 'empty', url: res.url, hits };
-}
-
-async function harvestMediaWikiSeedIdentifiers(query, { signal, request, timeoutMs = 2500 }) {
-  const searchUrl = new URL('https://en.wikipedia.org/w/api.php');
-  searchUrl.search = new URLSearchParams({
-    action: 'query',
-    list: 'search',
-    srsearch: query,
-    srlimit: '1',
-    format: 'json',
-  });
-  const sRes = await guardedJsonOrTextFetch('mediawiki_seed', searchUrl.href, { signal, request, timeoutMs });
-  if (!sRes.ok) return { status: sRes.status, dois: [], pmids: [], rfcs: [] };
-  const pageTitle = sRes.payload?.query?.search?.[0]?.title;
-  if (!pageTitle) return { status: 'empty', dois: [], pmids: [], rfcs: [] };
-
-  const parseUrl = new URL('https://en.wikipedia.org/w/api.php');
-  parseUrl.search = new URLSearchParams({
-    action: 'parse',
-    page: pageTitle,
-    prop: 'externallinks',
-    format: 'json',
-  });
-  const pRes = await guardedJsonOrTextFetch('mediawiki_seed', parseUrl.href, { signal, request, timeoutMs });
-  if (!pRes.ok) return { status: pRes.status, dois: [], pmids: [], rfcs: [] };
-
-  const links = Array.isArray(pRes.payload?.parse?.externallinks) ? pRes.payload.parse.externallinks : [];
-  const dois = new Set();
-  const pmids = new Set();
-  const rfcs = new Set();
-
-  for (const rawLink of links) {
-    if (typeof rawLink !== 'string' || isWikipediaOrBlockedSource(rawLink)) continue;
-    let decoded = rawLink;
-    try { decoded = decodeURIComponent(rawLink); } catch {}
-    const doiMatch = decoded.match(/\b(10\.\d{4,9}\/[a-z0-9._;()/:+-]+)\b/i);
-    if (doiMatch) {
-      const d = normalizeDoi(doiMatch[1]);
-      if (d) dois.add(d);
-    }
-    const pmidMatch = decoded.match(/pubmed\.ncbi\.nlm\.nih\.gov\/([1-9]\d{0,8})\b/i);
-    if (pmidMatch) pmids.add(pmidMatch[1]);
-    const rfcMatch = decoded.match(/rfc-editor\.org\/(?:rfc|info)\/rfc(\d{3,5})\b/i);
-    if (rfcMatch) rfcs.add(rfcMatch[1]);
-    if (dois.size >= 6 && pmids.size >= 4) break;
-  }
-
-  return {
-    status: 'completed',
-    dois: [...dois].slice(0, 5),
-    pmids: [...pmids].slice(0, 4),
-    rfcs: [...rfcs].slice(0, 2),
-  };
-}
-
-async function adapterParallelMcp(query, { mode = 'auto', limit = 6, signal, request, timeoutMs }) {
-  const isWebMode = mode === 'web_discovery';
-  const res = await discoverParallelWeb(query, {
-    mode,
-    ...(isWebMode ? {
-      objective: `Find authoritative primary government, regulatory, standards, technical monograph, statistical dataset, institutional whitepaper, and official release pages for: ${query}. Exclude encyclopedias, blogs, forums, Zhihu, CSDN, and social media.`,
-      searchQueries: [query],
-    } : {}),
-    maxResults: Math.min(8, limit),
-    allowPaid: false,
-    signal,
-    request,
-    timeoutMs,
-  });
-  const hits = (res.results ?? [])
-    .filter(item => item?.url && !isWikipediaOrBlockedSource(item.url))
-    .map(item => normalizeCanonicalHit({
-      kind: 'web_discovery',
-      acquisition_level: 'discovery_only',
-      citable: false,
-      title: item.title,
-      authors: [],
-      year: item.year,
-      venue: null,
-      identifiers: item.identifiers,
-      canonical_url: item.url,
-      summary: item.excerpt ?? '',
-      sources_matched: ['parallel_mcp'],
-    }));
-  return { provider: 'parallel_mcp', status: res.status, url: 'https://mcp.parallel.ai/mcp', hits };
-}
-
-async function adapterParallelPaid(query, { mode = 'auto', limit = 8, parallelApiKey = '', pairedWithExa = false, signal, request, timeoutMs = 9000 }) {
+async function adapterParallelPaid(query, { mode = 'auto', limit = 8, from, includeDomains = [], parallelApiKey = '', signal, request, timeoutMs = 9000 }) {
   const endpoint = 'https://api.parallel.ai/v1/search';
   if (!parallelApiKey) return { provider: 'parallel_paid', status: 'parallel_paid_missing_key', url: endpoint, hits: [] };
 
@@ -2563,18 +1898,17 @@ async function adapterParallelPaid(query, { mode = 'auto', limit = 8, parallelAp
     };
   }
   const isWebMode = mode === 'web_discovery';
-  const parallelSearchMode = 'basic';
   const res = await discoverParallelWeb(query, {
     mode,
-    searchMode: parallelSearchMode,
+    searchMode: 'basic',
+    includeDomains,
+    from,
     ...(isWebMode ? {
       objective: `Find authoritative primary government, regulatory, standards, technical monograph, statistical dataset, institutional whitepaper, and official release pages for: ${query}. Exclude encyclopedias, blogs, forums, Zhihu, CSDN, and social media.`,
       searchQueries: [query],
     } : {}),
     maxResults: Math.min(10, Math.max(8, Number(limit) || 8)),
     apiKey: parallelApiKey,
-    allowPaid: true,
-    fallbackToMcp: false,
     signal,
     request,
     timeoutMs: Math.min(9000, Math.max(1000, timeoutMs)),
@@ -2631,87 +1965,7 @@ async function adapterParallelPaid(query, { mode = 'auto', limit = 8, parallelAp
   return { provider: 'parallel_paid', status: hits.length ? 'completed' : 'empty', url: endpoint, hits };
 }
 
-async function adapterExaMcp(query, { mode = 'auto', limit = 5, signal, request, timeoutMs }) {
-  const endpoint = 'https://mcp.exa.ai/mcp';
-  const isWebMode = mode === 'web_discovery';
-  const targetDomains = academicDomainsForMode(mode);
-  const domainListText = targetDomains.slice(0, 10).join(', ');
-  const scopedQuery = isWebMode
-    ? query
-    : `${query} (peer-reviewed paper DOI or official primary source: ${targetDomains.slice(0, 4).join(' OR ')})`;
-  const objective = isWebMode
-    ? `Find authoritative primary government, regulatory, standards, official technical monograph, statistical dataset, institutional report, and primary news/release sources for: ${query}. Exclude Wikipedia, Zhihu, CSDN, Baidu, Medium, Reddit, Quora, and non-authoritative UGC blogs.`
-    : `Rank peer-reviewed academic journal articles (with DOIs/PMIDs/arXiv IDs), preprints, and authoritative primary standards/registries from (${domainListText}) first for: ${query}. Exclude Wikipedia, Zhihu, CSDN, Baidu, Medium, Reddit, Quora, ResearchGate login walls, and non-authoritative blogs.`;
-  const res = await guardedJsonOrTextFetch('exa_mcp', endpoint, {
-    method: 'POST',
-    signal,
-    request,
-    timeoutMs,
-    maxBytes: 450 * 1024,
-    parseJson: false,
-    headers: {
-      'content-type': 'application/json',
-      accept: 'application/json, text/event-stream',
-    },
-    body: JSON.stringify({
-      jsonrpc: '2.0',
-      id: 1,
-      method: 'tools/call',
-      params: {
-        name: 'web_search_exa',
-        arguments: {
-          query: scopedQuery.slice(0, 1000),
-          objective,
-          numResults: Math.min(6, Math.max(3, limit)),
-        },
-      },
-    }),
-  });
-  if (!res.ok) return { provider: 'exa_mcp', status: res.status, url: endpoint, hits: [] };
-
-  const frames = parseParallelMcpMessages(res.text);
-  const envelope = frames.find(f => f?.id === 1) ?? frames[0];
-  if (envelope?.error || envelope?.result?.isError) {
-    return { provider: 'exa_mcp', status: 'exa_mcp_rpc_error', url: endpoint, hits: [] };
-  }
-
-  const blocks = (envelope?.result?.content ?? [])
-    .filter(b => b && (!b.type || b.type === 'text') && typeof b.text === 'string')
-    .map(b => b.text);
-
-  const hits = [];
-  for (const block of blocks) {
-    for (const part of block.split(/(?:^|\n)Title:\s+/).filter(Boolean)) {
-      const title = part.split('\n', 1)[0]?.trim();
-      const rawUrl = part.match(/^URL:\s+(https?:\/\/[^\s]+)/m)?.[1] ?? '';
-      if (!title || !isSafePublicUrl(rawUrl) || isWikipediaOrBlockedSource(rawUrl)) continue;
-      const pubDate = part.match(/^Published:\s+([^\n]+)/m)?.[1]?.trim() ?? '';
-      const excerpt = part.split(/\n(?:Highlights|Text):/i).slice(1).join(' ').trim().slice(0, 1800);
-      const ids = extractEmbeddedIdentifiers(rawUrl, `${title}\n${excerpt}`);
-      hits.push(normalizeCanonicalHit({
-        kind: 'web_discovery',
-        acquisition_level: 'discovery_only',
-        citable: false,
-        title,
-        authors: [],
-        year: parseYear(pubDate),
-        venue: null,
-        identifiers: ids,
-        canonical_url: rawUrl,
-        summary: excerpt,
-        sources_matched: ['exa_mcp'],
-      }));
-      if (hits.length >= limit) break;
-    }
-  }
-  return { provider: 'exa_mcp', status: hits.length ? 'completed' : 'empty', url: endpoint, hits };
-}
-
-function adapterExaMcpUrl() {
-  return 'https://mcp.exa.ai/mcp';
-}
-
-async function adapterExaPaid(query, { mode = 'auto', limit = 6, from, to, exaApiKey = '', exaKeyCooldownMs = 25000, signal, request, timeoutMs = 12000 }) {
+async function adapterExaPaid(query, { mode = 'auto', limit = 6, from, to, includeDomains = [], exaApiKey = '', exaKeyCooldownMs = 25000, signal, request, timeoutMs = 12000 }) {
   const endpoint = 'https://api.exa.ai/search';
   const exaPool = parseOrderedKeyPool(exaApiKey);
   if (!exaPool.length) return { provider: 'exa_paid', status: 'exa_missing_api_key', url: endpoint, hits: [] };
@@ -2750,6 +2004,7 @@ async function adapterExaPaid(query, { mode = 'auto', limit = 6, from, to, exaAp
       apiKey: picked.key,
       mode,
       type: 'auto',
+      includeDomains,
       limit: Math.min(10, Math.max(8, Number(limit) || 8)),
       from,
       to,
@@ -2910,60 +2165,6 @@ async function adapterBohrPaid(query, ctx) {
     url: res.url,
     hits,
   };
-}
-
-async function adapterGooglePatents(query, { limit = 6, signal, request, timeoutMs = 4500 } = {}) {
-  const cleaned = String(query ?? '')
-    .replace(/["“”'‘’`]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .split(' ')
-    .filter(Boolean)
-    .slice(0, 8)
-    .join('+');
-  if (!cleaned) {
-    return { provider: 'google_patents', status: 'empty', url: 'https://patents.google.com/xhr/query', hits: [] };
-  }
-  const url = `https://patents.google.com/xhr/query?url=${encodeURIComponent(`q=${cleaned}`)}`;
-  const res = await guardedJsonOrTextFetch('google_patents', url, {
-    signal,
-    request,
-    timeoutMs: Math.min(4500, timeoutMs),
-  });
-  if (!res.ok) return { provider: 'google_patents', status: res.status, url: res.url, hits: [] };
-
-  const clusters = Array.isArray(res.payload?.results?.cluster) ? res.payload.results.cluster : [];
-  const hits = [];
-  for (const cl of clusters) {
-    for (const item of (Array.isArray(cl?.result) ? cl.result : [])) {
-      const pat = item?.patent;
-      if (!pat || typeof pat !== 'object') continue;
-      const pubNum = String(pat.publication_number ?? '').trim()
-        || (/patent\/([A-Z]{2}[A-Z0-9]+)/i.exec(String(item.id ?? ''))?.[1] ?? '');
-      const title = stripXmlTags(String(pat.title ?? ''));
-      if (!pubNum || !title) continue;
-      const snippet = stripXmlTags(String(pat.snippet ?? ''));
-      const assignee = stripXmlTags(String(pat.assignee ?? ''));
-      const pubDate = pat.publication_date ?? '';
-      hits.push(normalizeCanonicalHit({
-        kind: 'patent',
-        acquisition_level: snippet.length >= 60 ? 'bibliographic_abstract' : 'bibliographic_metadata',
-        citable: true,
-        title: `${pubNum}: ${title}`,
-        authors: assignee ? [assignee] : [],
-        year: parseYear(pubDate),
-        venue: 'Google Patents',
-        identifiers: {},
-        canonical_url: `https://patents.google.com/patent/${encodeURIComponent(pubNum)}/en`,
-        summary: snippet,
-        structured_fields: { patent_id: pubNum, assignee: assignee || null },
-        sources_matched: ['google_patents'],
-      }));
-      if (hits.length >= limit) break;
-    }
-    if (hits.length >= limit) break;
-  }
-  return { provider: 'google_patents', status: hits.length ? 'completed' : 'empty', url: res.url, hits };
 }
 
 // ============================================================================
@@ -3441,7 +2642,7 @@ function hitRelevance(hit, queryPlan) {
   const relevant = terms.length >= 4
     ? (!genericOnly && strongMatched.length >= 1 && (strongTitleMatched.length > 0 || coverage >= 0.36))
     : (!genericOnly && (titleMatched.length > 0 || coverage >= 0.5 || (coverage >= 0.25 && summary.length >= 120)));
-  if (!relevant && (hit?.sources_matched ?? []).includes('bohr_paid') && hit?.citable !== false) {
+  if (!relevant && (hit?.sources_matched ?? []).some(s => s === 'bohr_paid' || s === 'exa_paid' || s === 'parallel_paid') && hit?.citable !== false) {
     const upstream = hit?.upstream_relevance_score;
     if ((Number.isFinite(upstream) && upstream >= 60) || (queryPlan?.expansion?.cjk_detected && summary.length >= 80)) {
       return {
@@ -3703,10 +2904,6 @@ function isProviderCooledDown(provider) {
     const eStats = getExaSearchStats();
     if (eStats?.taskBudgetOpen) return true;
   }
-  if (provider === 'parallel_mcp') {
-    const pState = getParallelMcpCircuitState();
-    if (pState?.quotaOpen || pState?.inCooldown) return true;
-  }
   if (provider === 'parallel_paid') {
     const pState = getParallelPaidCircuitState();
     if (pState?.quotaOpen || pState?.inCooldown || pState?.taskBudgetOpen) return true;
@@ -3716,7 +2913,7 @@ function isProviderCooledDown(provider) {
   return Boolean(st.quotaOpen || Date.now() < st.cooldownUntil);
 }
 
-export function planProvidersForMode(effectiveMode, { hasOpenAlexKey = false, hasBohrKey = false, hasExaKey = false, hasParallelKey = false, hasCjkQuery = false, query = '' } = {}) {
+export function planProvidersForMode(effectiveMode, { hasOpenAlexKey = false, hasBohrKey = false, hasExaKey = false, hasParallelKey = false, hasCjkQuery = false } = {}) {
   const hasPoliteEmail = Boolean(politeContactEmail());
   const hasAnyPaidSearch = Boolean(hasBohrKey || hasExaKey || hasParallelKey);
   const tierScore = p => {
@@ -3732,240 +2929,112 @@ export function planProvidersForMode(effectiveMode, { hasOpenAlexKey = false, ha
       ? list
       : [...list.filter(p => p !== 'openalex'), ...list.filter(p => p === 'openalex')]
   );
-  const isStandardQuery = /\b(?:rfc|ietf|w3c|nist|iso|iec|ieee|gb\/t|http\/3|quic|webauthn|tls)\b/i.test(String(query ?? ''));
   let plan;
   if (hasBohrKey) {
     const secondaryPaid = hasExaKey ? ['exa_paid'] : hasParallelKey ? ['parallel_paid'] : [];
     const extraPaid = hasExaKey && hasParallelKey ? ['parallel_paid'] : [];
     switch (effectiveMode) {
       case 'clinical_trial':
-        plan = { primary: ['bohr_paid', 'clinicaltrials_v2'], fallback: [...secondaryPaid, ...extraPaid, 'openalex', 'ncbi_eutils', 'crossref', 'europe_pmc'], includeAnchors: false };
-        break;
-      case 'chemical':
-        plan = { primary: ['bohr_paid', 'pubchem_chembl'], fallback: [...secondaryPaid, ...extraPaid, 'openalex', 'ncbi_eutils', 'crossref', 'europe_pmc'], includeAnchors: false };
-        break;
-      case 'patents_standards':
-        plan = isStandardQuery
-          ? { primary: ['bohr_paid', 'ietf'], fallback: [...secondaryPaid, ...extraPaid, 'openalex', 'crossref', 'datacite'], includeAnchors: false }
-          : { primary: ['bohr_paid', 'europe_pmc_patents'], fallback: [...secondaryPaid, ...extraPaid, 'openalex', 'crossref', 'google_patents', 'datacite'], includeAnchors: false };
+        plan = { primary: ['bohr_paid', 'clinicaltrials_v2'], fallback: [...secondaryPaid, ...extraPaid, 'openalex', 'ncbi_eutils', 'crossref', 'europe_pmc'] };
         break;
       case 'cs_physics':
-        plan = { primary: ['bohr_paid', hasOpenAlexKey ? 'openalex' : 'arxiv'], fallback: [...secondaryPaid, ...extraPaid, 'openalex', 'crossref', 'arxiv', 'hal', 'openaire'], includeAnchors: false };
-        break;
-      case 'econ_policy':
-        plan = { primary: ['bohr_paid', hasOpenAlexKey ? 'openalex' : 'worldbank'], fallback: [...secondaryPaid, ...extraPaid, 'openalex', 'crossref', 'worldbank', 'openaire', 'hal'], includeAnchors: false };
+        plan = { primary: ['bohr_paid', hasOpenAlexKey ? 'openalex' : 'arxiv'], fallback: [...secondaryPaid, ...extraPaid, 'openalex', 'crossref', 'arxiv'] };
         break;
       default:
         plan = {
           primary: ['bohr_paid', ...(secondaryPaid.length ? secondaryPaid : [hasOpenAlexKey ? 'openalex' : 'crossref'])],
-          fallback: [...extraPaid, 'openalex', 'ncbi_eutils', 'crossref', 'europe_pmc', 'arxiv', 'hal', 'datacite'],
-          includeAnchors: false,
+          fallback: [...extraPaid, 'openalex', 'ncbi_eutils', 'crossref', 'europe_pmc', 'arxiv'],
         };
         break;
     }
   } else if (hasExaKey && hasParallelKey) {
     switch (effectiveMode) {
       case 'clinical_trial':
-        plan = { primary: ['clinicaltrials_v2', 'exa_paid'], fallback: ['parallel_paid', 'openalex', 'ncbi_eutils', 'crossref', 'europe_pmc'], includeAnchors: false };
-        break;
-      case 'chemical':
-        plan = { primary: ['pubchem_chembl', 'exa_paid'], fallback: ['parallel_paid', 'openalex', 'ncbi_eutils', 'crossref', 'europe_pmc'], includeAnchors: false };
-        break;
-      case 'patents_standards':
-        plan = isStandardQuery
-          ? { primary: ['parallel_paid', 'ietf'], fallback: ['exa_paid', 'openalex', 'crossref', 'datacite'], includeAnchors: false }
-          : { primary: ['parallel_paid', 'europe_pmc_patents'], fallback: ['exa_paid', 'openalex', 'crossref', 'google_patents', 'datacite'], includeAnchors: false };
+        plan = { primary: ['clinicaltrials_v2', 'exa_paid'], fallback: ['parallel_paid', 'openalex', 'ncbi_eutils', 'crossref', 'europe_pmc'] };
         break;
       case 'web_discovery':
-        plan = { primary: ['parallel_paid', 'exa_paid'], fallback: ['openalex', 'crossref', 'ncbi_eutils', 'europe_pmc', 'datacite'], includeAnchors: false };
-        break;
-      case 'biomed':
-        plan = { primary: ['exa_paid', 'parallel_paid'], fallback: ['openalex', 'ncbi_eutils', 'crossref', 'europe_pmc'], includeAnchors: false };
+      case 'patents_standards':
+        plan = { primary: ['parallel_paid', 'exa_paid'], fallback: ['openalex', 'crossref', 'ncbi_eutils', 'europe_pmc'] };
         break;
       case 'cs_physics':
-        plan = { primary: ['exa_paid', 'parallel_paid'], fallback: ['openalex', 'crossref', 'arxiv', 'hal', 'openaire'], includeAnchors: false };
+        plan = { primary: ['exa_paid', 'parallel_paid'], fallback: ['openalex', 'crossref', 'arxiv'] };
         break;
-      case 'econ_policy':
-        plan = { primary: ['exa_paid', 'parallel_paid'], fallback: ['openalex', 'crossref', 'worldbank', 'openaire', 'hal'], includeAnchors: false };
-        break;
-      case 'materials_chem':
-      case 'methodology':
-        plan = { primary: ['exa_paid', 'parallel_paid'], fallback: ['openalex', 'crossref', 'ncbi_eutils', 'europe_pmc', 'openaire', 'hal', 'datacite'], includeAnchors: false };
-        break;
-      case 'auto':
       default:
-        plan = {
-          primary: ['exa_paid', 'parallel_paid'],
-          fallback: ['openalex', 'crossref', 'ncbi_eutils', 'europe_pmc', 'arxiv', 'hal', 'datacite'],
-          includeAnchors: false,
-        };
+        plan = { primary: ['exa_paid', 'parallel_paid'], fallback: ['openalex', 'crossref', 'ncbi_eutils', 'europe_pmc', 'arxiv'] };
         break;
     }
   } else if (hasExaKey || hasParallelKey) {
     const paid = hasExaKey ? 'exa_paid' : 'parallel_paid';
     switch (effectiveMode) {
       case 'clinical_trial':
-        plan = { primary: ['clinicaltrials_v2', paid], fallback: ['openalex', 'ncbi_eutils', 'crossref', 'europe_pmc'], includeAnchors: false };
-        break;
-      case 'chemical':
-        plan = { primary: ['pubchem_chembl', paid], fallback: ['openalex', 'ncbi_eutils', 'crossref', 'europe_pmc'], includeAnchors: false };
-        break;
-      case 'patents_standards':
-        plan = isStandardQuery
-          ? { primary: [paid, 'ietf'], fallback: ['openalex', 'crossref', 'datacite'], includeAnchors: false }
-          : { primary: [paid, 'europe_pmc_patents'], fallback: ['openalex', 'crossref', 'google_patents', 'datacite'], includeAnchors: false };
-        break;
-      case 'web_discovery':
-        plan = { primary: [paid, 'crossref'], fallback: ['openalex', 'ncbi_eutils', 'europe_pmc', 'datacite'], includeAnchors: false };
+        plan = { primary: ['clinicaltrials_v2', paid], fallback: ['openalex', 'ncbi_eutils', 'crossref', 'europe_pmc'] };
         break;
       case 'biomed':
-        plan = { primary: [paid, hasOpenAlexKey ? 'openalex' : 'ncbi_eutils'], fallback: ['openalex', 'ncbi_eutils', 'crossref', 'europe_pmc'], includeAnchors: false };
+      case 'chemical':
+        plan = { primary: [paid, hasOpenAlexKey ? 'openalex' : 'ncbi_eutils'], fallback: ['openalex', 'ncbi_eutils', 'crossref', 'europe_pmc'] };
         break;
       case 'cs_physics':
-        plan = { primary: [paid, hasOpenAlexKey ? 'openalex' : 'arxiv'], fallback: ['openalex', 'crossref', 'arxiv', 'hal', 'openaire'], includeAnchors: false };
+        plan = { primary: [paid, hasOpenAlexKey ? 'openalex' : 'arxiv'], fallback: ['openalex', 'crossref', 'arxiv'] };
         break;
-      case 'econ_policy':
-        plan = { primary: [paid, hasOpenAlexKey ? 'openalex' : 'worldbank'], fallback: ['openalex', 'crossref', 'worldbank', 'openaire', 'hal'], includeAnchors: false };
-        break;
-      case 'materials_chem':
-      case 'methodology':
-        plan = { primary: [paid, hasOpenAlexKey ? 'openalex' : 'crossref'], fallback: ['openalex', 'crossref', 'ncbi_eutils', 'europe_pmc', 'openaire', 'hal', 'datacite'], includeAnchors: false };
-        break;
-      case 'auto':
       default:
-        plan = {
-          primary: [paid, hasOpenAlexKey ? 'openalex' : 'crossref'],
-          fallback: ['openalex', 'crossref', 'ncbi_eutils', 'europe_pmc', 'arxiv', 'hal', 'datacite'],
-          includeAnchors: false,
-        };
+        plan = { primary: [paid, hasOpenAlexKey ? 'openalex' : 'crossref'], fallback: ['openalex', 'crossref', 'ncbi_eutils', 'europe_pmc', 'arxiv'] };
         break;
     }
   } else {
     switch (effectiveMode) {
       case 'biomed':
+      case 'chemical':
         plan = {
           primary: hasOpenAlexKey ? ['openalex', 'ncbi_eutils'] : ['ncbi_eutils', 'crossref', 'europe_pmc'],
-          fallback: ['crossref', 'europe_pmc', 'openalex', 'parallel_mcp'],
-          includeAnchors: false,
-        };
-        break;
-      case 'materials_chem':
-        plan = {
-          primary: ['openalex', 'crossref'],
-          fallback: ['europe_pmc', 'parallel_mcp', 'openaire', 'hal', 'datacite'],
-          includeAnchors: false,
+          fallback: ['crossref', 'europe_pmc', 'openalex'],
         };
         break;
       case 'cs_physics':
         plan = {
           primary: ['arxiv', 'openalex'],
-          fallback: ['crossref', 'hal', 'openaire', 'parallel_mcp'],
-          includeAnchors: false,
-        };
-        break;
-      case 'econ_policy':
-        plan = {
-          primary: ['openalex', 'worldbank'],
-          fallback: ['crossref', 'openaire', 'hal', 'parallel_mcp'],
-          includeAnchors: false,
+          fallback: ['crossref', 'europe_pmc'],
         };
         break;
       case 'clinical_trial':
         plan = {
           primary: ['clinicaltrials_v2', 'ncbi_eutils', 'europe_pmc', 'crossref'],
           fallback: ['openalex', 'europe_pmc', 'crossref'],
-          includeAnchors: false,
         };
         break;
-      case 'chemical':
-        plan = {
-          primary: ['pubchem_chembl', 'openalex'],
-          fallback: ['ncbi_eutils', 'crossref', 'europe_pmc'],
-          includeAnchors: false,
-        };
-        break;
-      case 'patents_standards':
-        plan = isStandardQuery
-          ? {
-              primary: ['ietf', 'crossref', 'parallel_mcp'],
-              fallback: ['openalex', 'datacite', 'exa_mcp'],
-              includeAnchors: false,
-            }
-          : {
-              primary: ['europe_pmc_patents', 'google_patents', 'crossref', 'parallel_mcp'],
-              fallback: ['europe_pmc', 'datacite', 'openalex', 'exa_mcp'],
-              includeAnchors: false,
-            };
-        break;
-      case 'web_discovery':
-        plan = {
-          primary: ['crossref', 'parallel_mcp', 'exa_mcp'],
-          fallback: ['europe_pmc', 'openalex', 'datacite'],
-          includeAnchors: false,
-        };
-        break;
-      case 'methodology':
-        plan = {
-          primary: ['openalex', 'crossref'],
-          fallback: ['ncbi_eutils', 'hal', 'openaire'],
-          includeAnchors: false,
-        };
-        break;
-      case 'auto':
       default:
         plan = {
-          primary: hasCjkQuery
-            ? ['crossref', 'parallel_mcp', 'openalex', 'exa_mcp']
-            : ['openalex', 'crossref'],
-          fallback: ['parallel_mcp', 'exa_mcp', 'ncbi_eutils', 'arxiv', 'europe_pmc', 'hal', 'datacite'],
-          includeAnchors: false,
+          primary: hasCjkQuery ? ['crossref', 'openalex', 'europe_pmc'] : ['openalex', 'crossref'],
+          fallback: ['ncbi_eutils', 'europe_pmc', 'arxiv'],
         };
         break;
     }
   }
   let primaryList = [...plan.primary];
-  let extraFallback = [];
-  if (!hasBohrKey && !(hasExaKey && hasParallelKey) && hasCjkQuery && ['auto', 'biomed', 'materials_chem', 'econ_policy', 'methodology'].includes(effectiveMode)) {
-    if (hasParallelKey && hasOpenAlexKey) {
-      const rest = primaryList.filter(p => p !== 'parallel_paid' && p !== 'openalex');
-      primaryList = ['parallel_paid', 'openalex', ...rest];
-    } else if (hasParallelKey) {
-      const rest = primaryList.filter(p => p !== 'parallel_paid' && p !== 'crossref');
-      primaryList = ['parallel_paid', 'crossref', ...rest];
-    } else if (hasExaKey && hasOpenAlexKey) {
-      const rest = primaryList.filter(p => p !== 'exa_paid' && p !== 'openalex');
-      primaryList = ['exa_paid', 'openalex', ...rest];
+  if (!hasBohrKey && !(hasExaKey && hasParallelKey) && hasCjkQuery) {
+    if (hasParallelKey) {
+      const firstFree = hasOpenAlexKey ? 'openalex' : 'crossref';
+      primaryList = ['parallel_paid', firstFree, ...primaryList.filter(p => p !== 'parallel_paid' && p !== firstFree)];
     } else if (hasExaKey) {
-      const rest = primaryList.filter(p => p !== 'exa_paid' && p !== 'crossref');
-      primaryList = ['exa_paid', 'crossref', ...rest];
-    } else if (hasOpenAlexKey) {
-      const rest = primaryList.filter(p => p !== 'openalex' && p !== 'crossref');
-      primaryList = ['openalex', 'crossref', ...rest];
-    } else {
-      const rest = primaryList.filter(p => p !== 'crossref' && p !== 'parallel_mcp');
-      primaryList = ['crossref', 'parallel_mcp', ...rest];
+      const firstFree = hasOpenAlexKey ? 'openalex' : 'crossref';
+      primaryList = ['exa_paid', firstFree, ...primaryList.filter(p => p !== 'exa_paid' && p !== firstFree)];
     }
   } else if (hasBohrKey && hasCjkQuery) {
-    const rest = primaryList.filter(p => p !== 'bohr_paid');
-    primaryList = ['bohr_paid', ...rest];
+    primaryList = ['bohr_paid', ...primaryList.filter(p => p !== 'bohr_paid')];
   }
   if (!hasAnyPaidSearch) {
     primaryList = orderWithKeylessOpenAlex(primaryList);
   }
   const primarySet = new Set(primaryList);
-  let fallbackList = [...new Set([...extraFallback, ...plan.fallback])].filter(p => !primarySet.has(p));
+  let fallbackList = [...new Set(plan.fallback)].filter(p => !primarySet.has(p));
   if (hasBohrKey || hasExaKey || hasParallelKey || hasOpenAlexKey) {
-    const keepRegistryOrder = effectiveMode === 'econ_policy' && !hasAnyPaidSearch;
-    if (!keepRegistryOrder) {
-      fallbackList = [...fallbackList].sort((a, b) => tierScore(b) - tierScore(a));
-    }
+    fallbackList = [...fallbackList].sort((a, b) => tierScore(b) - tierScore(a));
   } else {
     fallbackList = orderWithKeylessOpenAlex(fallbackList);
   }
   return {
     primary: primaryList,
     fallback: fallbackList,
-    includeAnchors: plan.includeAnchors,
+    includeAnchors: false,
   };
 }
 
@@ -3998,30 +3067,10 @@ async function runNamedProvider(name, query, ctx) {
       return adapterNcbiEutils(query, ctx);
     case 'europe_pmc':
       return adapterEuropePmc(query, ctx);
-    case 'europe_pmc_patents':
-      return adapterEuropePmc(query, { ...ctx, sourceFilter: 'SRC:PAT' });
     case 'arxiv':
       return adapterArxiv(query, ctx);
-    case 'openaire':
-      return adapterOpenAire(query, ctx);
-    case 'datacite':
-      return adapterDataCite(query, ctx);
-    case 'hal':
-      return adapterHal(query, ctx);
     case 'clinicaltrials_v2':
       return adapterClinicalTrials(query, ctx);
-    case 'pubchem_chembl':
-      return adapterPubChemAndChembl(query, ctx);
-    case 'ietf':
-      return adapterIetfRfc(query, ctx);
-    case 'worldbank':
-      return adapterWorldBank(query, ctx);
-    case 'parallel_mcp':
-      return adapterParallelMcp(query, ctx);
-    case 'exa_mcp':
-      return adapterExaMcp(query, ctx);
-    case 'google_patents':
-      return adapterGooglePatents(query, ctx);
     default:
       return { provider: name, status: 'unsupported_provider', url: '', hits: [] };
   }
@@ -4038,6 +3087,7 @@ export async function federatedSearch(params = {}, options = {}) {
     published_from: from,
     published_to: to,
     enrich_oa: enrichOa = false,
+    include_domains: paramIncludeDomains,
     use_advanced: paramUseAdvanced = false,
     depth: paramDepth = 'standard',
     query_plan: paramQueryPlan,
@@ -4056,8 +3106,6 @@ export async function federatedSearch(params = {}, options = {}) {
   const {
     signal,
     request = fetch,
-    dbPath,
-    enableMethodologyAnchors = false,
     enableJitter = false,
     jitterMaxMs = 500,
     providerTimeoutMs = null,
@@ -4066,11 +3114,12 @@ export async function federatedSearch(params = {}, options = {}) {
     depth: optionDepth,
     queryPlan: optionQueryPlan,
     cache: cacheEnabled = true,
-    openalexApiKey = process.env.OPENALEX_API_KEYS?.trim() || process.env.OPENALEX_API_KEY?.trim() || '',
+    openalexApiKey = process.env.BEAR_OPENALEX_API_KEYS?.trim() || process.env.OPENALEX_API_KEYS?.trim() || process.env.OPENALEX_API_KEY?.trim() || '',
     bohrApiKey = process.env.BEAR_BOHRIUM_ACCESS_KEY?.trim() || process.env.BOHR_ACCESS_KEY?.trim() || '',
-    exaApiKey = process.env.EXA_API_KEYS?.trim() || process.env.EXA_API_KEY?.trim() || '',
-    parallelApiKey = process.env.PARALLEL_API_KEYS?.trim() || process.env.PARALLEL_API_KEY?.trim() || '',
-    s2ApiKey = process.env.S2_API_KEYS?.trim() || process.env.S2_API_KEY?.trim() || '',
+    exaApiKey = process.env.BEAR_EXA_API_KEYS?.trim() || process.env.EXA_API_KEYS?.trim() || process.env.EXA_API_KEY?.trim() || '',
+    parallelApiKey = process.env.BEAR_PARALLEL_API_KEYS?.trim() || process.env.PARALLEL_API_KEYS?.trim() || process.env.PARALLEL_API_KEY?.trim() || '',
+    s2ApiKey = process.env.BEAR_S2_API_KEYS?.trim() || process.env.S2_API_KEYS?.trim() || process.env.S2_API_KEY?.trim() || '',
+    includeDomains: optionIncludeDomains,
     exaKeyCooldownMs = 25000,
     useAdvanced: optionUseAdvanced = false,
     bohr: bohrOptions = {},
@@ -4078,6 +3127,8 @@ export async function federatedSearch(params = {}, options = {}) {
     stateRoot = null,
     runScope = 'default',
   } = options ?? {};
+  const rawIncludeDomains = Array.isArray(optionIncludeDomains) ? optionIncludeDomains : (Array.isArray(paramIncludeDomains) ? paramIncludeDomains : []);
+  const cleanIncludeDomains = rawIncludeDomains.map(d => String(d ?? '').trim()).filter(Boolean).slice(0, 64);
   const useAdvanced = Boolean(paramUseAdvanced || optionUseAdvanced);
   const bohrPolicy = bohrOptions?.policy === 'primary' ? 'primary' : 'gap_or_deep';
 
@@ -4143,18 +3194,17 @@ export async function federatedSearch(params = {}, options = {}) {
   }
 
   const effectiveMode = queryPlan.mode;
-  const explicitAnchor = Array.isArray(explicitProviders) && explicitProviders.includes('methodology_anchors');
   const hasOpenAlexKey = Boolean(String(openalexApiKey ?? '').trim());
   const hasBohrKey = Boolean(String(bohrApiKey ?? '').trim());
   const hasExaKey = Boolean(String(exaApiKey ?? '').trim());
   const hasParallelKey = Boolean(String(parallelApiKey ?? '').trim());
   const plan = Array.isArray(explicitProviders)
     ? {
-        primary: explicitProviders.filter(p => p !== 'methodology_anchors'),
+        primary: [...explicitProviders],
         fallback: [],
-        includeAnchors: explicitAnchor,
+        includeAnchors: false,
       }
-    : planProvidersForMode(effectiveMode, { hasOpenAlexKey, hasBohrKey, hasExaKey, hasParallelKey, hasCjkQuery: /[\u4e00-\u9fff]/.test(cleanQuery), query: cleanQuery });
+    : planProvidersForMode(effectiveMode, { hasOpenAlexKey, hasBohrKey, hasExaKey, hasParallelKey, hasCjkQuery: /[\u4e00-\u9fff]/.test(cleanQuery) });
 
   const isWebDiscovery = effectiveMode === 'web_discovery';
   const resolvedTotalTimeoutMs = isWebDiscovery
@@ -4186,6 +3236,7 @@ export async function federatedSearch(params = {}, options = {}) {
     runScope,
     exaApiKey: String(exaApiKey ?? '').trim(),
     parallelApiKey: String(parallelApiKey ?? '').trim(),
+    includeDomains: cleanIncludeDomains,
     s2ApiKey: String(s2ApiKey ?? '').trim(),
     ncbiApiKey: options.ncbiApiKey || '',
     exaKeyCooldownMs,
@@ -4195,14 +3246,13 @@ export async function federatedSearch(params = {}, options = {}) {
   const discoveries = new Map();
   const providerDiagnostics = [];
   const providersQueried = [];
-  let harvestedSeeds = { dois: [], pmids: [], rfcs: [] };
 
   // 1. Run a bounded initial batch, then fill observed evidence gaps. Provider
   // order comes from the domain route intersected with the caller's allow set;
   // an empty intersection is handled before this function and never falls back.
   let providerTasks = [];
   const depthPolicy = DEPTH_POLICY[depth];
-  const routedProviders = [...new Set([...plan.primary, ...plan.fallback])].filter(provider => provider !== 'methodology_anchors');
+  const routedProviders = [...new Set([...plan.primary, ...plan.fallback])];
   const healthyProviders = routedProviders.filter(provider => !isProviderCooledDown(provider));
   const cooledProviders = routedProviders.filter(provider => isProviderCooledDown(provider));
   const orderedProviders = [...healthyProviders, ...cooledProviders];
@@ -4225,7 +3275,7 @@ export async function federatedSearch(params = {}, options = {}) {
     && initialProviders.includes('parallel_paid')
     && !isProviderCooledDown('exa_paid');
 
-  const canUseBaseCache = useCache && !initialProviders.some(isAdvancedProvider);
+  const canUseBaseCache = useCache && !initialProviders.some(isAdvancedProvider) && cleanIncludeDomains.length === 0;
   const baseCacheKey = JSON.stringify({
     reqTag: requestCacheTag(request),
     exactTitle,
@@ -4241,8 +3291,6 @@ export async function federatedSearch(params = {}, options = {}) {
     limit: boundedLimit,
     freeQueue: providerQueue.filter(p => !isAdvancedProvider(p)),
     initialProviderLimit: options.initialProviderLimit ?? null,
-    enableMethodologyAnchors: Boolean(enableMethodologyAnchors),
-    dbPath: dbPath ?? null,
   });
 
   let usedBaseCache = false;
@@ -4254,11 +3302,6 @@ export async function federatedSearch(params = {}, options = {}) {
       providerDiagnostics.push(...cachedEntry.diagnostics.map(d => ({ ...d })));
       providersQueried.push(...cachedEntry.providersQueried);
       for (const [k, vals] of cachedEntry.discoveries) discoveries.set(k, new Set(vals));
-      harvestedSeeds = {
-        dois: [...(cachedEntry.harvestedSeeds?.dois ?? [])],
-        pmids: [...(cachedEntry.harvestedSeeds?.pmids ?? [])],
-        rfcs: [...(cachedEntry.harvestedSeeds?.rfcs ?? [])],
-      };
       usedBaseCache = true;
       usedBaseCacheStep3Done = Boolean(cachedEntry.step3Done);
     } else {
@@ -4274,18 +3317,10 @@ export async function federatedSearch(params = {}, options = {}) {
       ? (queryPlan.original_query?.trim() || cleanQuery)
       : queryForTask();
     providersQueried.push(provider);
-    let promise;
-    if (provider === 'mediawiki_seed') {
-      promise = harvestMediaWikiSeedIdentifiers(providerQuery, { ...ctx, timeoutMs: Math.min(2500, ctx.timeoutMs) }).then(seedRes => {
-        harvestedSeeds = seedRes;
-        return { provider, status: seedRes.status, url: 'https://en.wikipedia.org/w/api.php', hits: [] };
-      });
-    } else {
-      const providerCtx = provider === 'openalex' && openalexPairedWithFastWeb
-        ? { ...ctx, timeoutMs: Math.min(5000, ctx.timeoutMs) }
-        : (provider === 'parallel_paid' ? { ...ctx, pairedWithExa: parallelPaidWithExa } : ctx);
-      promise = runNamedProvider(provider, providerQuery, providerCtx);
-    }
+    const providerCtx = provider === 'openalex' && openalexPairedWithFastWeb
+      ? { ...ctx, timeoutMs: Math.min(5000, ctx.timeoutMs) }
+      : (provider === 'parallel_paid' ? { ...ctx, pairedWithExa: parallelPaidWithExa } : ctx);
+    const promise = runNamedProvider(provider, providerQuery, providerCtx);
     providerTasks.push({ provider, query: providerQuery, promise, fallback });
   };
 
@@ -4343,33 +3378,6 @@ export async function federatedSearch(params = {}, options = {}) {
   };
 
   if (!usedBaseCache) {
-    const anchorsConfiguredAvailable = Boolean(enableMethodologyAnchors === true && typeof dbPath === 'string' && dbPath.trim() && existsSync(dbPath));
-    if (mode === 'methodology' || explicitAnchor) {
-      if (anchorsConfiguredAvailable) {
-        const inferredDiscipline = discipline ?? DISCIPLINE_ALIASES[effectiveMode] ?? undefined;
-        providersQueried.push('methodology_anchors');
-        providerTasks.push({
-          provider: 'methodology_anchors',
-          query: cleanQuery,
-          promise: searchMethodologyAnchors(cleanQuery, {
-            dbPath,
-            discipline: inferredDiscipline,
-            limit: mode === 'methodology'
-              ? (boundedLimit >= 4 ? Math.min(Math.max(4, Math.ceil(boundedLimit * 0.6)), boundedLimit - 2, 8) : boundedLimit)
-              : Math.min(4, boundedLimit),
-            signal: effectiveSignal,
-          }).then(hits => ({
-            provider: 'methodology_anchors',
-            status: hits.length ? 'completed' : 'empty',
-            url: 'sqlite://methodology-anchors',
-            hits,
-          })),
-        });
-      } else {
-        providerDiagnostics.push({ provider: 'methodology_anchors', status: 'unavailable', reason_code: 'local_sqlite_unavailable', hit_count: 0 });
-      }
-    }
-
     // Exact DOI fast path: resolve via direct DOI filter / works/{doi} with non-tripping early exit.
     let ranExactDoiFastPath = false;
     if (effectiveRequestedDoi && !preprintServer) {
@@ -4415,7 +3423,7 @@ export async function federatedSearch(params = {}, options = {}) {
 
     const queriedInitialSet = new Set(ranExactDoiFastPath ? ['openalex', 'crossref'].filter(p => providerQueue.includes(p)) : initialProviders);
     const remainingProviders = providerQueue.filter(provider => !queriedInitialSet.has(provider));
-    const abstractRichProviders = ['openalex', 'ncbi_eutils', 'europe_pmc', 'arxiv', 'crossref', 'openaire', 'hal', 'datacite'];
+    const abstractRichProviders = ['openalex', 'ncbi_eutils', 'europe_pmc', 'arxiv', 'crossref'];
     let gapRounds = 0;
     let extraVariantRounds = 0;
     while (gapRounds < depthPolicy.max_rounds && !effectiveSignal?.aborted) {
@@ -4444,7 +3452,7 @@ export async function federatedSearch(params = {}, options = {}) {
         const batch = remainingProviders.splice(0, depthPolicy.batch_size);
         for (const provider of batch) addProviderTask(provider, true);
       } else if (!keepExactQuery && extraVariantRounds < depthPolicy.max_rounds && queryPlan.variants.length) {
-        const provider = initialProviders.find(candidate => candidate !== 'mediawiki_seed' && candidate !== 'methodology_anchors' && !isAdvancedProvider(candidate));
+        const provider = initialProviders.find(candidate => !isAdvancedProvider(candidate));
         if (!provider) break;
         addProviderTask(provider, true);
         extraVariantRounds++;
@@ -4458,14 +3466,13 @@ export async function federatedSearch(params = {}, options = {}) {
 
     // Cache ONLY pure free-source base discovery hits (before paperSession/paid merge) with 10-min TTL.
     if (canUseBaseCache && !effectiveSignal?.aborted) {
-      const liveDiagnostics = providerDiagnostics.filter(d => !(d.provider === 'methodology_anchors' && d.status === 'unavailable'));
-      const hasTransientIssue = liveDiagnostics.some(d =>
+      const hasTransientIssue = providerDiagnostics.some(d =>
         /cooldown|429|timeout|error|busy|aborted|rejected|invalid|401|402|403|quota|auth|5\d\d/i.test(String(d.status ?? ''))
       );
       const allCleanEmpty = collectedHits.length === 0
-        && liveDiagnostics.length > 0
+        && providerDiagnostics.length > 0
         && !hasTransientIssue
-        && liveDiagnostics.every(d => d.status === 'completed' || d.status === 'empty' || d.status === 'early_exit_cancelled');
+        && providerDiagnostics.every(d => d.status === 'completed' || d.status === 'empty' || d.status === 'early_exit_cancelled');
       const ttlMs = collectedHits.length > 0 ? 600_000 : (allCleanEmpty ? 300_000 : 20_000);
       if (searchQueryCache.size >= 96) {
         searchQueryCache.delete(searchQueryCache.keys().next().value);
@@ -4475,11 +3482,6 @@ export async function federatedSearch(params = {}, options = {}) {
         diagnostics: providerDiagnostics.map(d => ({ ...d })),
         providersQueried: [...providersQueried],
         discoveries: [...discoveries.entries()].map(([k, s]) => [k, [...s]]),
-        harvestedSeeds: {
-          dois: [...(harvestedSeeds.dois ?? [])],
-          pmids: [...(harvestedSeeds.pmids ?? [])],
-          rfcs: [...(harvestedSeeds.rfcs ?? [])],
-        },
         expiresAt: Date.now() + ttlMs,
       });
     }
@@ -4559,22 +3561,20 @@ export async function federatedSearch(params = {}, options = {}) {
   const knownVerifiedDois = new Set(
     collectedHits.filter(h => hasCompleteBib(h) && h.identifiers.doi).map(h => h.identifiers.doi),
   );
-  const candidateDoisToVerify = [...new Set([
-    ...collectedHits
+  const candidateDoisToVerify = [...new Set(
+    collectedHits
       .filter(h => !hasCompleteBib(h) && h.identifiers.doi)
       .map(h => h.identifiers.doi),
-    ...harvestedSeeds.dois,
-  ])].filter(d => d && !knownVerifiedDois.has(d));
+  )].filter(d => d && !knownVerifiedDois.has(d));
 
   const knownVerifiedPmids = new Set(
     collectedHits.filter(h => hasCompleteBib(h) && h.identifiers.pmid).map(h => h.identifiers.pmid),
   );
-  const candidatePmidsToVerify = [...new Set([
-    ...collectedHits
+  const candidatePmidsToVerify = [...new Set(
+    collectedHits
       .filter(h => !hasCompleteBib(h) && h.identifiers.pmid)
       .map(h => h.identifiers.pmid),
-    ...harvestedSeeds.pmids,
-  ])].filter(p => p && !knownVerifiedPmids.has(p));
+  )].filter(p => p && !knownVerifiedPmids.has(p));
 
   if (!(usedBaseCacheStep3Done && reused.length === 0 && paidAttempts.length === 0) && (candidateDoisToVerify.length > 0 || candidatePmidsToVerify.length > 0) && !effectiveSignal?.aborted) {
     const allowedUpgradeProviders = Array.isArray(explicitProviders) ? new Set(explicitProviders) : null;

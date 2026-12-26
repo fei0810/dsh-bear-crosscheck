@@ -9,7 +9,6 @@ import { fileURLToPath } from 'node:url';
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const LINE_EXEMPT = new Set([
   'src/search/federated-search.mjs',
-  'src/search/parallel-mcp.mjs',
 ]);
 const MAX_LINES = 800;
 
