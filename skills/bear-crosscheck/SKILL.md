@@ -38,3 +38,13 @@ description: Use when answering scientific research questions with verifiable pe
 2. 对尚无 DOI 的陈述调用 `bear_search`（必要时开启 `use_advanced: true` 或填写 `evidence_gap` 查找可能推翻或限定该句的好论文与反证）。
 3. 对关键论文调用 `bear_read`，务必同时传 `query`（支持该陈述的关键词）与 `qualifier_query`（可能推翻或缩小结论的亚组、对照组、采样时间等条件），比较两组摘录与 `numeric_comparisons`。
 4. 调用 `bear_review` 提交原文 `draft`（或在授权工作区内直接传 `file_path` 免粘贴长稿；超 8 句长节可先不传 `sentences` 获取分段计划，再按 `section_id` + `chunk_index` 逐段续审）与逐句核对结果（保留 `keep` / 改写 `revise` / 未证实 `unverified`），并在卡片底部 `related_clues` 提示同主题可能遗漏的关键研究或反例（若需 5 维多轮压力测试可引导使用 `bear-counter` / `bear-review` 技能）；若用户提供 `.md` / `.tex` / `.bib` 整稿或无 DOI 的纯文本参考文献列表（Word / EndNote / Vancouver / APA / 国标 GB/T 7714，纯引文列表可传 `source_format: "references"`），调用 `bear_review({ draft 或 file_path, audit_mode: "batch_citations" })`（MCP 下可配合 `audit_all: true` 与 `report_path` 直接落盘确定性 Markdown 核验报告及 `.corrected.bib`）批量核查真伪、撤稿、预印本转正、**正文引文张冠李戴**并自动补齐缺失 DOI；当返回 `summary.next_offset`（超过 25 条）时，继续传入 `offset: summary.next_offset` 自动续审直至全部完成。
+
+## 四、高频专项工作流（MCP Prompts）
+
+不增加新工具，MCP 端开箱内置 4 个 Prompt 模板（`prompts/list` 可见）：
+- `academic-qa`：有据科研问答（强制标注 `abstract_only` / `fulltext` 与预印本状态）。
+- `check-manuscript`：草稿逐句核验（检索 → 原文正反双查 → `bear_review`）。
+- `rebuttal-check`：审稿回复证据核查（核实审稿人引文的真实人群/亚组/剂量/终点边界，校验回复信与修改稿一致）。
+- `novelty-pressure-test`：立项依据/引言创新性反证压力测试（对“首次/尚无研究”主张执行多角度检索与先验对比，改写为稳妥表述）。
+
+本地文献库还支持识别同 DOI 或同目录文件名前缀的补充材料（Supplementary PDF / `.csv` / `.tsv`），读取主文时会在 `source.related_supplements` 与 `supplementary_hint` 给出关联 `doc_id` 供直接调用 `bear_read` 核对附表数值。

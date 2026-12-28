@@ -286,9 +286,18 @@ export function createCrossCheckRuntime({
     const hadBohr = plan.providers.includes('bohr_paid');
     const fullBohrPlan = hadBohr ? plan : null;
     const bohrPolicy = plan.searchOptions?.bohr?.policy ?? 'gap_or_deep';
-    const allowBohrInPlan = !openOnly && (bohrPolicy === 'primary' || explicitAdvanced || args?.depth === 'deep');
+    const wantsDomainFilter = (Array.isArray(args?.include_domains) && args.include_domains.some(d => String(d ?? '').trim()))
+      || /\bsite:[a-z0-9.-]+\.[a-z]{2,}\b/i.test(String(args?.query ?? ''));
+    const hasDomainProvider = plan.providers.includes('exa_paid') || plan.providers.includes('parallel_paid');
+    const skipBohrForDomainFilter = !openOnly && wantsDomainFilter && hasDomainProvider;
+    const allowBohrInPlan = !openOnly && !skipBohrForDomainFilter && (bohrPolicy === 'primary' || explicitAdvanced || args?.depth === 'deep');
     let reservedAutoTurn = false;
-    if (openOnly && args?.scope !== 'local') {
+    if (skipBohrForDomainFilter && hadBohr) {
+      plan = {
+        ...plan, providers: plan.providers.filter(p => p !== 'bohr_paid'),
+        searchOptions: { ...plan.searchOptions, bohrApiKey: '', bohr: { ...plan.searchOptions.bohr, policy: 'gap_or_deep' } },
+      };
+    } else if (openOnly && args?.scope !== 'local') {
       const openProviders = plan.providers.filter(p => !PAID_PROVIDERS.includes(p));
       if (!openProviders.length) {
         return attachWorkflowResult('search', {
@@ -366,7 +375,7 @@ export function createCrossCheckRuntime({
     }
     if (!openOnly && res?.providers_queried?.includes('bohr_paid')) markSlotUsed();
     // Chinese query zero-hit auto-bridge under default gap_or_deep policy (max 1 per turn, 0 silent English charges)
-    if (!openOnly && effectiveArgs?.scope !== 'local' && fullBohrPlan && bohrPolicy === 'gap_or_deep' && !allowBohrInPlan && (res?.citable_hits ?? 0) === 0 && /[\u4e00-\u9fff]/.test(String(args?.query ?? '')) && !isSlotUsed() && !inFlightAutoBohrTurns.has(turnKey)) {
+    if (!openOnly && !skipBohrForDomainFilter && effectiveArgs?.scope !== 'local' && fullBohrPlan && bohrPolicy === 'gap_or_deep' && !allowBohrInPlan && (res?.citable_hits ?? 0) === 0 && /[\u4e00-\u9fff]/.test(String(args?.query ?? '')) && !isSlotUsed() && !inFlightAutoBohrTurns.has(turnKey)) {
       inFlightAutoBohrTurns.add(turnKey);
       try {
         const rescuePlan = { ...fullBohrPlan, providers: ['bohr_paid'] };
@@ -422,10 +431,14 @@ export function createCrossCheckRuntime({
     const primarySampleCards = anySampleCards.filter(c => coversPrimaryAnalysisSamples(`${c?.quote ?? ''} ${c?.section ?? ''}`, pTerms, { searchRoles: c?.search_roles, hasQualifier: hasQual }));
     const otherSampleSections = [...new Set(anySampleCards.filter(c => !primarySampleCards.includes(c)).map(c => c?.section).filter(Boolean))];
     const sectionsCovered = [...new Set(cards.map(c => c?.section).filter(Boolean))];
+    const suppList = Array.isArray(remembered.source?.related_supplements) ? remembered.source.related_supplements : [];
+    const suppNote = suppList.length
+      ? ` Companion local supplements: ${suppList.slice(0, 4).map(sp => `${sp.filename} (doc_id="${sp.doc_id}")`).join(', ')}.`
+      : '';
     const hint = primarySampleCards.length === 0 && otherSampleSections.length > 0
-      ? `Sample counts appear only in auxiliary sections (${otherSampleSections.join('; ')}). Do not apply those numbers to the primary analysis; run one targeted bear_read on this same DOI/URL for primary Table/Methods.`
+      ? `Sample counts appear only in auxiliary sections (${otherSampleSections.join('; ')}). Do not apply those numbers to the primary analysis; run one targeted bear_read on this same DOI/URL for primary Table/Methods.${suppNote}`
       : (primarySampleCards.length === 0 && remembered.source?.read_scope === 'full_text'
-        ? 'No explicit sample counts (n) in these passages; before reporting sample sizes, run one targeted bear_read on this same DOI/URL for Table/Methods.'
+        ? `No explicit sample counts (n) in these passages; before reporting sample sizes, run one targeted bear_read on this same DOI/URL for Table/Methods.${suppNote}`
         : null);
     const output = {
       ...remembered,

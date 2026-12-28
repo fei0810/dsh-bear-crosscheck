@@ -326,3 +326,113 @@ test('[Firecrawl 可选全文抓取] PMC/PDF 零成本优先、Firecrawl /v2/scr
     await rm(stateDir, { recursive: true, force: true });
   }
 });
+
+test('[真网问题回归] 纯中文检索屏蔽泛词噪音触发玻尔桥接，且 include_domains 仅路由 Exa/Parallel 不误调玻尔', async () => {
+  resetFederatedSearchState();
+  const stateDir = await mkdtemp(join(tmpdir(), 'v312-live-regress-'));
+  let bohrCalls = 0;
+  let exaCalls = 0;
+  const seenExaBodies = [];
+
+  const mockFetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.includes('open.bohrium.com')) {
+      bohrCalls += 1;
+      if ((init.method || 'GET').toUpperCase() === 'POST') {
+        return new Response(JSON.stringify({ code: 0, data: { task_id: 'bh-cn-1' } }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({
+        code: 0,
+        data: {
+          status: 'done',
+          items: [{
+            title: 'Ferroptosis in hepatic stellate cells drives attenuation of liver fibrosis',
+            doi: '10.1038/s41418-024-01322-5',
+            abstract: 'Inhibition of GPX4 triggers ferroptosis in activated hepatic stellate cells and reduces collagen deposition in liver fibrosis models.',
+            authors: ['Lin Wei'],
+            year: 2024,
+            journal: 'Cell Death & Differentiation',
+            selectScore: 95,
+          }],
+        },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u === 'https://api.exa.ai/search') {
+      exaCalls += 1;
+      seenExaBodies.push(JSON.parse(String(init.body || '{}')));
+      return new Response(JSON.stringify({
+        requestId: 'exa-dom-1',
+        results: [{
+          title: 'Semaglutide and Cardiovascular Outcomes in Obesity without Diabetes',
+          url: 'https://pubmed.ncbi.nlm.nih.gov/37952131/',
+          publishedDate: '2023-11-11T00:00:00.000Z',
+          text: 'DOI: 10.1056/NEJMoa2307563. Weekly semaglutide 2.4 mg reduced major cardiovascular events (6.5% vs 8.0%; HR 0.80).',
+          highlights: ['Weekly semaglutide 2.4 mg reduced major cardiovascular events (HR 0.80).'],
+        }],
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u.includes('api.crossref.org/works')) {
+      return new Response(JSON.stringify({
+        message: {
+          items: [{
+            DOI: '10.1016/j.ijfoodmicro.2026.112209',
+            title: ['Antifungal efficacy and mechanism of cell-free supernatant derived from Aspergillus niger'],
+            abstract: '<jats:p>This study evaluates the antifungal mechanism of cell-free supernatant against food spoilage fungi.</jats:p>',
+            issued: { 'date-parts': [[2026]] },
+          }],
+        },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u.includes('api.openalex.org/works')) {
+      return new Response(JSON.stringify({ results: [] }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return new Response(JSON.stringify({ resultList: { result: [] }, esearchresult: { idlist: [] } }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+
+  try {
+    // 1. Chinese query with generic '机制/细胞/研究' must NOT accept food microbiology 'mechanism' noise
+    const bohrOnlyRt = createCrossCheckRuntime({
+      stateDir: join(stateDir, 'bohr'),
+      rawConfig: { retrieval: { tier: 'paid', bohr: { policy: 'gap_or_deep', transport: 'http', poll_interval_ms: 10, timeout_ms: 2000 } } },
+      resolveCredential: async ref => (ref === 'BEAR_BOHRIUM_ACCESS_KEY' ? 'bh-test-ak' : undefined),
+      federatedSearch: (params, opts) => federatedSearch(params, { ...opts, request: mockFetch, cache: false }),
+      routing: { planProvidersForMode, inferSearchMode: () => 'auto' },
+    });
+    const cnOut = await bohrOnlyRt.search({
+      query: '铁死亡调控肝星状细胞活化与肝纤维化机制研究',
+      depth: 'standard',
+      limit: 6,
+    }, { ownerId: 'u-cn-regress' });
+    assert.equal(bohrCalls >= 1, true, 'must auto-bridge once to bohr_paid when open sources only return weak mechanism noise');
+    assert.ok(cnOut.providers_queried.includes('bohr_paid'));
+    assert.equal(cnOut.results[0].identifiers.doi, '10.1038/s41418-024-01322-5');
+
+    // 2. Both Bohr + Exa configured, include_domains specified -> MUST route ONLY to exa_paid (0 Bohr calls!)
+    resetFederatedSearchState();
+    bohrCalls = 0;
+    const bothRt = createCrossCheckRuntime({
+      stateDir: join(stateDir, 'both'),
+      rawConfig: { retrieval: { tier: 'paid', bohr: { policy: 'gap_or_deep', transport: 'http', poll_interval_ms: 10, timeout_ms: 2000 } } },
+      resolveCredential: async ref => {
+        if (ref === 'BEAR_BOHRIUM_ACCESS_KEY') return 'bh-test-ak';
+        if (ref === 'BEAR_EXA_API_KEYS') return 'exa-test-key';
+        return undefined;
+      },
+      federatedSearch: (params, opts) => federatedSearch(params, { ...opts, request: mockFetch, cache: false }),
+      routing: { planProvidersForMode, inferSearchMode: () => 'biomed' },
+    });
+    const domOut = await bothRt.search({
+      query: 'semaglutide cardiovascular outcomes SELECT trial',
+      include_domains: ['pubmed.ncbi.nlm.nih.gov'],
+      use_advanced: true,
+      limit: 6,
+    }, { ownerId: 'u-dom-regress' });
+    assert.equal(bohrCalls, 0, 'include_domains call must not invoke bohr_paid');
+    assert.equal(exaCalls, 1);
+    assert.deepEqual(domOut.providers_queried, ['exa_paid']);
+    assert.deepEqual(seenExaBodies[0].includeDomains, ['pubmed.ncbi.nlm.nih.gov']);
+    assert.equal(domOut.results[0].identifiers.pmid, '37952131');
+  } finally {
+    await rm(stateDir, { recursive: true, force: true });
+  }
+});

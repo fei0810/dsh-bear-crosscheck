@@ -1077,7 +1077,7 @@ test('[安全缓存与脱水复水微基准] searchQueryCache 跨会话零私有
     await writeFile(
       join(libState, 'local-library-index.json'),
       JSON.stringify({
-        version: 2,
+        version: 3,
         bibSig: '',
         dirSigs: [`${fs.realpathSync(libPdfs)}:${dirStat.mtimeMs}`],
         updated_at: nowIso,

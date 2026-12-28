@@ -10,11 +10,19 @@ import { canonicalJson } from '../src/core/corpus-schema.mjs';
 import { normalizeDoi, normalizeTitle } from '../src/search/corpus-query.mjs';
 import { buildAllowedRoots, expandHome, normalizeLocalBasename, parseBibAttachmentPaths, resolveSafeFile } from './local-paths.mjs';
 import { extractMetadataFromFirstPages, sanitizeSniffedDoi, sniffDoiFromPdfBytes } from './local-pdf-sniff.mjs';
+import {
+  MAX_LOCAL_TABULAR_BYTES,
+  isSupplementaryFilename,
+  linkRelatedSupplements,
+  localFileKind,
+  parseLocalTabularBytes,
+  queryMentionsSupplement,
+} from './local-supplements.mjs';
 import { surnameTokens } from './manuscript-audit.mjs';
 import { hasSampleCounts } from './passage-link.mjs';
 
 const CACHE_SCHEMA_VERSION = 3;
-const INDEX_SCHEMA_VERSION = 2;
+const INDEX_SCHEMA_VERSION = 3;
 const SYNC_SHORT_CIRCUIT_MS = 30_000;
 const MAX_SCAN_DEPTH = 5;
 const STOP_WORDS = new Set(['the', 'and', 'for', 'with', 'from', 'that', 'this', 'into', 'using', 'based', 'study', 'analysis']);
@@ -131,7 +139,7 @@ function titleFromFilename(filePath) {
     .trim();
 }
 
-async function walkPdfFiles(rootDir, realRoot, maxFiles, depth = 0, seen = new Set(), out = []) {
+async function walkLocalFiles(rootDir, realRoot, maxFiles, depth = 0, seen = new Set(), out = []) {
   if (depth > MAX_SCAN_DEPTH || out.length >= maxFiles) return out;
   const entries = await readdir(rootDir, { withFileTypes: true }).catch(() => []);
   entries.sort((a, b) => a.name.localeCompare(b.name));
@@ -144,8 +152,8 @@ async function walkPdfFiles(rootDir, realRoot, maxFiles, depth = 0, seen = new S
       const realSub = await realpath(full).catch(() => null);
       if (!realSub || !realSub.startsWith(realRoot + sep) || seen.has(realSub)) continue;
       seen.add(realSub);
-      await walkPdfFiles(full, realRoot, maxFiles, depth + 1, seen, out);
-    } else if (ent.isFile() && extname(ent.name).toLowerCase() === '.pdf') {
+      await walkLocalFiles(full, realRoot, maxFiles, depth + 1, seen, out);
+    } else if (ent.isFile() && Boolean(localFileKind(ent.name))) {
       out.push(full);
     }
   }
@@ -299,7 +307,7 @@ export function createLocalLibrary({ getConfig, stateRoot }) {
       if (!realRoot) continue;
       const rst = await stat(realRoot).catch(() => null);
       if (!rst?.isDirectory()) continue;
-      await walkPdfFiles(realRoot, realRoot, s.maxFiles - candidateFiles.length, 0, new Set([realRoot]), candidateFiles);
+      await walkLocalFiles(realRoot, realRoot, s.maxFiles - candidateFiles.length, 0, new Set([realRoot]), candidateFiles);
     }
 
     const seenReal = new Set();
@@ -316,7 +324,10 @@ export function createLocalLibrary({ getConfig, stateRoot }) {
         return;
       }
       if (seenReal.has(info.real)) return;
+      const kind = localFileKind(info.real) || 'pdf';
+      if ((kind === 'csv' || kind === 'tsv') && info.size > MAX_LOCAL_TABULAR_BYTES) return;
       seenReal.add(info.real);
+      const isSupp = isSupplementaryFilename(info.real);
       const prev = prevByPath.get(info.real);
       let fileSha = prev && prev.size === info.size && prev.mtimeMs === info.mtimeMs ? prev.sha256 : null;
       let freshBytes = null;
@@ -329,7 +340,9 @@ export function createLocalLibrary({ getConfig, stateRoot }) {
       const sameHash = prev?.sha256 === fileSha;
       let cachedParse = sameHash && prev?.extracted ? prev.extracted : null;
       let sniffedHead4k = '';
-      if (freshBytes && !bibMeta && !cachedParse) {
+      if (freshBytes && (kind === 'csv' || kind === 'tsv')) {
+        sniffedHead4k = parseLocalTabularBytes(freshBytes, info.real, { maxChars: 4000 }).full_text;
+      } else if (freshBytes && !bibMeta && !cachedParse && kind === 'pdf') {
         const byteDoi = sniffDoiFromPdfBytes(freshBytes, info.real);
         if (pageSniffCount < MAX_PAGE_SNIFFS_PER_SYNC && !signal?.aborted && freshBytes.length >= 8 && freshBytes.subarray(0, 5).toString('latin1') === '%PDF-') {
           pageSniffCount += 1;
@@ -353,6 +366,8 @@ export function createLocalLibrary({ getConfig, stateRoot }) {
         source_id: docId,
         doc_id: docId,
         path: info.real,
+        kind,
+        is_supplementary: isSupp,
         size: info.size,
         mtimeMs: info.mtimeMs,
         sha256: fileSha,
@@ -372,6 +387,7 @@ export function createLocalLibrary({ getConfig, stateRoot }) {
 
     for (const f of candidateFiles) await addFile(f, false);
     for (const bibPdf of bibByReal.keys()) await addFile(bibPdf, true);
+    linkRelatedSupplements(nextDocs);
 
     lastDirMtimes = await snapshotDirMtimes(s.dirs);
     lastSettingsSig = settingsSig;
@@ -467,7 +483,9 @@ export function createLocalLibrary({ getConfig, stateRoot }) {
     const want = normalizeDoi(doi);
     if (!want) return null;
     const docs = await syncIndex(signal);
-    return docs.find(d => d.doi === want) ?? null;
+    return docs.find(d => d.doi === want && !d.is_supplementary && (d.kind || 'pdf') === 'pdf')
+      ?? docs.find(d => d.doi === want)
+      ?? null;
   }
 
   function buildPassages(parsed, req) {
@@ -653,8 +671,10 @@ export function createLocalLibrary({ getConfig, stateRoot }) {
     let cacheHit = Boolean(cached);
     if (!cached) {
       const bytes = await readFile(verified.real);
-      const { parsePdfBytes } = await loadPdfParser();
-      const extracted = await parsePdfBytes(bytes, { signal: req.signal });
+      const docKind = target.kind || localFileKind(verified.real) || 'pdf';
+      const extracted = (docKind === 'csv' || docKind === 'tsv')
+        ? parseLocalTabularBytes(bytes, verified.real)
+        : await (await loadPdfParser()).parsePdfBytes(bytes, { signal: req.signal });
       const dehydratedPages = extracted.pages.map(p => ({
         page: p.pdf_page ?? p.page,
         pdf_page: p.pdf_page ?? p.page,
@@ -685,7 +705,10 @@ export function createLocalLibrary({ getConfig, stateRoot }) {
     }
 
     const head4k = cached.full_text.slice(0, 4000);
-    const doiInText = target.doi || sanitizeSniffedDoi(/\b10\.\d{4,9}\/[^\s<>"']+/i.exec(cached.full_text.slice(0, 6000))?.[0] || '');
+    const docKind = target.kind || localFileKind(target.path) || 'pdf';
+    const doiInText = target.doi || (docKind === 'pdf'
+      ? sanitizeSniffedDoi(/\b10\.\d{4,9}\/[^\s<>"']+/i.exec(cached.full_text.slice(0, 6000))?.[0] || '')
+      : '');
     if (target.text_head_4k !== head4k || !target.parsed || target.artifact_sha256 !== cached.artifact_sha256 || (!target.doi && doiInText)) {
       target.text_head_4k = head4k;
       target.parsed = true;
@@ -698,9 +721,13 @@ export function createLocalLibrary({ getConfig, stateRoot }) {
       await persistIndex().catch(() => {});
     }
     const built = buildPassages(cached, req);
+    const suppHint = target.supplements?.length && queryMentionsSupplement(req.query)
+      ? `Related local supplements available: ${target.supplements.map(sp => `${sp.filename} (doc_id="${sp.doc_id}")`).join(', ')}. Call bear_read({ doc_id, query }) to inspect supplementary tables or methods.`
+      : null;
     return {
       ok: built.status === 'ready',
       status: built.status,
+      ...(suppHint ? { supplementary_hint: suppHint } : {}),
       source: {
         source_id: target.source_id,
         doc_id: target.doc_id,
@@ -710,9 +737,10 @@ export function createLocalLibrary({ getConfig, stateRoot }) {
         venue: target.venue,
         doi: doiInText || null,
         ...(doiInText ? { document_url: `https://doi.org/${doiInText}`, url: `https://doi.org/${doiInText}` } : {}),
+        ...(target.supplements?.length ? { related_supplements: target.supplements } : {}),
         local_path: target.path,
         origin: 'local_project',
-        extraction: 'pdf',
+        extraction: docKind,
         source_sha256: target.sha256,
         artifact_sha256: cached.artifact_sha256,
         page_count: cached.page_count,

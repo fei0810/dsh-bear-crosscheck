@@ -207,7 +207,7 @@ function sourceIdentity(rawSource, { mode, selector, artifact, cache }) {
   const sourceHash = validHash(source.source_sha256 ?? metadata.source_sha256 ?? file.sha256 ?? provenance.source_sha256)
     ?? validHash(artifact?.source_sha256) ?? validHash(cache?.source_sha256);
   const artifactHash = validHash(source.artifact_sha256 ?? parse.artifact?.sha256 ?? cache?.artifact_sha256);
-  const explicitExtraction = ['pdf', 'html'].includes(source.extraction) ? source.extraction : null;
+  const explicitExtraction = ['pdf', 'html', 'csv', 'tsv'].includes(source.extraction) ? source.extraction : null;
   const parserName = trimmedText(source.parser?.name ?? parse.parser?.name ?? (typeof cache?.parser === 'string' ? cache.parser : cache?.parser?.name), 120);
   const format = trimmedText(source.format ?? source.content_type, 120);
   const urlHint = requestedUrl ?? safeUrl(source.url ?? source.canonical_url ?? source.oa_url ?? provenance.source_uri);
@@ -236,6 +236,9 @@ function sourceIdentity(rawSource, { mode, selector, artifact, cache }) {
     parse_state: trimmedText(source.parse_state ?? parse.state, 40),
     extraction,
     read_scope: ['full_text', 'excerpt', 'abstract_only', 'unavailable'].includes(source.read_scope) ? source.read_scope : null,
+    ...(Array.isArray(source.related_supplements) && source.related_supplements.length
+      ? { related_supplements: source.related_supplements.slice(0, 8) }
+      : {}),
   };
   const flags = [];
   if (derivedId) flags.push('source_id_derived');
@@ -736,6 +739,7 @@ export async function runRead({ args, corpus, external, signal } = {}) {
     ok,
     status,
     ...(raw.page_verified === false ? { page_verified: false } : {}),
+    ...(raw.supplementary_hint ? { supplementary_hint: String(raw.supplementary_hint).slice(0, 600) } : {}),
     source: source.source_id || source.title || source.doi || source.url ? source : null,
     ...(normalized.selector.qualifier_query ? { wording_check: {
       finding_candidates: evidenceCards.filter(card => card.search_roles?.includes('finding')).length,

@@ -7,9 +7,7 @@ import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const LINE_EXEMPT = new Set([
-  'src/search/federated-search.mjs',
-]);
+const LINE_EXEMPT = new Set();
 const MAX_LINES = 800;
 
 const FORBIDDEN_PATHS = [

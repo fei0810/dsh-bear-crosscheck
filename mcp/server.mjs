@@ -5,13 +5,13 @@
  *   - 换行分隔 JSON-RPC 2.0 与 Content-Length 两种 stdio 帧格式（自动匹配首包格式）
  *   - initialize / ping / notifications/initialized / notifications/cancelled
  *   - tools/list & tools/call (bear_search, bear_read, bear_review)
- *   - prompts/list & prompts/get (academic-qa, check-manuscript)
+ *   - prompts/list & prompts/get (academic-qa, check-manuscript, rebuttal-check, novelty-pressure-test)
  */
 import { createHash } from 'node:crypto';
 import { TOOL_CONTRACTS } from '../plugin/contracts.mjs';
 import { QA_GUIDANCE, presentRead, presentReview, summarizeSearch } from '../plugin/qa-presentation.mjs';
 
-export const MCP_VERSION = '3.12.0';
+export const MCP_VERSION = '3.13.0';
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2025-06-18', '2025-03-26', '2024-11-05']);
 const MAX_MCP_FRAME_BYTES = 8 * 1024 * 1024;
 const MAX_HEADER_BYTES = 16 * 1024;
@@ -59,6 +59,23 @@ const PROMPTS = [
       { name: 'sources', description: '可选：已知 DOI、论文链接或文献线索', required: false },
     ],
   },
+  {
+    name: 'rebuttal-check',
+    description: '审稿回复（Rebuttal）证据核查：核对审稿人所引文献的真实人群、亚组、剂量与终点边界，并校验回复信与修改稿陈述一致性。',
+    arguments: [
+      { name: 'reviewer_comment', description: '审稿人意见全文（含所引文献或质疑点）', required: true },
+      { name: 'response_draft', description: '可选：拟提交的回复信草稿', required: false },
+      { name: 'manuscript_path', description: '可选：授权工作区内的修改稿相对路径', required: false },
+    ],
+  },
+  {
+    name: 'novelty-pressure-test',
+    description: '立项依据/引言创新性反证压力测试：对“首次/尚无研究/缺乏证据”等表述执行多角度检索与反例核查，并给出经证据锁定的稳妥表述。',
+    arguments: [
+      { name: 'claim', description: '待压力测试的创新性或空白主张', required: true },
+      { name: 'domain_hint', description: '可选：学科领域或重点限定域名（如 pubmed.ncbi.nlm.nih.gov）', required: false },
+    ],
+  },
 ];
 
 function promptMessages(name, args = {}) {
@@ -103,6 +120,56 @@ function promptMessages(name, args = {}) {
               ...(sources ? ['', `已知文献线索：${sources}`] : []),
               '',
               `待核验文本：\n${draft}`,
+            ].join('\n'),
+          },
+        },
+      ],
+    };
+  }
+  if (name === 'rebuttal-check') {
+    const comment = String(args.reviewer_comment ?? '').trim();
+    const responseDraft = String(args.response_draft ?? '').trim();
+    const manuscriptPath = String(args.manuscript_path ?? '').trim();
+    return {
+      description: PROMPTS[2].description,
+      messages: [
+        {
+          role: 'user',
+          content: {
+            type: 'text',
+            text: [
+              '请使用 bear_search、bear_read 与 bear_review 完成审稿回复（Rebuttal）证据核查：',
+              '1. 识别审稿人意见中引用的全部论文与关键事实质疑，调用 bear_search 定位官方记录。',
+              '2. 对每篇被审稿人引用的文献调用 bear_read（同时传 query 与 qualifier_query），核对真实研究人群、亚组、剂量、对照基线与终点定义，判断审稿人是否超范围外推。',
+              '3. 若提供了回复信草稿或修改稿路径，调用 bear_review 逐句核验全部 factual claims 与引用，确保回复信与修改稿一致且有原句依据；无依据数字标记 unverified。',
+              ...(manuscriptPath ? ['', `授权工作区修改稿路径：${manuscriptPath}`] : []),
+              '',
+              `审稿人意见：\n${comment}`,
+              ...(responseDraft ? ['', `拟回复草稿：\n${responseDraft}`] : []),
+            ].join('\n'),
+          },
+        },
+      ],
+    };
+  }
+  if (name === 'novelty-pressure-test') {
+    const claim = String(args.claim ?? '').trim();
+    const domainHint = String(args.domain_hint ?? '').trim();
+    return {
+      description: PROMPTS[3].description,
+      messages: [
+        {
+          role: 'user',
+          content: {
+            type: 'text',
+            text: [
+              '请使用 bear_search、bear_read 与 bear_review 对以下“首次/尚无研究/缺乏证据”创新性或空白主张做反证压力测试：',
+              '1. 用中英文同义词与上位/下位术语执行多角度 bear_search（建议开启 use_advanced=true；若为生物医学问题且已配置 Exa/Parallel，可传 include_domains: ["pubmed.ncbi.nlm.nih.gov"]）。',
+              '2. 对最接近的先验研究、综述或反例调用 bear_read 核对研究范围、年份、样本量与核心终点，区分“完全撞车”“方法近似”与“邻近问题”。',
+              '3. 调用 bear_review 将过于绝对的宣称改写为经证据锁定的稳妥表述（保留可核验 DOI/链接与边界条件）。',
+              ...(domainHint ? ['', `学科/域名提示：${domainHint}`] : []),
+              '',
+              `待压力测试主张：\n${claim}`,
             ].join('\n'),
           },
         },

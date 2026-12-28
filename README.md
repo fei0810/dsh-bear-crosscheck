@@ -1,4 +1,4 @@
-# 有据可查 · Bear CrossCheck (`v3.12.0`)
+# 有据可查 · Bear CrossCheck (`v3.13.0`)
 
 面向科研写作与日常文献查证的开源插件。支持作为标准 MCP Server 接入 Claude Code、Codex、Cursor 等客户端，也可作为原生插件安装在 DeepSeek Harness 桌面端。
 
@@ -108,7 +108,7 @@ codex mcp add bear-crosscheck -- npx -y dsh-bear-crosscheck
 
 ```sh
 # 离线安装本地打包产物到 DeepSeek Harness 桌面端
-dsh plugin --profile desktop add "$PWD/dsh-bear-crosscheck-3.12.0.tgz"
+dsh plugin --profile desktop add "$PWD/dsh-bear-crosscheck-3.13.0.tgz"
 
 # 在源码目录输出 MCP 配置示例
 node bin/bear-crosscheck-mcp.mjs --print-config

@@ -216,15 +216,31 @@ window.__ModuleLoader__.load({
       setTimeout(() => URL.revokeObjectURL(url), 30000);
       return '已开始下载核对记录';
     }
+    const REVIEW_IDX_KEY = 'bear-review/__keys';
+    function readReviewState(key) {
+      try { const raw = localStorage.getItem(key); if (raw != null) return JSON.parse(raw) || {}; } catch {}
+      try { const raw = sessionStorage.getItem(key); if (raw != null) return JSON.parse(raw) || {}; } catch {}
+      return {};
+    }
+    function writeReviewState(key, val) {
+      const json = JSON.stringify(val);
+      try {
+        localStorage.setItem(key, json);
+        const list = (JSON.parse(localStorage.getItem(REVIEW_IDX_KEY) || '[]') || []).filter(k => k !== key);
+        list.push(key);
+        while (list.length > 64) { const drop = list.shift(); if (drop && drop.startsWith('bear-review/')) localStorage.removeItem(drop); }
+        localStorage.setItem(REVIEW_IDX_KEY, JSON.stringify(list));
+      } catch {
+        try { sessionStorage.setItem(key, json); } catch {}
+      }
+    }
     function Sheet({ review, open, sessionId, onStateChange }) {
       const storageKey = 'bear-review/' + sessionId + '/' + review.id;
-      const [states, setStates] = useState(() => {
-        try { return JSON.parse(sessionStorage.getItem(storageKey)) || {}; } catch { return {}; }
-      });
+      const [states, setStates] = useState(() => readReviewState(storageKey));
       const [message, setMessage] = useState('');
       const persist = next => {
         setStates(next);
-        try { sessionStorage.setItem(storageKey, JSON.stringify(next)); } catch {}
+        writeReviewState(storageKey, next);
         onStateChange?.();
       };
       const update = (i, delta) => persist({ ...states, [i]: { ...states[i], ...delta } });
@@ -504,6 +520,8 @@ window.__ModuleLoader__.load({
       const localAttachText = draft.attachment_roots ?? (Array.isArray(localLib.attachment_roots) ? localLib.attachment_roots.join('\n') : '');
       const zoteroBib = draft.zotero_bib ?? (localLib.zotero_bib || '');
       const localMaxFiles = draft.local_max_files ?? localLib.max_files ?? 200;
+      const wsRootsText = draft.workspace_roots ?? (Array.isArray(snap.value?.storage?.workspace_roots) ? snap.value.storage.workspace_roots.join('\n') : '');
+      const splitLines = v => String(v).split(/[\n,;]+/).map(s => s.trim()).filter(Boolean);
       const canSaveCfg = snap.status === 'ready' && snap.writable !== false && Object.keys(draft).length > 0;
       const hasSecretInput = CRED_REFS.some(ref => Boolean((secrets[ref] || '').trim()));
       const setField = (k, v) => { setNotice(''); setDraft(d => ({ ...d, [k]: v })); };
@@ -528,15 +546,16 @@ window.__ModuleLoader__.load({
             if (draft.depth !== undefined) ops.push({ op: 'set', path: ['retrieval', 'depth'], value: draft.depth });
             if (draft.local_enabled !== undefined) ops.push({ op: 'set', path: ['retrieval', 'local_library', 'enabled'], value: Boolean(draft.local_enabled) });
             if (draft.local_dirs !== undefined) {
-              const dirs = String(draft.local_dirs).split(/[\n,;]+/).map(s => s.trim()).filter(Boolean);
-              ops.push({ op: 'set', path: ['retrieval', 'local_library', 'dirs'], value: dirs });
+              ops.push({ op: 'set', path: ['retrieval', 'local_library', 'dirs'], value: splitLines(draft.local_dirs) });
             }
             if (draft.attachment_roots !== undefined) {
-              const roots = String(draft.attachment_roots).split(/[\n,;]+/).map(s => s.trim()).filter(Boolean);
-              ops.push({ op: 'set', path: ['retrieval', 'local_library', 'attachment_roots'], value: roots });
+              ops.push({ op: 'set', path: ['retrieval', 'local_library', 'attachment_roots'], value: splitLines(draft.attachment_roots) });
             }
             if (draft.zotero_bib !== undefined) {
               ops.push({ op: 'set', path: ['retrieval', 'local_library', 'zotero_bib'], value: String(draft.zotero_bib).trim() || null });
+            }
+            if (draft.workspace_roots !== undefined) {
+              ops.push({ op: 'set', path: ['storage', 'workspace_roots'], value: splitLines(draft.workspace_roots) });
             }
             if (draft.local_max_files !== undefined) {
               ops.push({ op: 'set', path: ['retrieval', 'local_library', 'max_files'], value: draft.local_max_files });
@@ -643,7 +662,11 @@ window.__ModuleLoader__.load({
               h('input', { type: 'number', min: 1, max: 2000, step: 50, value: String(localMaxFiles),
                 disabled: saving || snap.writable === false,
                 onChange: e => { const n = Math.trunc(Number(e.target.value)); setField('local_max_files', Number.isFinite(n) && n >= 1 ? Math.min(2000, n) : 200); } }),
-              h('small', null, '默认 200 篇，按文件修改时间增量更新索引')))),
+              h('small', null, '默认 200 篇，按文件修改时间增量更新索引')),
+            h('label', null, '工作区授权目录（可选，用于直读稿件与导出核验报告）',
+              h('textarea', { rows: 2, placeholder: '~/Papers/manuscript-project', value: wsRootsText,
+                disabled: saving || snap.writable === false, onChange: e => setField('workspace_roots', e.target.value) }),
+              h('small', null, '每行一个目录；bear_review 传 file_path / report_path 时仅放行这些目录')))),
         h('details', null,
           h('summary', null, '自定义搜索引擎与全文抓取（Exa / Parallel / Firecrawl / 免费提速密钥）'),
           h('div', { className: 'grid' },
@@ -661,7 +684,7 @@ window.__ModuleLoader__.load({
     function SectionSummaryBar({ sectionId, chunks, sessionId }) {
       const [msg, setMsg] = useState('');
       const sorted = [...chunks].sort((a, b) => (a.chunk_index ?? 0) - (b.chunk_index ?? 0));
-      const readState = r => { try { return JSON.parse(sessionStorage.getItem('bear-review/' + sessionId + '/' + r.id)) || {}; } catch { return {}; } };
+      const readState = r => readReviewState('bear-review/' + sessionId + '/' + r.id);
       const outs = sorted.map(r => ({ r, st: readState(r), md: reviewMarkdown(r, readState(r)) }));
       const totalItems = sorted.reduce((sum, r) => sum + (r.items?.length ?? 0), 0);
       const unverified = sorted.reduce((sum, r) => sum + (r.items ?? []).filter(it => it.decision === 'unverified').length, 0);
@@ -705,8 +728,7 @@ window.__ModuleLoader__.load({
         const exportAll = async () => {
           const joined = list.map(r => {
             if (r.format === 'crosscheck.batch_audit.v1') return batchAuditMarkdown(r);
-            let stored = {};
-            try { stored = JSON.parse(sessionStorage.getItem('bear-review/' + sessionId + '/' + r.id)) || {}; } catch {}
+            const stored = readReviewState('bear-review/' + sessionId + '/' + r.id);
             return reviewMarkdown(r, stored).record;
           }).join('\n\n---\n\n');
           try { setExportMsg(await save(joined, 'turn-' + list[0].id)); }

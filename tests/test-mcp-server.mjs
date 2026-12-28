@@ -16,7 +16,7 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 test('[MCP CLI] --version 与 --print-config 输出有效配置', async () => {
   const { stdout: ver } = await execFileAsync(process.execPath, ['bin/bear-crosscheck-mcp.mjs', '--version'], { cwd: ROOT });
-  assert.equal(ver.trim(), '3.12.0');
+  assert.equal(ver.trim(), '3.13.0');
   const { stdout: cfgRaw } = await execFileAsync(process.execPath, ['bin/bear-crosscheck-mcp.mjs', '--print-config'], { cwd: ROOT });
   const cfg = JSON.parse(cfgRaw);
   assert.equal(cfg.mcpServers['bear-crosscheck'].command, 'npx');
@@ -107,7 +107,7 @@ test('[MCP stdio 子进程] initialize / tools/list / prompts / 玻尔 CLI 回�
     assert.equal(tools.result.tools[1].annotations?.readOnlyHint, true);
 
     const prompts = await rpc(3, 'prompts/list', {});
-    assert.deepEqual(prompts.result.prompts.map(p => p.name), ['academic-qa', 'check-manuscript']);
+    assert.deepEqual(prompts.result.prompts.map(p => p.name), ['academic-qa', 'check-manuscript', 'rebuttal-check', 'novelty-pressure-test']);
     const pGet = await rpc(4, 'prompts/get', { name: 'check-manuscript', arguments: { draft: 'Test sentence.' } });
     assert.ok(pGet.result.messages[0].content.text.includes('Test sentence.'));
 

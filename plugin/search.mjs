@@ -81,6 +81,10 @@ export function routeProviders({
   const bohrPrimary = Boolean(keys.bohrApiKey) && (keys.bohr?.policy === 'primary' || useAdvanced);
   const exaDirect = Boolean(keys.exaApiKey) && allowSet.has('exa_paid') && (hasIncludeDomains || (useAdvanced && !bohrPrimary));
   const parallelDirect = Boolean(keys.parallelApiKey) && allowSet.has('parallel_paid') && (hasIncludeDomains || (useAdvanced && !bohrPrimary && !exaDirect));
+  if (hasIncludeDomains && (exaDirect || parallelDirect)) {
+    const domainProviders = ['exa_paid', 'parallel_paid'].filter(p => (p === 'exa_paid' && exaDirect) || (p === 'parallel_paid' && parallelDirect));
+    return { effective_mode: effective, providers: domainProviders, initial_providers: domainProviders };
+  }
   const native = planProvidersForMode(effective, {
     hasOpenAlexKey: Boolean(keys.openalexApiKey),
     hasBohrKey: bohrPrimary,
