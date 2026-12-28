@@ -66,7 +66,9 @@ const SOURCE_RESULT_SCHEMA = obj({
   retry_after_ms: nullable(int('建议等待毫秒数')),
   reason_code: nullable(str('原因码')),
   error_code: nullable(str('脱敏错误码')),
+  error_detail: nullable(str('脱敏错误详情')),
   task_id: nullable(str('异步检索任务 ID')),
+  indexed_count: int('本地库已索引条数'),
 }, { required: ['provider', 'status', 'query', 'hit_count', 'relevant_count', 'successful'] });
 
 const RETRIEVAL_ASSESSMENT_SCHEMA = obj({
@@ -156,6 +158,8 @@ export const bear_read = {
     schema: obj({
       ok: bool('请求是否被正确处理'),
       status: oneOfEnum(READ_STATUSES, '阅读状态'),
+      page_verified: bool('PDF 页码是否已核验'),
+      supplementary_hint: str('同文献本地补充材料提示'),
       source: nullable(obj({}, { additionalProperties: true })),
       passages: arr(obj({}, { additionalProperties: true })),
       anchors: arr(obj({}, { additionalProperties: true })),
@@ -183,7 +187,7 @@ export const bear_review = {
     draft: str('Original draft paragraph, Markdown/LaTeX section, plain-text reference list, or BibTeX entries to check (optional when file_path is supplied).'),
     file_path: str('Optional authorized workspace file path (.md/.markdown/.tex/.bib/.txt) to read directly without pasting large manuscripts into context.'),
     bib_path: str('Optional authorized workspace .bib file path to pair with a .tex or .md manuscript when bibliography directives are external or non-standard.'),
-    report_path: str('Optional authorized workspace output .md path to write the deterministic Markdown audit report (and sibling .corrected.bib for batch_citations). Never writes disk unless set, and refuses to overwrite file_path.'),
+    report_path: str('Optional authorized workspace output .md or .html path to write a deterministic Markdown report or standalone zero-CDN interactive HTML audit report (and sibling .corrected.bib for batch_citations). Never writes disk unless set, and refuses to overwrite file_path.'),
     output_format: oneOfEnum(['json', 'markdown'], 'Optional MCP output preference: json (default) or markdown (appends a pre-formatted deterministic Markdown report block).'),
     audit_mode: oneOfEnum(['sentence', 'batch_citations'], 'sentence（默认，逐句核对）或 batch_citations（整篇 .md/.tex/.bib 或纯文本参考文献批量验引、补齐 DOI 与文内张冠李戴核查）'),
     audit_all: bool('batch_citations 模式下设为 true 可自动连续续审最多 4 批（100 条）并在 report_path / Markdown 报告中汇总输出完整结果。', { default: false }),

@@ -445,7 +445,8 @@ window.__ModuleLoader__.load({
         roots.forEach(visit);
         const reviews = [...reviewsByDraft.values()];
         const rankPaper = p => (p.scope === 'metadata_only' && !p.venue ? 2 : p.studyType === 'protocol' ? 1 : (p.scope === 'abstract' || p.scope === 'fulltext') ? 0 : 1);
-        value = { papers: [...papers.values()].sort((a, b) => rankPaper(a) - rankPaper(b)).slice(0, 12), review: reviews[reviews.length - 1] ?? null, reviews };
+        const allPapers = [...papers.values()].sort((a, b) => rankPaper(a) - rankPaper(b));
+        value = { papers: allPapers.slice(0, 60), totalPapers: allPapers.length, review: reviews[reviews.length - 1] ?? null, reviews };
         return value;
       };
     }
@@ -458,17 +459,23 @@ window.__ModuleLoader__.load({
         return decoder.value;
       });
     }
-    function Papers({ papers }) {
+    function Papers({ papers, totalPapers }) {
+      const [expanded, setExpanded] = useState(false);
       const hasNonArticle = papers.some(p => p.studyType === 'protocol' || p.scope === 'structured_registry');
+      const total = Math.max(papers.length, Number.isInteger(totalPapers) ? totalPapers : 0);
+      const visible = expanded ? papers : papers.slice(0, 12);
+      const hiddenCount = papers.length - visible.length;
       return h('details', { className: 'bear-review bear-papers' }, h('style', null, css),
-        h('summary', null, hasNonArticle ? '查看检索到的文献' : '查看检索到的论文', h('small', null, ' · ' + papers.length + ' 篇')),
-        h('p', null, '以下为本次检索命中的相关文献（最多列出 12 篇），回答实际引用的出处以正文标注为准。'),
-        h('ol', null, papers.map(paper => h('li', { key: paper.key },
+        h('summary', null, hasNonArticle ? '查看检索到的文献' : '查看检索到的论文', h('small', null, ' · ' + total + ' 篇')),
+        h('p', null, '以下为本轮检索去重后的相关文献' + (total > papers.length ? `（共 ${total} 篇，展示前 ${papers.length} 篇）` : '') + '，回答实际引用的出处以正文标注为准。'),
+        h('ol', null, visible.map(paper => h('li', { key: paper.key },
           paper.retracted && h('span', { className: 'bear-badge', 'data-tone': 'danger' }, '已撤稿'),
           h('a', { href: paper.url, target: '_blank', rel: 'noopener noreferrer' }, displayTitle(paper.title)),
           h('small', null, [paper.year, paper.venue, paper.retracted && '官方记录已撤稿', paper.preprint && '预印本', paper.studyType === 'protocol' && '实验方案',
             ({ abstract: '含摘要', metadata_only: '仅题录', discovery_only: '文献线索', structured_registry: '注册记录', fulltext: '全文' })[paper.scope]
-          ].filter(Boolean).join(' · '))))));
+          ].filter(Boolean).join(' · '))))),
+        papers.length > 12 && h('div', { className: 'actions' },
+          btn(expanded ? '收起至前 12 篇' : '展开其余 ' + hiddenCount + ' 篇', () => setExpanded(x => !x))));
     }
     function unwrapRemote(res) {
       if (res && typeof res === 'object' && typeof res.ok === 'boolean') {
@@ -519,6 +526,7 @@ window.__ModuleLoader__.load({
       const localDirsText = draft.local_dirs ?? (Array.isArray(localLib.dirs) ? localLib.dirs.join('\n') : '');
       const localAttachText = draft.attachment_roots ?? (Array.isArray(localLib.attachment_roots) ? localLib.attachment_roots.join('\n') : '');
       const zoteroBib = draft.zotero_bib ?? (localLib.zotero_bib || '');
+      const zoteroApi = draft.zotero_api ?? (localLib.zotero_api === true);
       const localMaxFiles = draft.local_max_files ?? localLib.max_files ?? 200;
       const wsRootsText = draft.workspace_roots ?? (Array.isArray(snap.value?.storage?.workspace_roots) ? snap.value.storage.workspace_roots.join('\n') : '');
       const splitLines = v => String(v).split(/[\n,;]+/).map(s => s.trim()).filter(Boolean);
@@ -554,6 +562,7 @@ window.__ModuleLoader__.load({
             if (draft.zotero_bib !== undefined) {
               ops.push({ op: 'set', path: ['retrieval', 'local_library', 'zotero_bib'], value: String(draft.zotero_bib).trim() || null });
             }
+            if (draft.zotero_api !== undefined) ops.push({ op: 'set', path: ['retrieval', 'local_library', 'zotero_api'], value: Boolean(draft.zotero_api) });
             if (draft.workspace_roots !== undefined) {
               ops.push({ op: 'set', path: ['storage', 'workspace_roots'], value: splitLines(draft.workspace_roots) });
             }
@@ -644,7 +653,11 @@ window.__ModuleLoader__.load({
             h('label', { className: 'chk' },
               h('input', { type: 'checkbox', checked: Boolean(localEnabled), disabled: saving || snap.writable === false,
                 onChange: e => setField('local_enabled', e.target.checked) }),
-              '启用本地文献库检索')),
+              '启用本地文献库检索'),
+            h('label', { className: 'chk' },
+              h('input', { type: 'checkbox', checked: Boolean(zoteroApi), disabled: saving || snap.writable === false,
+                onChange: e => setField('zotero_api', e.target.checked) }),
+              'Zotero 7 本地 API 直连（127.0.0.1:23119）')),
           h('div', { className: 'grid' },
             h('label', null, '本地 PDF 文件夹路径（每行一个或逗号分隔）',
               h('textarea', { rows: 2, placeholder: '~/Papers 或 /Users/you/Papers', value: localDirsText,
@@ -713,7 +726,7 @@ window.__ModuleLoader__.load({
     }
     function Tail({ turn, open, sessionId, useChat }) {
       const select = React.useMemo(() => turnEvidence(turn.turn), [turn.turn]);
-      const { reviews, review, papers } = useChat(select);
+      const { reviews, review, papers, totalPapers } = useChat(select);
       const [exportMsg, setExportMsg] = useState('');
       const [, setTick] = useState(0);
       const list = Array.isArray(reviews) && reviews.length ? reviews : (review ? [review] : []);
@@ -743,7 +756,7 @@ window.__ModuleLoader__.load({
             btn('导出本轮全部核对记录（' + list.length + ' 组）', exportAll),
             exportMsg && h('small', { role: 'status' }, exportMsg)));
       }
-      return papers?.length ? h(Papers, { papers }) : null;
+      return papers?.length ? h(Papers, { papers, totalPapers }) : null;
     }
     return { inject: ['slots', 'sidebarRightTabs', 'sidebarRight'], apply(ctx) {
       ctx.effect(() => ctx.sidebarRightTabs.register({ id, kind, title: () => '原文对照' }), 'bear: evidence tab');

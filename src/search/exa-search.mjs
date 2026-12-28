@@ -199,7 +199,8 @@ export async function searchExaRich(query, {
     ? excludeDomains.map(normalizeDomainEntry).filter(Boolean)
     : [];
 
-  const numResults = Math.min(10, Math.max(6, Number(limit) || 8));
+  const parsedLimit = Math.floor(Number(limit));
+  const numResults = Math.min(10, Math.max(1, Number.isFinite(parsedLimit) && parsedLimit > 0 ? parsedLimit : 8));
   const searchType = ['auto', 'lite', 'deep-lite', 'deep', 'instant', 'fast'].includes(type) ? type : 'auto';
   const body = {
     query: cleanQuery.slice(0, 1000),
@@ -210,7 +211,6 @@ export async function searchExaRich(query, {
     ...(cleanExcludeDomains.length ? { excludeDomains: cleanExcludeDomains } : {}),
     contents: {
       text: { maxCharacters: Math.min(12000, Math.max(1000, maxTextChars)) },
-      highlights: true,
     },
     ...(from ? { startPublishedDate: new Date(Date.parse(from) - 1).toISOString() } : {}),
     ...(to ? { endPublishedDate: new Date(Date.parse(to) + 86400000).toISOString() } : {}),

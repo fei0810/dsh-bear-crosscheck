@@ -100,6 +100,8 @@ if (args.includes('--help') || args.includes('-h')) {
     '  BEAR_LOCAL_LIBRARY_DIRS   Local PDF directories (platform-safe delimiter)',
     '  BEAR_LOCAL_ATTACHMENT_ROOTS Extra authorized attachment directories (e.g. Zotero storage)',
     '  BEAR_ZOTERO_BIB           Path to exported Zotero .bib file',
+    '  BEAR_ZOTERO_API           Set to 1 to enable Zotero 7+ Local HTTP API (127.0.0.1:23119)',
+    '  BEAR_ZOTERO_PORT          Optional Zotero Local HTTP API port (default 23119)',
     '  BEAR_LOCAL_LIBRARY_MAX_FILES  Max local PDFs to index (default 200, range 1-2000)',
     '  BEAR_WORKSPACE_ROOTS      Authorized roots for bear_review file_path / report_path (defaults to safe cwd)',
     '  BEAR_MCP_RESULT_BYTES     Max MCP JSON result bytes (default 28672, range 7400-65536)',

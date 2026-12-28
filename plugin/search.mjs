@@ -405,7 +405,16 @@ export async function runSearch({
   if ((scope === 'local' || scope === 'hybrid') && typeof localSearch === 'function') {
     const localRes = await localSearch({ query: args.query, limit: args.limit ?? 10, doi: requestedDoi, exactTitle: Boolean(args.exact_title), signal });
     for (const [idx, cand] of (localRes?.candidates ?? []).entries()) localHits.push(localHit(cand, idx));
-    localDiagnostics.push({ provider: 'local_corpus', status: localRes?.status ?? 'ok', query: args.query, hit_count: localHits.length, relevant_count: localHits.length, successful: true, indexed_count: localRes?.indexed_count ?? 0 });
+    if (Array.isArray(localRes?.degradations) && localRes.degradations.length) degradations.push(...localRes.degradations);
+    localDiagnostics.push({
+      provider: 'local_corpus',
+      status: localRes?.status ?? 'ok',
+      query: args.query,
+      hit_count: localHits.length,
+      relevant_count: localHits.length,
+      successful: localRes?.successful !== false,
+      indexed_count: localRes?.indexed_count ?? 0,
+    });
   }
   if (scope === 'local') {
     if (typeof localSearch !== 'function') {
@@ -413,7 +422,7 @@ export async function runSearch({
     }
     const results = decorateHits(localHits);
     const citableHits = results.filter(h => h.citable === true).length;
-    const localAssess = mergeAssessmentWithLocal({ status: 'insufficient', query_plan: queryPlan, source_results: [], counts: zeroCounts(), sufficiency: { sufficient: false, reasons: [] }, degradations }, results, localDiagnostics);
+    const localAssess = mergeAssessmentWithLocal({ status: 'insufficient', query_plan: queryPlan, source_results: [], counts: zeroCounts(), sufficiency: { sufficient: false, thresholds: {}, missing: [], reasons: [], facet_coverage: [], excluded_hits: [] }, degradations }, results, localDiagnostics);
     const set = computeEvidenceSet(results);
     const st = results.length ? 'completed' : 'empty';
     return { ok: true, status: st, transport_status: st, query: args.query, effective_mode: queryPlan.mode, scope: 'local', local_hits: localHits, total_hits: results.length, citable_hits: citableHits, results, providers_queried: ['local_corpus'], evidence_set: set, diagnostics: localDiagnostics, retrieval_assessment: localAssess, degradations };

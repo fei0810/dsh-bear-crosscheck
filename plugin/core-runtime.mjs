@@ -158,8 +158,8 @@ export function createCrossCheckRuntime({
     return '';
   }
 
-  function attachWorkflowResult(tool, result, ownerId = 'default', meta = {}) {
-    if (!result || typeof result !== 'object') return result;
+  function computeWorkflowGates(tool, result, ownerId = 'default') {
+    if (!result || typeof result !== 'object') return null;
     const cards = tool === 'read' ? (result.evidence_cards ?? []) : reviews.getCards(ownerId);
     const sessionHits = sessionHitsByOwner.get(ownerId) ?? [];
     const records = [
@@ -168,13 +168,18 @@ export function createCrossCheckRuntime({
       ...sessionHits,
       ...cards,
     ];
-    const gates = buildWorkflowGates({
+    return buildWorkflowGates({
       tool,
       result,
       outputText: workflowOutputText(result),
       allowedIdentifiers: identifiersFromRecords(records),
       cards,
     });
+  }
+
+  function attachWorkflowResult(tool, result, ownerId = 'default', meta = {}) {
+    if (!result || typeof result !== 'object') return result;
+    const gates = result.workflow_gates ?? computeWorkflowGates(tool, result, ownerId);
     localStats.record({
       tool,
       args: meta.args ?? {},
@@ -666,6 +671,11 @@ export function createCrossCheckRuntime({
         rememberSessionHits,
         lookupCitationPaper,
         finishSentenceReview: (oid, reviewArgs) => reviews.finish(oid, reviewArgs, sessionHitsByOwner.get(oid) ?? []),
+        attachGates: res => {
+          if (!res || typeof res !== 'object') return res;
+          const gates = computeWorkflowGates('review', res, ownerId);
+          return gates ? { ...res, workflow_gates: gates } : res;
+        },
         maxResultBytes,
         toolBudgetMs,
         onProgress,

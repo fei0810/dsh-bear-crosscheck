@@ -13,6 +13,7 @@ import {
   parseManuscriptCitations,
 } from './manuscript-audit.mjs';
 import { finalizeBatchAuditSize, renderReviewMarkdownReport } from './markdown-report.mjs';
+import { renderInteractiveHtmlReport } from './html-report.mjs';
 import { annotateSentenceFileAnchors } from './sentence-align.mjs';
 import {
   DEFAULT_MAX_WORKSPACE_CHARS,
@@ -96,28 +97,55 @@ function summarizeChunkList(chunks) {
   }));
 }
 
-async function attachReportArtifact(result, fullReportPayload, { reportPath, workspaceRoots, forbiddenRealPaths = [], onReport }) {
-  const reportMd = fullReportPayload ? renderReviewMarkdownReport(fullReportPayload) : renderReviewMarkdownReport(result);
+async function attachReportArtifact(result, fullReportPayload, {
+  reportPath,
+  workspaceRoots,
+  forbiddenRealPaths = [],
+  onReport,
+  attachGates,
+  skipDiskWrite = false,
+}) {
+  const gatedResult = typeof attachGates === 'function' && result?.ok ? attachGates(result) : result;
+  const gatedFull = typeof attachGates === 'function' && fullReportPayload?.ok
+    ? (fullReportPayload === result ? gatedResult : attachGates(fullReportPayload))
+    : fullReportPayload;
+  const payloadForReport = gatedFull ?? gatedResult;
+  const reportMd = renderReviewMarkdownReport(payloadForReport);
   if (typeof onReport === 'function' && reportMd) onReport(reportMd);
-  if (!reportPath || !result?.ok) return result;
+  if (!reportPath || !gatedResult?.ok) return gatedResult;
+  if (skipDiskWrite) {
+    return {
+      ...gatedResult,
+      report_artifacts: {
+        ok: false,
+        skipped: true,
+        reason: 'section_plan_or_chunk_preview_not_written',
+      },
+    };
+  }
+  const lowerPath = reportPath.toLowerCase();
+  const isHtmlReport = lowerPath.endsWith('.html') || lowerPath.endsWith('.htm');
+  const reportHtml = isHtmlReport ? renderInteractiveHtmlReport(payloadForReport) : null;
   const writeRes = await writeWorkspaceAuditArtifacts({
     reportPath,
     reportMarkdown: reportMd,
-    correctedBibtex: fullReportPayload?.corrected_bibtex || result?.corrected_bibtex || '',
+    reportHtml,
+    correctedBibtex: payloadForReport?.corrected_bibtex || gatedResult?.corrected_bibtex || '',
     workspaceRoots,
     forbiddenRealPaths,
   });
   if (!writeRes.ok) {
     return {
-      ...result,
+      ...gatedResult,
       report_artifacts: { ok: false, error: writeRes.error },
     };
   }
   return {
-    ...result,
+    ...gatedResult,
     report_artifacts: {
       ok: true,
       report_path: writeRes.report_path,
+      report_format: writeRes.report_format,
       report_bytes: writeRes.report_bytes,
       ...(writeRes.bib_patch_path ? { bib_patch_path: writeRes.bib_patch_path, bib_patch_bytes: writeRes.bib_patch_bytes } : {}),
     },
@@ -145,6 +173,7 @@ export async function executeReviewRequest({
   rememberSessionHits,
   lookupCitationPaper,
   finishSentenceReview,
+  attachGates = null,
   maxResultBytes = 7400,
   toolBudgetMs = 0,
   onProgress = null,
@@ -362,7 +391,7 @@ export async function executeReviewRequest({
     if (mergedFull && (fullBatches.length > 1 || budgetStoppedEarly)) {
       finalResult = finalizeBatchAuditSize(structuredClone(mergedFull), { formatBibtexEntry, maxBytes: maxResultBytes });
     }
-    return attachReportArtifact(finalResult, mergedFull, { reportPath, workspaceRoots, forbiddenRealPaths, onReport });
+    return attachReportArtifact(finalResult, mergedFull, { reportPath, workspaceRoots, forbiddenRealPaths, onReport, attachGates });
   }
 
   // Sentence mode: support long-file chunk planning, raw chunk inspection, and targeted chunk verification.
@@ -380,7 +409,7 @@ export async function executeReviewRequest({
       total_chunks: chunks.length,
       chunks: summarizeChunkList(chunks),
     };
-    return attachReportArtifact(planResult, planResult, { reportPath, workspaceRoots, forbiddenRealPaths, onReport });
+    return attachReportArtifact(planResult, planResult, { reportPath, workspaceRoots, forbiddenRealPaths, onReport, attachGates, skipDiskWrite: true });
   }
 
   if (hasFilePath && hasExplicitChunk && !Array.isArray(args?.sentences)) {
@@ -400,7 +429,7 @@ export async function executeReviewRequest({
       sentence_count: target.sentence_count,
       draft: target.text,
     };
-    return attachReportArtifact(chunkView, chunkView, { reportPath, workspaceRoots, forbiddenRealPaths, onReport });
+    return attachReportArtifact(chunkView, chunkView, { reportPath, workspaceRoots, forbiddenRealPaths, onReport, attachGates, skipDiskWrite: true });
   }
 
   let sentenceDraft = effectiveDraft;
@@ -431,5 +460,5 @@ export async function executeReviewRequest({
       sourceFile,
     });
   }
-  return attachReportArtifact(sentenceRes, sentenceRes, { reportPath, workspaceRoots, forbiddenRealPaths, onReport });
+  return attachReportArtifact(sentenceRes, sentenceRes, { reportPath, workspaceRoots, forbiddenRealPaths, onReport, attachGates });
 }

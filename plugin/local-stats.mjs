@@ -9,6 +9,7 @@ import { constants as fsConstants, existsSync, mkdirSync, readFileSync, renameSy
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { resolveWorkspaceRoots } from './workspace-input.mjs';
+import { createZoteroClient } from './zotero-client.mjs';
 
 const STATS_FILE = 'tool-stats.json';
 
@@ -153,6 +154,10 @@ export async function runDoctorCheck({ config, resolveCredential, stateRoot, ver
       configured_dirs: dirChecks.length,
       readable_dirs: dirChecks.filter(x => x.readable).length,
       zotero_bib_set: Boolean(config?.retrieval?.local_library?.zotero_bib),
+      zotero_api: config?.retrieval?.local_library?.zotero_api === true,
+      ...(config?.retrieval?.local_library?.zotero_api === true && stateRoot
+        ? { zotero_local_api: await createZoteroClient({ stateRoot }).probe({ port: config?.retrieval?.local_library?.zotero_port }) }
+        : {}),
     },
     state_root_configured: Boolean(stateRoot),
   };

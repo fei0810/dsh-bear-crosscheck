@@ -8,7 +8,9 @@ import { mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from 
 import { dirname, extname, join, sep } from 'node:path';
 import { canonicalJson } from '../src/core/corpus-schema.mjs';
 import { normalizeDoi, normalizeTitle } from '../src/search/corpus-query.mjs';
-import { buildAllowedRoots, expandHome, normalizeLocalBasename, parseBibAttachmentPaths, resolveSafeFile } from './local-paths.mjs';
+import { parseZoteroBib } from './local-bib-parser.mjs';
+import { buildAllowedRoots, expandHome, normalizeLocalBasename, resolveSafeFile } from './local-paths.mjs';
+import { buildZoteroAllowedRoots, createZoteroClient } from './zotero-client.mjs';
 import { extractMetadataFromFirstPages, sanitizeSniffedDoi, sniffDoiFromPdfBytes } from './local-pdf-sniff.mjs';
 import {
   MAX_LOCAL_TABULAR_BYTES,
@@ -19,13 +21,12 @@ import {
   queryMentionsSupplement,
 } from './local-supplements.mjs';
 import { surnameTokens } from './manuscript-audit.mjs';
-import { hasSampleCounts } from './passage-link.mjs';
+import { buildLocalPassages, localQueryTokens as queryTokens } from './local-passages.mjs';
 
 const CACHE_SCHEMA_VERSION = 3;
 const INDEX_SCHEMA_VERSION = 3;
 const SYNC_SHORT_CIRCUIT_MS = 30_000;
 const MAX_SCAN_DEPTH = 5;
-const STOP_WORDS = new Set(['the', 'and', 'for', 'with', 'from', 'that', 'this', 'into', 'using', 'based', 'study', 'analysis']);
 const docTokenCache = new WeakMap();
 
 const sha256 = v => createHash('sha256').update(v).digest('hex');
@@ -40,95 +41,6 @@ async function atomicWriteJson(filePath, payload) {
 let pdfParserPromise;
 function loadPdfParser() {
   return (pdfParserPromise ??= import('../src/search/corpus-pdf.mjs'));
-}
-
-function queryTokens(raw) {
-  return (String(raw ?? '').normalize('NFKC').toLowerCase().match(/[\p{L}\p{N}]{2,}/gu) ?? [])
-    .filter(w => !STOP_WORDS.has(w));
-}
-
-function readBalancedValue(src, start) {
-  const open = src[start];
-  const close = open === '{' ? '}' : '"';
-  let depth = open === '{' ? 1 : 0;
-  let i = start + 1;
-  while (i < src.length) {
-    const ch = src[i];
-    if (ch === '\\') { i += 2; continue; }
-    if (open === '{') {
-      if (ch === '{') depth++;
-      else if (ch === '}') {
-        depth--;
-        if (depth === 0) return { value: src.slice(start + 1, i), end: i + 1 };
-      }
-    } else if (ch === close) {
-      return { value: src.slice(start + 1, i), end: i + 1 };
-    }
-    i++;
-  }
-  return { value: src.slice(start + 1), end: src.length };
-}
-
-function parseZoteroBib(content, bibDir) {
-  const byPath = new Map();
-  const src = String(content ?? '');
-  const headRe = /@([a-zA-Z]+)\s*\{\s*([^,\s{}]+)\s*,/g;
-  let m;
-  while ((m = headRe.exec(src))) {
-    if (m[1].toLowerCase() === 'comment' || m[1].toLowerCase() === 'string') continue;
-    let depth = 1;
-    let i = m.index + m[0].length;
-    let inQuote = false;
-    while (i < src.length && depth > 0) {
-      const ch = src[i];
-      if (ch === '\\') { i += 2; continue; }
-      if (ch === '"') inQuote = !inQuote;
-      else if (!inQuote) {
-        if (ch === '{') depth++;
-        else if (ch === '}') depth--;
-      }
-      i++;
-    }
-    const body = src.slice(m.index + m[0].length, Math.max(m.index + m[0].length, i - 1));
-    headRe.lastIndex = i;
-
-    const fields = {};
-    let pos = 0;
-    while (pos < body.length) {
-      while (pos < body.length && /[\s,]/.test(body[pos])) pos++;
-      if (pos >= body.length) break;
-      const km = /^([a-zA-Z0-9_-]+)\s*=\s*/.exec(body.slice(pos));
-      if (!km) { pos++; continue; }
-      const fk = km[1].toLowerCase();
-      pos += km[0].length;
-      if (pos >= body.length) break;
-      let val = '';
-      if (body[pos] === '{' || body[pos] === '"') {
-        const res = readBalancedValue(body, pos);
-        val = res.value;
-        pos = res.end;
-      } else {
-        const bare = /^[^,\s}]+/.exec(body.slice(pos))?.[0] || '';
-        val = bare;
-        pos += bare.length;
-      }
-      fields[fk] = val.replace(/\s+/g, ' ').trim();
-    }
-
-    const ym = /\b((?:19|20)\d{2})\b/.exec(fields.year || '');
-    const meta = {
-      title: (fields.title || '').replace(/[{}]/g, '').trim(),
-      authors: String(fields.author || '').split(/\s+and\s+/i).map(s => s.replace(/[{}]/g, '').trim()).filter(Boolean),
-      year: ym ? Number(ym[1]) : null,
-      venue: (fields.journal || fields.booktitle || '').replace(/[{}]/g, '').trim(),
-      doi: normalizeDoi(fields.doi || ''),
-      abstract: (fields.abstract || '').replace(/[{}]/g, '').trim(),
-    };
-    for (const p of parseBibAttachmentPaths(fields.file || '', bibDir)) {
-      byPath.set(p, meta);
-    }
-  }
-  return { byPath };
 }
 
 function titleFromFilename(filePath) {
@@ -163,6 +75,7 @@ async function walkLocalFiles(rootDir, realRoot, maxFiles, depth = 0, seen = new
 export function createLocalLibrary({ getConfig, stateRoot }) {
   const indexPath = join(stateRoot, 'local-library-index.json');
   const cacheDir = join(stateRoot, 'local-library-cache');
+  const zoteroClient = createZoteroClient({ stateRoot });
   const artifactLru = new Map();
   let memoryIndex = null;
   let lastSyncAt = 0;
@@ -176,21 +89,27 @@ export function createLocalLibrary({ getConfig, stateRoot }) {
     const dirs = (Array.isArray(raw.dirs) ? raw.dirs : []).map(p => expandHome(p)).filter(Boolean);
     const attachmentRoots = (Array.isArray(raw.attachment_roots) ? raw.attachment_roots : []).map(p => expandHome(p)).filter(Boolean);
     const zoteroBib = raw.zotero_bib ? expandHome(raw.zotero_bib) : '';
+    const zoteroApi = raw.zotero_api === true;
+    const rawPort = Number(raw.zotero_port);
+    const zoteroPort = Number.isSafeInteger(rawPort) && rawPort >= 1024 && rawPort <= 65535 ? rawPort : 23119;
     const maxFiles = Number.isSafeInteger(raw.max_files) ? Math.min(2000, Math.max(1, raw.max_files)) : 200;
-    return { enabled: raw.enabled !== false, dirs, attachmentRoots, zoteroBib, maxFiles };
+    return { enabled: raw.enabled !== false, dirs, attachmentRoots, zoteroBib, zoteroApi, zoteroPort, maxFiles };
   }
 
   function isConfigured() {
     const s = settings();
-    return s.enabled && (s.dirs.length > 0 || Boolean(s.zoteroBib));
+    return s.enabled && (s.dirs.length > 0 || Boolean(s.zoteroBib) || s.zoteroApi);
   }
 
   function stats() {
     const s = settings();
+    const hasStaticSource = s.dirs.length > 0 || Boolean(s.zoteroBib);
     return {
       enabled: s.enabled,
       configured: isConfigured(),
-      indexed_docs: memoryIndex?.docs?.length ?? 0,
+      zotero_api: s.zoteroApi,
+      ...(s.zoteroApi ? { zotero_mode: 'live_api' } : {}),
+      ...(hasStaticSource || !s.zoteroApi ? { indexed_docs: memoryIndex?.docs?.length ?? 0 } : {}),
       ...(lastOutOfRootCount > 0 ? { out_of_root_skipped: lastOutOfRootCount } : {}),
     };
   }
@@ -463,9 +382,30 @@ export function createLocalLibrary({ getConfig, stateRoot }) {
     };
   }
 
+  function zoteroEntryToCandidate(entry) {
+    return {
+      document: {
+        source_id: entry.source_id,
+        doc_id: entry.doc_id,
+        origin: 'zotero_local_api',
+        attachment_status: entry.attachment_status,
+        metadata: {
+          title: entry.title,
+          authors: entry.authors,
+          year: entry.year,
+          venue: entry.venue,
+          doi: entry.doi,
+          abstract: entry.abstract,
+        },
+      },
+      score: entry.score,
+      matched_fields: entry.matched_fields,
+    };
+  }
+
   async function search({ query, limit = 10, doi = null, exactTitle = false, signal } = {}) {
+    const s = settings();
     const docs = await syncIndex(signal);
-    if (!docs.length) return { status: 'empty', candidates: [], indexed_count: 0 };
     const wantDoi = normalizeDoi(doi ?? query);
     const scored = [];
     for (const doc of docs) {
@@ -476,194 +416,169 @@ export function createLocalLibrary({ getConfig, stateRoot }) {
     }
     scored.sort((a, b) => b.score - a.score);
     const candidates = scored.slice(0, limit).map(item => toCandidate(item.doc, Number(item.score.toFixed(3)), item.matched_fields));
-    return { status: candidates.length ? 'completed' : 'empty', candidates, indexed_count: docs.length, ...(lastOutOfRootCount > 0 ? { out_of_root_skipped: lastOutOfRootCount } : {}) };
+    const degradations = [];
+    let successful = true;
+    let zoteroCount = 0;
+
+    if (s.enabled && s.zoteroApi) {
+      const zAllowedRoots = await buildZoteroAllowedRoots(s);
+      const zRes = await zoteroClient.search({ query, doi: wantDoi, limit, exactTitle, port: s.zoteroPort, allowedRoots: zAllowedRoots, signal });
+      degradations.push(...(zRes.degradations ?? []));
+      if (!zRes.successful && !docs.length) successful = false;
+      const seenDois = new Set(candidates.map(c => normalizeDoi(c.document?.metadata?.doi)).filter(Boolean));
+      const seenTitles = new Set(candidates.map(c => normalizeTitle(c.document?.metadata?.title)).filter(Boolean));
+      for (const entry of zRes.entries ?? []) {
+        const dKey = normalizeDoi(entry.doi);
+        const tKey = normalizeTitle(entry.title);
+        if ((dKey && seenDois.has(dKey)) || (tKey && seenTitles.has(tKey))) continue;
+        if (dKey) seenDois.add(dKey);
+        if (tKey) seenTitles.add(tKey);
+        candidates.push(zoteroEntryToCandidate(entry));
+        zoteroCount += 1;
+      }
+      candidates.sort((a, b) => b.score - a.score);
+    }
+
+    const finalCands = candidates.slice(0, limit);
+    return {
+      status: finalCands.length ? 'completed' : 'empty',
+      successful,
+      candidates: finalCands,
+      indexed_count: docs.length + zoteroCount,
+      ...(degradations.length ? { degradations } : {}),
+      ...(lastOutOfRootCount > 0 ? { out_of_root_skipped: lastOutOfRootCount } : {}),
+    };
   }
 
   async function findByDoi(doi, { signal } = {}) {
     const want = normalizeDoi(doi);
     if (!want) return null;
     const docs = await syncIndex(signal);
-    return docs.find(d => d.doi === want && !d.is_supplementary && (d.kind || 'pdf') === 'pdf')
+    const localHit = docs.find(d => d.doi === want && !d.is_supplementary && (d.kind || 'pdf') === 'pdf')
       ?? docs.find(d => d.doi === want)
       ?? null;
+    if (localHit) return localHit;
+    const s = settings();
+    if (s.enabled && s.zoteroApi) {
+      const zAllowedRoots = await buildZoteroAllowedRoots(s);
+      const zRes = await zoteroClient.search({ query: want, doi: want, limit: 3, port: s.zoteroPort, allowedRoots: zAllowedRoots, signal });
+      const matched = (zRes.entries ?? []).find(e => e.doi === want && e.attachment_status === 'authorized');
+      if (matched) return { doc_id: matched.doc_id, source_id: matched.source_id, doi: matched.doi, title: matched.title, origin: 'zotero_local_api' };
+    }
+    return null;
   }
 
-  function buildPassages(parsed, req) {
-    const pages = Array.isArray(parsed.pages) && parsed.pages.length
-      ? parsed.pages
-      : [{ page: 1, start: 0, end: parsed.full_text.length, text: parsed.full_text }];
-    const maxChars = req.max_chars ?? 6000;
-    const ctxChars = req.context_chars ?? 200;
-    const pageForOffset = off => pages.find(p => off >= p.start && off < p.end)?.page ?? 1;
-
-    if (req.quote) {
-      const idx = parsed.full_text.indexOf(req.quote);
-      if (idx < 0) return { passages: [], status: 'quote_not_found', next: null };
-      const end = idx + req.quote.length;
-      const pdfPage = pageForOffset(idx);
-      return {
-        status: 'ready',
-        next: null,
-        passages: [{
-          passage_id: `loc:${pdfPage}:${idx}:${end}`,
-          section: `Page ${pdfPage}`,
-          text: req.quote.slice(0, maxChars),
-          start: idx,
-          end: Math.min(end, idx + maxChars),
-          offset_unit: 'utf16',
-          pdf_page: pdfPage,
-          pdf_page_end: pageForOffset(Math.max(idx, end - 1)),
-          context_before: parsed.full_text.slice(Math.max(0, idx - ctxChars), idx),
-          context_after: parsed.full_text.slice(end, end + ctxChars),
-        }],
-      };
-    }
-
-    if (Number.isSafeInteger(req.offset)) {
-      if (req.offset < 0 || req.offset >= parsed.full_text.length) return { passages: [], status: 'offset_out_of_range', next: null };
-      const slice = parsed.full_text.slice(req.offset, req.offset + maxChars);
-      const end = req.offset + slice.length;
-      const pdfPage = pageForOffset(req.offset);
-      return {
-        status: 'ready',
-        next: end < parsed.full_text.length ? { offset: end, max_chars: maxChars, reason: 'more_text' } : null,
-        passages: [{
-          passage_id: `loc:${pdfPage}:${req.offset}:${end}`,
-          section: `Page ${pdfPage}`,
-          text: slice,
-          start: req.offset,
-          end,
-          offset_unit: 'utf16',
-          pdf_page: pdfPage,
-          pdf_page_end: pageForOffset(Math.max(req.offset, end - 1)),
-          context_before: parsed.full_text.slice(Math.max(0, req.offset - ctxChars), req.offset),
-          context_after: parsed.full_text.slice(end, end + ctxChars),
-        }],
-      };
-    }
-
-    if (Array.isArray(req.pages) && req.pages.length) {
-      const picked = [];
-      let used = 0;
-      for (const pNum of req.pages) {
-        const pg = pages.find(p => p.page === pNum);
-        if (!pg) continue;
-        const allow = Math.min(pg.text.length, maxChars - used);
-        if (allow <= 0) break;
-        picked.push({
-          passage_id: `loc:${pg.page}:${pg.start}:${pg.start + allow}`,
-          section: `Page ${pg.page}`,
-          text: pg.text.slice(0, allow),
-          start: pg.start,
-          end: pg.start + allow,
-          offset_unit: 'utf16',
-          pdf_page: pg.page,
-          pdf_page_end: pg.page,
-          context_before: '',
-          context_after: '',
-          truncated: allow < pg.text.length,
-        });
-        used += allow;
+  async function resolveZoteroTarget(req, s) {
+    const entry = req.doc_id?.startsWith('zot_')
+      ? await zoteroClient.findByDocId(req.doc_id)
+      : null;
+    if (!entry) return { target: null, allowedRoots: null, degradation: null };
+    const zAllowedRoots = await buildZoteroAllowedRoots(s);
+    for (const cand of entry.candidates ?? []) {
+      const verified = await resolveSafeFile(cand, zAllowedRoots);
+      if (verified) {
+        const bytes = await readFile(verified.real);
+        const fileSha = sha256(bytes);
+        return {
+          allowedRoots: zAllowedRoots,
+          degradation: null,
+          target: {
+            source_id: entry.source_id,
+            doc_id: entry.doc_id,
+            path: verified.real,
+            kind: 'pdf',
+            size: verified.size,
+            mtimeMs: verified.mtimeMs,
+            sha256: fileSha,
+            title: entry.title,
+            authors: entry.authors,
+            year: entry.year,
+            venue: entry.venue,
+            doi: entry.doi,
+            abstract: entry.abstract,
+            text_head_4k: '',
+            parsed: false,
+            supplements: [],
+          },
+        };
       }
-      return { status: picked.length ? 'ready' : 'page_unavailable', passages: picked, next: null };
     }
-
-    const qTerms = queryTokens(req.query);
-    const qualTerms = queryTokens(req.qualifier_query);
-    if (qTerms.length || qualTerms.length) {
-      const blocks = (parsed.blocks?.length ? parsed.blocks : pages).filter(b => typeof b.text === 'string' && b.text.trim());
-      const ranked = blocks.map(b => {
-        const words = new Set(queryTokens(b.text));
-        let fScore = 0;
-        let qScore = 0;
-        for (const t of qTerms) if (words.has(t)) fScore++;
-        for (const t of qualTerms) if (words.has(t)) qScore++;
-        const roles = [];
-        if (fScore > 0) roles.push('finding');
-        if (qScore > 0) roles.push('qualifier');
-        if ((fScore > 0 || qScore > 0) && hasSampleCounts(b.text)) roles.push('design_context');
-        return { b, score: fScore * 2 + qScore * 2.2, roles };
-      }).filter(r => r.score > 0).sort((a, b) => b.score - a.score);
-
-      const passages = [];
-      let used = 0;
-      for (const { b, roles } of ranked) {
-        if (passages.length >= 6 || used >= maxChars) break;
-        const txt = b.text.slice(0, maxChars - used);
-        const pdfPage = b.page ?? pageForOffset(b.start);
-        passages.push({
-          passage_id: `loc:${pdfPage}:${b.start}:${b.start + txt.length}`,
-          section: `Page ${pdfPage}`,
-          text: txt,
-          start: b.start,
-          end: b.start + txt.length,
-          offset_unit: 'utf16',
-          pdf_page: pdfPage,
-          pdf_page_end: pdfPage,
-          search_roles: roles,
-          context_before: parsed.full_text.slice(Math.max(0, b.start - ctxChars), b.start),
-          context_after: parsed.full_text.slice(b.start + txt.length, b.start + txt.length + ctxChars),
-        });
-        used += txt.length;
-      }
-      if (passages.length) return { status: 'ready', passages, next: null };
-    }
-
-    const slice = parsed.full_text.slice(0, maxChars);
-    return {
-      status: 'ready',
-      next: slice.length < parsed.full_text.length ? { offset: slice.length, max_chars: maxChars, reason: 'more_text' } : null,
-      passages: [{
-        passage_id: `loc:1:0:${slice.length}`,
-        section: 'Page 1',
-        text: slice,
-        start: 0,
-        end: slice.length,
-        offset_unit: 'utf16',
-        pdf_page: 1,
-        pdf_page_end: pageForOffset(Math.max(0, slice.length - 1)),
-        context_before: '',
-        context_after: parsed.full_text.slice(slice.length, slice.length + ctxChars),
-      }],
-    };
+    const hasCandidateOutside = (entry.candidates ?? []).some(cand => {
+      const norm = String(cand ?? '');
+      return !zAllowedRoots.some(r => norm === r || norm.startsWith(`${r}/`) || norm.startsWith(`${r}\\`));
+    });
+    const reason = (entry.attachment_status === 'outside_allowed_roots' || hasCandidateOutside || (!zAllowedRoots.length && (entry.candidates?.length ?? 0) > 0))
+      ? 'zotero_attachment_outside_allowed_roots'
+      : 'zotero_attachment_not_local';
+    return { target: null, allowedRoots: zAllowedRoots, degradation: zoteroClient.degradationFor(reason, s.zoteroPort) };
   }
 
   async function read(req = {}) {
-    const docs = await syncIndex(req.signal);
-    if (!docs.length) return { ok: false, status: 'not_indexed', passages: [], candidates: [] };
+    const s = settings();
     let target = null;
-    if (req.doc_id) target = docs.find(d => d.doc_id === req.doc_id || d.source_id === req.doc_id) ?? null;
-    else if (req.path) {
-      const wanted = expandHome(req.path);
-      const realWanted = await realpath(wanted).catch(() => wanted);
-      const { allowedRoots: rRoots } = await buildAllowedRoots(settings());
-      const allowedMatches = docs.filter(d => d.path === realWanted || rRoots.some(r => d.path === join(r, String(req.path).replace(/\\/g, '/'))));
-      target = allowedMatches.length === 1 ? allowedMatches[0] : null;
-      if (!target && !allowedMatches.length) {
-        const directSafe = await resolveSafeFile(wanted, rRoots);
-        if (!directSafe && lastOutOfRootCount > 0) {
-          return {
-            ok: false, status: 'not_found', passages: [], candidates: [],
-            degradations: [{ capability: 'retrieval.local_library', reason_code: 'local_path_outside_allowed_roots', impact: 'Requested file is outside allowed retrieval.local_library.dirs / attachment_roots; add its parent directory explicitly', retryable: false }],
-          };
+    let overrideAllowedRoots = null;
+    if (typeof req.doc_id === 'string' && req.doc_id.startsWith('zot_')) {
+      if (!s.enabled || !s.zoteroApi) return { ok: false, status: 'not_indexed', passages: [], candidates: [] };
+      const zResolved = await resolveZoteroTarget(req, s);
+      if (!zResolved.target) {
+        return {
+          ok: false,
+          status: 'not_found',
+          passages: [],
+          candidates: [],
+          ...(zResolved.degradation ? { degradations: [zResolved.degradation] } : {}),
+        };
+      }
+      target = zResolved.target;
+      overrideAllowedRoots = zResolved.allowedRoots;
+    } else {
+      const docs = await syncIndex(req.signal);
+      if (!docs.length && !s.zoteroApi) return { ok: false, status: 'not_indexed', passages: [], candidates: [] };
+      if (req.doc_id) target = docs.find(d => d.doc_id === req.doc_id || d.source_id === req.doc_id) ?? null;
+      else if (req.path) {
+        const wanted = expandHome(req.path);
+        const realWanted = await realpath(wanted).catch(() => wanted);
+        const { allowedRoots: rRoots } = await buildAllowedRoots(s);
+        const allowedMatches = docs.filter(d => d.path === realWanted || rRoots.some(r => d.path === join(r, String(req.path).replace(/\\/g, '/'))));
+        target = allowedMatches.length === 1 ? allowedMatches[0] : null;
+        if (!target && !allowedMatches.length) {
+          const directSafe = await resolveSafeFile(wanted, rRoots);
+          if (!directSafe && lastOutOfRootCount > 0) {
+            return {
+              ok: false, status: 'not_found', passages: [], candidates: [],
+              degradations: [{ capability: 'retrieval.local_library', reason_code: 'local_path_outside_allowed_roots', impact: 'Requested file is outside allowed retrieval.local_library.dirs / attachment_roots; add its parent directory explicitly', retryable: false }],
+            };
+          }
+        }
+      } else if (req.doi) {
+        const wantDoi = normalizeDoi(req.doi);
+        target = docs.find(d => d.doi === wantDoi) ?? null;
+      } else if (req.query) {
+        const sr = await search({ query: req.query, limit: 5, signal: req.signal });
+        if (!sr.candidates.length) return { ok: false, status: 'not_found', passages: [], candidates: [] };
+        const top = sr.candidates;
+        if (top.length > 1 && top[0].score < 1.5 && top[1].score >= top[0].score * 0.8) {
+          return { ok: false, status: 'needs_selection', candidates: top, passages: [] };
+        }
+        const pickedId = top[0].document.doc_id;
+        if (pickedId?.startsWith('zot_')) {
+          const zResolved = await resolveZoteroTarget({ doc_id: pickedId }, s);
+          if (!zResolved.target) {
+            return {
+              ok: false, status: 'not_found', passages: [], candidates: [],
+              ...(zResolved.degradation ? { degradations: [zResolved.degradation] } : {}),
+            };
+          }
+          target = zResolved.target;
+          overrideAllowedRoots = zResolved.allowedRoots;
+        } else {
+          target = docs.find(d => d.doc_id === pickedId) ?? null;
         }
       }
-    } else if (req.doi) {
-      const wantDoi = normalizeDoi(req.doi);
-      target = docs.find(d => d.doi === wantDoi) ?? null;
-    } else if (req.query) {
-      const sr = await search({ query: req.query, limit: 5, signal: req.signal });
-      if (!sr.candidates.length) return { ok: false, status: 'not_found', passages: [], candidates: [] };
-      const top = sr.candidates;
-      if (top.length > 1 && top[0].score < 1.5 && top[1].score >= top[0].score * 0.8) {
-        return { ok: false, status: 'needs_selection', candidates: top, passages: [] };
-      }
-      target = docs.find(d => d.doc_id === top[0].document.doc_id) ?? null;
+      if (!target) return { ok: false, status: 'not_found', passages: [], candidates: [] };
     }
-    if (!target) return { ok: false, status: 'not_found', passages: [], candidates: [] };
 
-    const s = settings();
-    const { allowedRoots } = await buildAllowedRoots(s);
+    const allowedRoots = overrideAllowedRoots ?? (await buildAllowedRoots(s)).allowedRoots;
     const verified = await resolveSafeFile(target.path, allowedRoots);
     if (!verified) return { ok: false, status: 'not_found', passages: [], candidates: [] };
 
@@ -720,7 +635,7 @@ export function createLocalLibrary({ getConfig, stateRoot }) {
       }
       await persistIndex().catch(() => {});
     }
-    const built = buildPassages(cached, req);
+    const built = buildLocalPassages(cached, req);
     const suppHint = target.supplements?.length && queryMentionsSupplement(req.query)
       ? `Related local supplements available: ${target.supplements.map(sp => `${sp.filename} (doc_id="${sp.doc_id}")`).join(', ')}. Call bear_read({ doc_id, query }) to inspect supplementary tables or methods.`
       : null;

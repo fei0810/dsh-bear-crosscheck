@@ -61,6 +61,8 @@ export const DEFAULT_CONFIG = Object.freeze({
       dirs: Object.freeze([]),
       attachment_roots: Object.freeze([]),
       zotero_bib: null,
+      zotero_api: false,
+      zotero_port: 23119,
       max_files: 200,
     }),
     bohr: Object.freeze({
@@ -115,6 +117,10 @@ export function buildConfigSchema(Schema) {
           .description('额外授权读取的本地附件根目录（如 ~/Zotero/storage；仅允许显式授权目录，不自动扫描）'),
         zotero_bib: Schema.string().default(null)
           .description('可选：Zotero / Better BibTeX 导出的 .bib 文件路径（自动关联题录、DOI 与同目录受控 PDF 附件）'),
+        zotero_api: Schema.boolean().default(false)
+          .description('可选：启用 Zotero 7+ 本地 HTTP API 直连（127.0.0.1:23119，免导 .bib；读取 PDF 仍须授权 attachment_roots）'),
+        zotero_port: Schema.natural().min(1024).max(65535).default(23119)
+          .description('Zotero 本地 HTTP API 端口（默认 23119，仅连接 127.0.0.1）'),
         max_files: Schema.natural().min(1).max(2000).default(200)
           .description('本地索引最多收录的 PDF 文件数（1-2000）'),
       }).description('本地 PDF / Zotero 文献库（可选）'),
@@ -335,6 +341,8 @@ export function fromEnvConfig(env = process.env) {
   const localDirs = splitLocalDirList(env.BEAR_LOCAL_LIBRARY_DIRS || '');
   const attachmentRoots = splitLocalDirList(env.BEAR_LOCAL_ATTACHMENT_ROOTS || '');
   const zoteroBib = (env.BEAR_ZOTERO_BIB || '').trim() || null;
+  const zoteroApi = env.BEAR_ZOTERO_API === '1' || String(env.BEAR_ZOTERO_API || '').toLowerCase() === 'true';
+  const rawZoteroPort = Number(env.BEAR_ZOTERO_PORT);
   const rawLocalMax = Number(env.BEAR_LOCAL_LIBRARY_MAX_FILES);
 
   const rawConfig = {
@@ -347,6 +355,8 @@ export function fromEnvConfig(env = process.env) {
         dirs: localDirs,
         attachment_roots: attachmentRoots,
         zotero_bib: zoteroBib,
+        zotero_api: zoteroApi,
+        ...(Number.isSafeInteger(rawZoteroPort) && rawZoteroPort >= 1024 && rawZoteroPort <= 65535 ? { zotero_port: rawZoteroPort } : {}),
         ...(Number.isSafeInteger(rawLocalMax) && rawLocalMax >= 1 && rawLocalMax <= 2000 ? { max_files: rawLocalMax } : {}),
       },
       bohr: {

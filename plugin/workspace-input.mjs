@@ -11,9 +11,24 @@ import { randomBytes } from 'node:crypto';
 import { expandHome } from './local-paths.mjs';
 
 export const ALLOWED_MANUSCRIPT_EXTS = Object.freeze(['.md', '.markdown', '.tex', '.bib', '.bbl', '.txt']);
-export const ALLOWED_REPORT_EXTS = Object.freeze(['.md', '.markdown']);
+export const ALLOWED_REPORT_EXTS = Object.freeze(['.md', '.markdown', '.html', '.htm']);
 export const DEFAULT_MAX_WORKSPACE_BYTES = 512 * 1024;
 export const DEFAULT_MAX_WORKSPACE_CHARS = 200_000;
+
+export function sanitizePathForError(rawPath) {
+  const s = String(rawPath ?? '').trim();
+  if (!s) return '(empty)';
+  if (s.startsWith('~/') || s.startsWith('~\\') || isAbsolute(s) || /^[A-Za-z]:[\\/]/.test(s) || s.startsWith('\\\\')) {
+    return basename(s.replace(/\\/g, '/')) || '(redacted)';
+  }
+  return s;
+}
+
+function comparablePath(p) {
+  return (process.platform === 'darwin' || process.platform === 'win32')
+    ? String(p ?? '').toLowerCase()
+    : String(p ?? '');
+}
 
 const BLOCKED_PATH_SEGMENTS = new Set(['.git', '.ssh', '.gnupg', '.aws', 'node_modules']);
 const BLOCKED_BASENAME_RE = /^(?:\.env(?:\.|$)|\.npmrc$|\.pypirc$|id_(?:rsa|ed25519|ecdsa|dsa)|credentials(?:\.|$))/i;
@@ -137,7 +152,7 @@ export async function readWorkspaceDraftFile(rawPath, {
     if (!ALLOWED_MANUSCRIPT_EXTS.includes(realExt)) {
       return { ok: false, error: `Refused file_path: resolved extension "${realExt}" is not allowed.` };
     }
-    if (st.size <= 0) return { ok: false, error: `Manuscript file is empty: ${check.cleaned}` };
+    if (st.size <= 0) return { ok: false, error: `Manuscript file is empty: ${sanitizePathForError(check.cleaned)}` };
     if (st.size > maxBytes) {
       return { ok: false, error: `Manuscript file exceeds ${Math.round(maxBytes / 1024)} KiB limit (${st.size} bytes).` };
     }
@@ -149,13 +164,13 @@ export async function readWorkspaceDraftFile(rawPath, {
     return {
       ok: false,
       error: sawOutside
-        ? `Refused file_path outside authorized workspace roots: ${check.cleaned}`
-        : `Manuscript file not found inside authorized workspace roots: ${check.cleaned}`,
+        ? `Refused file_path outside authorized workspace roots: ${sanitizePathForError(check.cleaned)}`
+        : `Manuscript file not found inside authorized workspace roots: ${sanitizePathForError(check.cleaned)}`,
     };
   }
   const content = await readFile(resolved.real, 'utf8');
   if (content.includes('\0')) {
-    return { ok: false, error: `Refused binary file: ${check.cleaned}` };
+    return { ok: false, error: `Refused binary file: ${sanitizePathForError(check.cleaned)}` };
   }
   if (content.length > maxChars) {
     return { ok: false, error: `Manuscript text exceeds ${maxChars} characters (${content.length}). Split the file or pass a section.` };
@@ -232,6 +247,7 @@ async function atomicWriteText(targetPath, content) {
 export async function writeWorkspaceAuditArtifacts({
   reportPath,
   reportMarkdown,
+  reportHtml = null,
   correctedBibtex = '',
   workspaceRoots = [],
   forbiddenRealPaths = [],
@@ -242,16 +258,25 @@ export async function writeWorkspaceAuditArtifacts({
   if (!Array.isArray(workspaceRoots) || !workspaceRoots.length) {
     return { ok: false, error: 'Cannot write report_path: no authorized workspace root is configured.' };
   }
-  const forbiddenSet = new Set((Array.isArray(forbiddenRealPaths) ? forbiddenRealPaths : []).filter(Boolean));
+  const forbiddenSet = new Set((Array.isArray(forbiddenRealPaths) ? forbiddenRealPaths : []).filter(Boolean).map(comparablePath));
   const absTarget = (check.cleaned.startsWith('~/') || check.cleaned.startsWith('~\\') || isAbsolute(check.cleaned))
     ? expandHome(check.cleaned, home)
     : resolve(workspaceRoots[0], check.cleaned);
   const safeReport = await ensureSafeContainedTarget(absTarget, workspaceRoots, ALLOWED_REPORT_EXTS, 'report_path');
   if (!safeReport.ok) return safeReport;
-  if (forbiddenSet.has(safeReport.finalPath)) {
+  if (forbiddenSet.has(comparablePath(safeReport.finalPath))) {
     return { ok: false, error: 'Refused report_path: output report path must not overwrite the input manuscript file.' };
   }
-  await atomicWriteText(safeReport.finalPath, String(reportMarkdown ?? ''));
+  const isHtml = check.ext === '.html' || check.ext === '.htm';
+  const payload = isHtml ? String(reportHtml ?? '') : String(reportMarkdown ?? '');
+  if (isHtml && !payload) {
+    return { ok: false, error: 'Cannot write HTML report: empty HTML payload.' };
+  }
+  const reportBytes = Buffer.byteLength(payload, 'utf8');
+  if (isHtml && reportBytes > 8 * 1024 * 1024) {
+    return { ok: false, error: `HTML report exceeds 8 MiB limit (${reportBytes} bytes). Export as Markdown (.md) or audit smaller sections.` };
+  }
+  await atomicWriteText(safeReport.finalPath, payload);
 
   let bibPatchPath = null;
   let bibBytes = 0;
@@ -260,7 +285,7 @@ export async function writeWorkspaceAuditArtifacts({
     const extLen = extname(safeReport.finalPath).length;
     const rawBibTarget = `${safeReport.finalPath.slice(0, safeReport.finalPath.length - extLen)}.corrected.bib`;
     const safeBib = await ensureSafeContainedTarget(rawBibTarget, workspaceRoots, ['.bib'], 'bib_patch_path');
-    if (safeBib.ok && !forbiddenSet.has(safeBib.finalPath)) {
+    if (safeBib.ok && !forbiddenSet.has(comparablePath(safeBib.finalPath))) {
       await atomicWriteText(safeBib.finalPath, `${bibBody}\n`);
       bibPatchPath = formatDisplayPath(safeBib.finalPath, workspaceRoots);
       bibBytes = Buffer.byteLength(`${bibBody}\n`, 'utf8');
@@ -269,7 +294,8 @@ export async function writeWorkspaceAuditArtifacts({
   return {
     ok: true,
     report_path: formatDisplayPath(safeReport.finalPath, workspaceRoots),
-    report_bytes: Buffer.byteLength(String(reportMarkdown ?? ''), 'utf8'),
+    report_format: isHtml ? 'html' : 'markdown',
+    report_bytes: reportBytes,
     ...(bibPatchPath ? { bib_patch_path: bibPatchPath, bib_patch_bytes: bibBytes } : {}),
   };
 }

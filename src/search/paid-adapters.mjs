@@ -108,6 +108,9 @@ async function adapterExaPaid(query, { mode = 'auto', limit = 6, from, to, inclu
   const exaPool = parseOrderedKeyPool(exaApiKey);
   if (!exaPool.length) return { provider: 'exa_paid', status: 'exa_missing_api_key', url: endpoint, hits: [] };
 
+  const parsedLimit = Math.floor(Number(limit));
+  const exaLimit = Math.min(10, Math.max(1, Number.isFinite(parsedLimit) && parsedLimit > 0 ? parsedLimit : 8));
+
   const slot = acquireProviderSlot('exa_paid', { maxWaitMs: 35 });
   if (!slot.allowed) {
     return {
@@ -143,7 +146,7 @@ async function adapterExaPaid(query, { mode = 'auto', limit = 6, from, to, inclu
       mode,
       type: 'auto',
       includeDomains,
-      limit: Math.min(10, Math.max(8, Number(limit) || 8)),
+      limit: exaLimit,
       from,
       to,
       maxTextChars: 4500,
@@ -243,7 +246,7 @@ async function adapterExaPaid(query, { mode = 'auto', limit = 6, from, to, inclu
       summary: cleanSummary,
       sources_matched: ['exa_paid'],
     }));
-    if (hits.length >= limit) break;
+    if (hits.length >= exaLimit) break;
   }
   return { provider: 'exa_paid', status: hits.length ? 'completed' : 'empty', url: endpoint, hits };
 }

@@ -10,6 +10,7 @@ import { KEYLESS_PROVIDERS, fromEnvConfig, resolveRetrievalPlan } from '../plugi
 import { createCrossCheckRuntime } from '../plugin/core-runtime.mjs';
 import { runDoctorCheck } from '../plugin/local-stats.mjs';
 import { createOpenAccessReader } from '../plugin/open-access-reader.mjs';
+import { resetExaCircuit, searchExaRich } from '../src/search/exa-search.mjs';
 import {
   VERIFIED_PROVIDERS,
   federatedSearch,
@@ -116,11 +117,50 @@ test('[Exa & Parallel 学术增强] Exa 默认启用 category="publication" 并�
     assert.equal(seenExaBodies.length, 1);
     assert.equal(seenExaBodies[0].category, 'publication', 'Exa scholarly search must enable official publication category');
     assert.deepEqual(seenExaBodies[0].includeDomains, ['pubmed.ncbi.nlm.nih.gov']);
-    assert.equal(seenExaBodies[0].contents.highlights, true);
+    assert.equal(seenExaBodies[0].contents.highlights, undefined, 'Exa request must not send redundant highlights: true');
+    assert.equal(seenExaBodies[0].contents.text.maxCharacters, 4500);
+    assert.equal(seenExaBodies[0].numResults, 8);
     assert.ok(exaOut.providers_queried.includes('exa_paid'));
     assert.equal(exaOut.results[0].identifiers.pmid, '38456789');
     assert.equal(exaOut.results[0].identifiers.doi, '10.1056/nejmoa2401122');
     assert.equal(existsSync(join(stateDir, 'evidence')), false, 'must not create disk evidence/set_*.json files');
+
+    // 1b. Exa limit honors small values without forced floor and never exceeds 10
+    resetFederatedSearchState();
+    seenExaBodies.length = 0;
+    await exaRt.search({
+      query: 'GLP-1 receptor agonists acute pancreatitis cohort',
+      include_domains: ['pubmed.ncbi.nlm.nih.gov'],
+      limit: 3,
+    }, { ownerId: 'u-exa-small-limit' });
+    assert.equal(seenExaBodies.length, 1);
+    assert.equal(seenExaBodies[0].numResults, 3, 'Exa request must honor caller limit=3 without forced floor');
+    assert.equal(seenExaBodies[0].contents.highlights, undefined);
+
+    resetFederatedSearchState();
+    seenExaBodies.length = 0;
+    await exaRt.search({
+      query: 'GLP-1 receptor agonists acute pancreatitis cohort',
+      include_domains: ['pubmed.ncbi.nlm.nih.gov'],
+      limit: 25,
+    }, { ownerId: 'u-exa-large-limit' });
+    assert.equal(seenExaBodies.length, 1);
+    assert.equal(seenExaBodies[0].numResults, 8, 'federatedSearch caps Exa numResults at 8 (<= 10)');
+    assert.equal(seenExaBodies[0].contents.highlights, undefined);
+
+    resetExaCircuit();
+    try {
+      seenExaBodies.length = 0;
+      await searchExaRich('GLP-1 trial', { apiKey: 'exa-direct-key', limit: 25, request: mockFetch });
+      await searchExaRich('GLP-1 trial', { apiKey: 'exa-direct-key', limit: 2, request: mockFetch });
+      assert.equal(seenExaBodies.length, 2);
+      assert.equal(seenExaBodies[0].numResults, 10, 'direct searchExaRich must cap numResults at 10');
+      assert.equal(seenExaBodies[0].contents.highlights, undefined);
+      assert.equal(seenExaBodies[1].numResults, 2, 'direct searchExaRich must honor limit=2 without forced floor');
+      assert.equal(seenExaBodies[1].contents.highlights, undefined);
+    } finally {
+      resetExaCircuit();
+    }
 
     // 2. Exa inline site:pubmed.ncbi.nlm.nih.gov directive in query
     resetFederatedSearchState();
