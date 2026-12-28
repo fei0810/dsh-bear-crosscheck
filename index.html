@@ -1,0 +1,473 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="color-scheme" content="light only">
+  <meta name="theme-color" content="#FFFFFF">
+  <title>有据可查 · Bear CrossCheck — 这 25%，说的是谁？</title>
+  <meta name="description" content="有据可查帮你逐句核对论文里的引文。数字、研究对象和结论，都可以回到原文里看。支持 DeepSeek Harness 桌面端与 Claude Code、Codex、Cursor。">
+  <link rel="icon" type="image/svg+xml" href="./assets/icon.svg">
+  <link rel="stylesheet" href="./assets/site.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">跳到正文</a>
+
+  <header class="topbar" id="topbar">
+    <div class="container topbar-inner">
+      <a class="brand" href="#top" aria-label="有据可查 Bear CrossCheck 首页">
+        <img src="./assets/icon.svg" alt="" width="28" height="28">
+        <span class="brand-zh">有据可查</span>
+        <span class="brand-en">Bear CrossCheck</span>
+      </a>
+
+      <nav class="nav" aria-label="页面导航">
+        <a href="#demo" class="hide-xs">核对示例</a>
+        <a href="#reports">审查报告</a>
+        <a href="#install">安装</a>
+        <a href="https://github.com/fei0810/dsh-bear-crosscheck" target="_blank" rel="noopener" class="hide-xs">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main">
+    <!-- 第一屏：让读者亲手删掉三个字 -->
+    <section class="hero" id="top">
+      <div class="container">
+        <div class="hero-intro">
+          <h1 class="hero-title">这 25%，说的是谁？</h1>
+          <p class="hero-lead">有据可查帮你逐句核对论文里的引文。数字、研究对象和结论，都可以回到原文里看。</p>
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="#install">安装有据可查</a>
+            <a class="btn-text-arrow" href="./samples/sentence-review.html" target="_blank" rel="noopener">打开一份审查报告 <span aria-hidden="true">↗</span></a>
+          </div>
+        </div>
+
+        <div class="bench" id="demo" aria-label="核对示例">
+          <div class="bench-head">
+            <span class="bench-title">核对示例</span>
+            <span class="bench-hint">试着改动这句话</span>
+          </div>
+
+          <div class="bench-grid">
+            <div class="bench-col bench-manuscript">
+              <div class="col-label">稿件</div>
+              <p class="specimen-sentence" id="draft-sentence">
+                <span class="keep">25%</span> 的<button type="button" class="word-token" id="toggle-word-inline" aria-pressed="false" title="点击删掉或放回「可评估」">可评估</button><span id="draft-subject" class="subject-word">受试者</span>出现了这种不良反应。
+              </p>
+              <button type="button" class="bench-toggle" id="toggle-word-btn" aria-pressed="false">删掉「可评估」三个字</button>
+            </div>
+
+            <div class="bench-col bench-source">
+              <div class="col-label">原文</div>
+              <p class="source-excerpt">
+                在 <span class="keep">80 名</span><mark class="hl-source">可评估</mark>的受试者中，<br class="hide-xs">有 <span class="keep">20 人</span>出现了这种不良反应。
+              </p>
+              <p class="source-math mono">20 ÷ 80 = 25%</p>
+            </div>
+          </div>
+
+          <div class="bench-note" id="bench-note" aria-live="polite">
+            <span class="note-tag" id="note-tag">旁批</span>
+            <div class="note-copy" id="note-copy">
+              <p>原文没有直接写 25%，但用 20 除以 80，确实是 25%。稿子里也保留了这 80 个人的范围。</p>
+            </div>
+          </div>
+
+          <noscript>
+            <p class="noscript-note">提示：如果删掉「可评估」三个字，数字还是 25%，但读者可能会把它理解成所有受试者中的比例。原文只交代了可评估的受试者，仅凭这段原文，还不能这么写。</p>
+          </noscript>
+
+          <div class="bench-foot">
+            <span>教学示例，仅用于说明核对方法。</span>
+            <a href="#real-review">看一次真实核对 <span aria-hidden="true">↓</span></a>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 第二屏：真实核对 -->
+    <section class="section" id="real-review">
+      <div class="container">
+        <div class="prose-head">
+          <h2>论文找对了，<span class="keep">引用的那句话呢？</span></h2>
+          <p>有一次核对稿子，文献确实是 <span class="keep">Eaton 等人</span>在 2013 年发表的那篇。问题出在后面几个字。稿子里写的是 GAPDH，翻到原文，讨论线性表现的却是 <span class="keep">β-actin</span> 和 <span class="keep">β-tubulin</span>。</p>
+          <p>如果只检查这篇论文存不存在，这句话很容易就过去了。</p>
+        </div>
+
+        <figure class="shot-tray">
+          <button type="button" class="shot-btn" data-zoom="./assets/demo-review.jpg" data-caption="在 DeepSeek Harness 桌面端，左边是稿句和修改建议，右边是对应的英文原文。点开证据，可以直接跳到相关段落。">
+            <img src="./assets/demo-review.jpg" alt="DeepSeek Harness 桌面端逐句核对截图，左侧为稿句与修改建议，右侧高亮展示 Eaton 等人 2013 年原文段落" width="1280" height="800">
+          </button>
+          <figcaption class="shot-caption">
+            <span>在 DeepSeek Harness 桌面端，左边是稿句和修改建议，右边是对应的英文原文。点开证据，可以直接跳到相关段落。</span>
+            <button type="button" class="inline-action" data-zoom="./assets/demo-review.jpg" data-caption="在 DeepSeek Harness 桌面端，左边是稿句和修改建议，右边是对应的英文原文。点开证据，可以直接跳到相关段落。">放大查看 <span aria-hidden="true">↗</span></button>
+          </figcaption>
+        </figure>
+
+        <div class="prose-follow">
+          <p>写论文的时候，我更希望它把相关的几行原文找出来。至于这句话该怎么改，我看过上下文以后再决定。</p>
+          <p>有据可查会逐句比对稿件与出处。能找到依据的地方，给出原文和修改建议。查不清的地方，留作「待核实」。</p>
+          <p class="action-line"><a class="btn-text-arrow" href="./samples/sentence-review.html" target="_blank" rel="noopener">打开逐句核对报告 <span aria-hidden="true">↗</span></a></p>
+        </div>
+
+        <div class="subtle-issues">
+          <h3>有些问题，读起来很顺。</h3>
+          <ul class="issue-rows">
+            <li>
+              <span class="issue-label">数字</span>
+              <span class="issue-desc">稿子里写了一个数，翻回原文，却找不到它的出处，也算不出来。</span>
+            </li>
+            <li>
+              <span class="issue-label">研究对象</span>
+              <span class="issue-desc">原文只说了其中一组人，写进稿子时，变成了所有人。</span>
+            </li>
+            <li>
+              <span class="issue-label">结论方向</span>
+              <span class="issue-desc">原文说有所下降，稿子里却写成了上升。</span>
+            </li>
+            <li>
+              <span class="issue-label">因果关系</span>
+              <span class="issue-desc">研究观察到两者相关，转述时变成了一个导致另一个。</span>
+            </li>
+            <li>
+              <span class="issue-label">引用编号</span>
+              <span class="issue-desc">这句话确实有出处，只是句末标的那篇文献不对。</span>
+            </li>
+            <li>
+              <span class="issue-label">统计口径</span>
+              <span class="issue-desc">同一个指标，前后用了两个数，计算时纳入的人群却不一样。</span>
+            </li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- 第三屏：全文与摘要 -->
+    <section class="section section-surface" id="evidence-depth">
+      <div class="container">
+        <div class="depth-grid">
+          <div class="depth-copy">
+            <h2>它说「没找到」，<br>到底翻到了哪里？</h2>
+            <p>有时候，摘要里没有写，正文里写了。正文里只有一句话，具体数字却放在表格里。</p>
+            <p>所以我关心的不只是它找到了哪篇论文，也想知道它读到了哪一部分。研究对象是谁，有多少人，和什么条件比较，这些信息最好一起交代。</p>
+
+            <blockquote class="question-quote">做定量 Western blot，REVERT 总蛋白和 GAPDH 的线性范围有什么不同？</blockquote>
+
+            <dl class="range-list" aria-label="该实验条件下的线性范围">
+              <div class="range-row">
+                <dt>REVERT 总蛋白</dt>
+                <dd class="mono"><span class="keep">0.5–40 μg</span></dd>
+              </div>
+              <div class="range-row">
+                <dt>GAPDH</dt>
+                <dd class="mono"><span class="keep">5–15 μg</span></dd>
+              </div>
+            </dl>
+
+            <p class="range-caveat">在这次检索找到的实验条件下，REVERT 总蛋白的线性范围为 <span class="keep">0.5–40 μg</span>，GAPDH 为 <span class="keep">5–15 μg</span>。换一套实验条件，这两个范围未必还能直接照用。</p>
+            <p class="range-caveat">回答里也会提醒你留意，原文有没有交代重复次数。</p>
+          </div>
+
+          <figure class="shot-tray shot-tray-white">
+            <button type="button" class="shot-btn" data-zoom="./assets/demo-qa.jpg" data-caption="一次实际的文献问答。实验条件、数据出处和仍需确认的地方，可以放在一起看。">
+              <img src="./assets/demo-qa.jpg" alt="一次实际的定量 Western blot 文献问答截图，列出了 REVERT 与 GAPDH 的线性范围、实验条件及一手依据" width="1280" height="800">
+            </button>
+            <figcaption class="shot-caption">
+              <span>一次实际的文献问答。实验条件、数据出处和仍需确认的地方，可以放在一起看。</span>
+              <button type="button" class="inline-action" data-zoom="./assets/demo-qa.jpg" data-caption="一次实际的文献问答。实验条件、数据出处和仍需确认的地方，可以放在一起看。">查看完整截图 <span aria-hidden="true">↗</span></button>
+            </figcaption>
+          </figure>
+        </div>
+
+        <div class="scope-bar">
+          <p>默认可以检索 PubMed、Europe PMC、OpenAlex、Crossref、arXiv 和 ClinicalTrials.gov，不用先申请密钥。找得到开放全文时，会继续查看正文和表格。只读到摘要时，也会说明依据来自摘要。</p>
+          <a href="#local-library">我有自己的 PDF 和 Zotero 文献库 <span aria-hidden="true">↓</span></a>
+        </div>
+      </div>
+    </section>
+
+    <!-- 第四屏：参考文献核验 -->
+    <section class="section" id="references">
+      <div class="container">
+        <div class="prose-head">
+          <h2>参考文献看着挺像真的。</h2>
+          <p>作者、年份、期刊、DOI，样样都有。真正查起来，有的还需要确认，有的 DOI 根本对不上。</p>
+          <p>还有一种情况更麻烦。论文确实存在，只是它没有说你引的那句话。</p>
+        </div>
+
+        <div class="bib-block">
+          <div class="bib-head">一次实际的参考文献核验</div>
+          <ul class="bib-rows">
+            <li class="bib-row">
+              <span class="bib-idx mono">01</span>
+              <div class="bib-main">
+                <span class="bib-key mono">eaton2013</span>
+              </div>
+              <span class="status status-verified">✓ 已核验</span>
+            </li>
+            <li class="bib-row">
+              <span class="bib-idx mono">02</span>
+              <div class="bib-main">
+                <span class="bib-key mono">vaswani2017</span>
+              </div>
+              <span class="status status-pending">○ 待核实</span>
+            </li>
+            <li class="bib-row bib-row-risk">
+              <span class="bib-idx mono">03</span>
+              <div class="bib-main">
+                <span class="bib-key mono">smith2025</span>
+              </div>
+              <span class="status status-danger">× 疑似编造 DOI</span>
+              <span class="bib-doi mono">10.9999/fake.2025.0001</span>
+            </li>
+          </ul>
+          <p class="bib-note">第三条的 DOI 有问题。随便换成一篇题目相近、确实存在的论文，参考文献列表倒是好看了，可原来那句话依然没有出处。</p>
+        </div>
+
+        <div class="prose-follow">
+          <p>你可以交给它一份 <code>.bib</code> 或 <code>.bbl</code> 文件，也可以直接粘贴从 Word、EndNote 里整理出来的参考文献。按国标排好的中文参考文献，即使没有 DOI，也可以拿来查。</p>
+          <p>用 LaTeX 写作时，可以一起核对拆在多个文件里的引用。中文正文引用英文论文，也能检查有没有张冠李戴。需要导出修正后的 <code>.bib</code> 时，会保留原来的格式。</p>
+          <p class="action-line action-pair">
+            <a class="btn-text-arrow" href="./samples/batch-audit.html" target="_blank" rel="noopener">打开参考文献核验报告 <span aria-hidden="true">↗</span></a>
+            <button type="button" class="btn-text-plain" data-zoom="./assets/demo-batch-audit.jpg" data-caption="参考文献批量核验桌面端实机截图：区分已核验、待核实与疑似编造 DOI。">查看桌面端实机截图</button>
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 第五屏 A：离线审查报告 -->
+    <section class="section" id="reports">
+      <div class="container">
+        <div class="prose-head">
+          <h2>我也想让合作者看到，为什么要改这句话。</h2>
+          <p>一份改过的稿子，通常看不出当时为什么这么改。要解释清楚，还得把原句、出处和修改建议重新找一遍。</p>
+          <p>现在可以把核对结果导出成一个 HTML 文件。发给导师或合作者，对方用浏览器打开，就能逐条查看，不用安装有据可查，也不用联网。</p>
+        </div>
+
+        <div class="report-block">
+          <div class="bib-head">两份可以直接打开的报告</div>
+          <div class="report-row">
+            <div class="report-info">
+              <h3>逐句核对报告</h3>
+              <p>看原来怎么写、依据在哪里，以及为什么建议修改。</p>
+            </div>
+            <div class="report-actions">
+              <a class="btn-text-arrow" href="./samples/sentence-review.html" target="_blank" rel="noopener">打开报告 <span aria-hidden="true">↗</span></a>
+              <a class="btn-text-plain" href="./samples/sentence-review.html" download="bear-crosscheck-sentence-review.html">下载 HTML</a>
+            </div>
+          </div>
+          <div class="report-row">
+            <div class="report-info">
+              <h3>参考文献核验报告</h3>
+              <p>看哪些已经核实，哪些还需要回去查。</p>
+            </div>
+            <div class="report-actions">
+              <a class="btn-text-arrow" href="./samples/batch-audit.html" target="_blank" rel="noopener">打开报告 <span aria-hidden="true">↗</span></a>
+              <a class="btn-text-plain" href="./samples/batch-audit.html" download="bear-crosscheck-batch-audit.html">下载 HTML</a>
+            </div>
+          </div>
+          <p class="report-note">报告里可以按状态筛选、搜索关键词、复制建议的改写，也可以记录自己的审核决定。遇到已撤稿的论文或被判定为编造的 DOI，不能直接点一下就算通过。</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 第五屏 B：本地文献库 -->
+    <section class="section section-surface" id="local-library">
+      <div class="container">
+        <div class="prose-head">
+          <h2>论文已经在我的电脑里了。</h2>
+          <p>有些文章，网上只能看到摘要，全文却早就收在自己的文献库里。每次查一句话，还得重新找文件、导出题录，有点麻烦。</p>
+          <p>有据可查可以连接本机的 Zotero 7 或更新版本，也可以读取你指定的 PDF 文件夹。遇到 DOI 相同的本地论文，会优先查看你已经有权使用的全文。</p>
+        </div>
+
+        <div class="local-points">
+          <div class="local-point">
+            <h3>习惯用 Zotero</h3>
+            <p>可以直接在本机文献库里找论文，中英文混着搜也可以。题录能够缓存在本地，不用每次重新导出 <code>.bib</code>。</p>
+          </div>
+          <div class="local-point">
+            <h3>习惯自己整理 PDF</h3>
+            <p>把论文和补充材料放在同一个目录里。除了 PDF，CSV 和 TSV 格式的附表也可以一起查。</p>
+          </div>
+        </div>
+
+        <p class="privacy-line">本地文件只在你授权的文件夹内读取，电脑上的文件路径不会交给模型。使用 AI 客户端或联网检索时，仍需留意相应服务的数据处理方式。</p>
+      </div>
+    </section>
+
+    <!-- 第六屏：安装、提问示例与常见问题 -->
+    <section class="section" id="install">
+      <div class="container">
+        <div class="prose-head">
+          <h2>装到你平时用的地方。</h2>
+          <p>如果你用的是 DeepSeek Harness 桌面端，可以直接安装插件。平时在 Claude Code、Codex 或 Cursor 里查文献、写论文，也可以接入有据可查。</p>
+          <p>默认的公开文献检索不用另外申请密钥。</p>
+        </div>
+
+        <div class="install-area">
+          <div class="install-tabs" role="tablist" aria-label="选择客户端">
+            <button type="button" class="install-tab" role="tab" id="tab-dsh" aria-selected="true" aria-controls="install-dsh" data-install="dsh">DeepSeek Harness</button>
+            <button type="button" class="install-tab" role="tab" id="tab-claude" aria-selected="false" aria-controls="install-claude" data-install="claude">Claude Code</button>
+            <button type="button" class="install-tab" role="tab" id="tab-codex" aria-selected="false" aria-controls="install-codex" data-install="codex">Codex</button>
+            <button type="button" class="install-tab" role="tab" id="tab-cursor" aria-selected="false" aria-controls="install-cursor" data-install="cursor">Cursor / 其他</button>
+          </div>
+
+          <div class="install-panels">
+            <section class="install-panel" id="install-dsh" role="tabpanel" aria-labelledby="tab-dsh">
+              <h3>DeepSeek Harness 桌面端</h3>
+              <p>适用于 DeepSeek Harness 桌面端 0.2.3 至 0.4.x 版本。在终端运行下面这行命令。</p>
+              <div class="cmd-box">
+                <div class="cmd-bar">
+                  <span class="mono">终端命令</span>
+                  <button type="button" class="copy-btn" data-copy="cmd-dsh">复制命令</button>
+                </div>
+                <pre><code id="cmd-dsh">dsh plugin --profile desktop add dsh-bear-crosscheck</code></pre>
+              </div>
+              <p class="cmd-foot">不方便在线安装？<a href="https://github.com/fei0810/dsh-bear-crosscheck/releases/tag/v3.14.0" target="_blank" rel="noopener">下载 v3.14.0 离线安装包 <span aria-hidden="true">↗</span></a></p>
+            </section>
+
+            <section class="install-panel" id="install-claude" role="tabpanel" aria-labelledby="tab-claude">
+              <h3>Claude Code</h3>
+              <p>请先确认电脑上已经安装 Node.js 20.12 或更新版本。然后在终端运行下面这行命令。</p>
+              <div class="cmd-box">
+                <div class="cmd-bar">
+                  <span class="mono">终端命令</span>
+                  <button type="button" class="copy-btn" data-copy="cmd-claude">复制命令</button>
+                </div>
+                <pre><code id="cmd-claude">claude mcp add bear-crosscheck -- npx -y dsh-bear-crosscheck</code></pre>
+              </div>
+            </section>
+
+            <section class="install-panel" id="install-codex" role="tabpanel" aria-labelledby="tab-codex">
+              <h3>Codex</h3>
+              <p>请先确认电脑上已经安装 Node.js 20.12 或更新版本。然后在终端运行下面这行命令。</p>
+              <div class="cmd-box">
+                <div class="cmd-bar">
+                  <span class="mono">终端命令</span>
+                  <button type="button" class="copy-btn" data-copy="cmd-codex">复制命令</button>
+                </div>
+                <pre><code id="cmd-codex">codex mcp add bear-crosscheck -- npx -y dsh-bear-crosscheck</code></pre>
+              </div>
+            </section>
+
+            <section class="install-panel" id="install-cursor" role="tabpanel" aria-labelledby="tab-cursor">
+              <h3>Cursor / 其他 MCP 客户端</h3>
+              <p>请先安装 Node.js 20.12 或更新版本。在客户端的 MCP 设置中，添加下面这段配置。</p>
+              <div class="cmd-box">
+                <div class="cmd-bar">
+                  <span class="mono">MCP 配置</span>
+                  <button type="button" class="copy-btn" data-copy="cmd-cursor">复制配置</button>
+                </div>
+                <pre><code id="cmd-cursor">{
+  "mcpServers": {
+    "bear-crosscheck": {
+      "command": "npx",
+      "args": ["-y", "dsh-bear-crosscheck"]
+    }
+  }
+}</code></pre>
+              </div>
+              <p class="cmd-foot">如果已经配置了其他工具，只需把 <code>bear-crosscheck</code> 这一项加入原有配置，保留其他内容。不同客户端的设置入口和配置格式可能有所不同。</p>
+            </section>
+          </div>
+        </div>
+
+        <!-- 第一次使用 -->
+        <div class="first-prompts">
+          <h3>装好以后，可以先这样问。</h3>
+          <div class="prompt-row">
+            <p id="prompt-1">帮我核对下面这段话和它引用的论文。每句话都告诉我，原文的依据在哪里。只读到摘要的地方，请单独说明。</p>
+            <button type="button" class="copy-btn copy-btn-light" data-copy="prompt-1">复制这段话</button>
+          </div>
+          <div class="prompt-row">
+            <p id="prompt-2">帮我查一下这份参考文献列表。哪些已经核实，哪些还需要确认？遇到有问题的 DOI，先告诉我原因，不要替我换成另一篇文章。</p>
+            <button type="button" class="copy-btn copy-btn-light" data-copy="prompt-2">复制这段话</button>
+          </div>
+        </div>
+
+        <!-- 常见问题 -->
+        <div class="faq-block" id="faq">
+          <h3>常见问题</h3>
+          <div class="faq-list">
+            <details open>
+              <summary>没找到依据，就说明这句话写错了吗？</summary>
+              <p>不一定。可能是只读到了摘要，也可能是原文没有直接写出这个数字，或者相关数据放在补充材料里。</p>
+              <p>先看它找到了什么、读到了哪里，再判断这句话能不能保留。依据不够的时候，有据可查会把问题留作「待核实」。</p>
+            </details>
+            <details>
+              <summary>它能读到所有论文的全文吗？</summary>
+              <p>不能。公开可获取的正文和 PDF 可以继续查阅。遇到付费墙，如果你自己的文献库里有对应论文，也可以授权它读取本地版本。</p>
+              <p>能读到摘要，并不意味着已经核对过全文。</p>
+            </details>
+            <details>
+              <summary>没有 DOI 的参考文献也能查吗？</summary>
+              <p>可以。直接粘贴参考文献列表就行，包括 Word、EndNote 和国标格式整理出来的文本。提供的题录信息越完整，通常越容易确认是哪一篇。查不清的条目会保留为「待核实」。</p>
+            </details>
+            <details>
+              <summary>需要申请密钥或者另外付费吗？</summary>
+              <p>有据可查采用 Apache 2.0 许可证开源。默认的六个公开检索来源无需额外申请密钥。</p>
+              <p>如果需要加强中文科研检索、定向查找特定期刊网站或读取网页全文，可以按需接入玻尔、Exa、Parallel 或 Firecrawl。AI 客户端、模型及这些可选服务的费用，由相应服务提供方决定。</p>
+            </details>
+            <details>
+              <summary>我的论文和本地文献会怎么处理？</summary>
+              <p>你可以指定允许读取的文件夹。本地文件路径不会交给模型。</p>
+              <p>如果使用联网检索或 AI 服务，具体的数据处理方式还取决于你选择的客户端、模型和检索服务。涉及未发表稿件或保密材料时，建议先确认所在机构的要求和所用服务的设置。</p>
+            </details>
+            <details>
+              <summary>导师也要安装插件才能看报告吗？</summary>
+              <p>不用。导出的报告是一个 HTML 文件，直接用浏览器打开即可。打开和查看报告不需要联网。</p>
+            </details>
+            <details>
+              <summary>有据可查能替我决定一句话该不该写吗？</summary>
+              <p>最后还是要自己读原文。它可以把值得核对的地方找出来，把相关段落和修改建议放在一起。研究条件是否适用、上下文有没有遗漏，以及结论究竟能写到什么程度，仍然需要作者判断。</p>
+            </details>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <div class="footer-top">
+        <div class="footer-brand">
+          <img src="./assets/icon.svg" alt="" width="24" height="24">
+          <div>
+            <strong>有据可查</strong>
+            <span class="footer-en">Bear CrossCheck</span>
+          </div>
+        </div>
+        <p class="footer-tagline">有些话，我还是想翻回原文看一眼。</p>
+      </div>
+
+      <div class="footer-bottom">
+        <nav class="footer-links" aria-label="相关链接">
+          <a href="https://github.com/fei0810/dsh-bear-crosscheck" target="_blank" rel="noopener">GitHub</a>
+          <a href="https://www.npmjs.com/package/dsh-bear-crosscheck" target="_blank" rel="noopener">npm</a>
+          <a href="https://github.com/fei0810/dsh-bear-crosscheck/releases/tag/v3.14.0" target="_blank" rel="noopener">版本记录</a>
+          <a href="https://github.com/fei0810/dsh-bear-crosscheck/blob/main/LICENSE" target="_blank" rel="noopener">Apache 2.0</a>
+          <span class="footer-sep" aria-hidden="true">·</span>
+          <a href="https://kaopubear.top/" target="_blank" rel="noopener">熊言熊语</a>
+          <a href="https://kaopubear.top/dsh-roundtable/" target="_blank" rel="noopener">圆桌讨论</a>
+          <a href="https://kaopubear.top/bear-research-skills/" target="_blank" rel="noopener">Bear Research</a>
+          <a href="https://kaopubear.top/bear-learn-map/" target="_blank" rel="noopener">知识地图</a>
+        </nav>
+        <span class="footer-ver mono">v3.14.0</span>
+      </div>
+    </div>
+  </footer>
+
+  <dialog class="lightbox" id="lightbox" aria-label="截图放大查看">
+    <div class="lightbox-head">
+      <span id="lightbox-caption"></span>
+      <button type="button" class="lightbox-close" id="lightbox-close" aria-label="关闭">关闭</button>
+    </div>
+    <div class="lightbox-body">
+      <img id="lightbox-img" alt="">
+    </div>
+  </dialog>
+
+  <script src="./assets/site.js" defer></script>
+</body>
+</html>

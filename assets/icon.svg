@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none" role="img" aria-label="有据可查 Bear CrossCheck">
+  <g stroke="#171E2B" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M10 5H5v22h5"/>
+    <path d="M22 5h5v22h-5"/>
+    <path d="M11 12h10"/>
+  </g>
+  <path d="M11 20h10" stroke="#244EB0" stroke-width="3" stroke-linecap="round"/>
+</svg>
