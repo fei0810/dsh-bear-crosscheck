@@ -11,7 +11,38 @@
   <link rel="stylesheet" href="./assets/site.css">
 <link rel="stylesheet" href="brand/tokens.css"><link rel="stylesheet" href="brand/brand.css"><link rel="stylesheet" href="brand/check.css">
  <noscript><style>body.kb button:not(#toggle-word-inline),.kb [role=tablist],.kb .kb-js{display:none!important}.kb #toggle-word-inline{pointer-events:none;display:inline;padding:0;border:0}.kb .prompt-pre.is-collapsed{max-height:none}.kb .kb-fallback{display:block}</style></noscript>
- <script defer src="brand/reader.js"></script></head>
+ <script defer src="brand/reader.js"></script><style id="opening-layout">
+.opening{color:var(--kb-ink,var(--ink));min-width:0}
+.opening>*{min-width:0}
+.opening .emblem{display:block;height:auto;max-width:100%;width:108px;object-fit:contain;margin:0}
+body .opening h1{font:600 clamp(31px,3vw,44px)/1.35 "Lantinghei SC","PingFang SC","Microsoft YaHei",sans-serif;letter-spacing:-.025em;color:inherit;text-wrap:balance;margin:0;padding:0}
+.opening h1 em{font-style:normal;color:var(--kb-link,var(--blue))}
+body .opening :is(.kb-lead,.lead){color:var(--kb-muted,var(--muted));font:400 17px/1.8 "PingFang SC",system-ui,sans-serif;max-width:40em;letter-spacing:0;margin:12px 0 0;text-wrap:pretty}
+body .opening :is(.links,.kb-actions){display:flex;flex-wrap:wrap;align-items:center;gap:0 20px;margin:10px 0 0}
+body .opening :is(.links,.kb-actions)>*{font-size:15px;min-height:44px}
+body .opening :is(.links .primary,.kb-actions .kb-go){background:none;color:var(--kb-link,var(--blue));border-radius:0;font-weight:550;text-decoration:underline;text-underline-offset:5px;text-decoration-color:#7398c7;padding:0}
+.opening :is(.primary,.kb-go):hover{text-decoration-thickness:2px}
+@media(max-width:720px){body .opening h1{font-size:clamp(25px,7.1vw,32px);line-height:1.42}body .opening :is(.kb-lead,.lead){font-size:16px;line-height:1.75;margin-top:9px}body .opening :is(.links,.kb-actions){margin-top:5px;gap:0 16px}body .opening :is(.links,.kb-actions)>*{font-size:14px}}
+
+body.kb .opening{width:var(--kb-width);margin-inline:auto}
+body.kb .opening .kb-id{font-size:14px;line-height:1.6;margin:0 0 9px;gap:6px 12px}
+body.kb .opening .kb-id small{font-size:14px}
+body.kb .opening :is(.kb-id,.kb-actions,.kb-lead,.emblem){grid-area:auto}
+body.kb .kb-nav .kb-git{min-height:44px}
+body.kb .kb-nav .kb-git::after{display:none}
+body.kb .kb-nav nav a{min-height:44px}
+@media(max-width:720px){body.kb .kb-nav{padding-block:0;row-gap:0}body.kb .kb-nav nav{padding:0;min-height:44px}body.kb .kb-nav .kb-sign{min-height:49px}body.kb .kb-kicker{gap:3px 10px;font-size:14px;line-height:1.65}}
+
+.kb.check .opening{display:grid;grid-template-columns:auto minmax(0,1fr) 115px;align-items:center;gap:45px;padding:34px 0 29px}
+.kb.check .opening h1{display:flex;align-items:center;gap:20px;font-size:33px}.kb.check .opening em{font:600 80px/1.1 ui-monospace,Menlo,monospace;letter-spacing:-.08em}
+.kb.check .opening .kb-lead{margin:0;color:var(--kb-text)}.kb.check .opening .kb-actions{margin-top:0}
+.kb.check .bench-grid{gap:0;align-items:stretch}.kb.check .bench-manuscript .specimen-sentence{font-size:25px;line-height:1.8}.kb.check .kb-unit:has(#demo){padding-top:20px}
+.kb.check #toggle-word-btn{background:var(--kb-action);color:#fff;border:1px solid var(--kb-action);padding:9px 16px}
+.kb.check #toggle-word-btn:hover{background:var(--kb-link);color:white}
+@media(max-width:960px){.kb.check .opening{grid-template-columns:1fr 100px;gap:10px 22px}.kb.check .opening .emblem{grid-area:1/2/3}.kb.check .opening em{font-size:60px}}
+@media(max-width:720px){.kb.check .opening{grid-template-columns:1fr 73px;align-items:center;padding:21px 0 9px;gap:9px}.kb.check .opening h1{font-size:23px;flex-wrap:wrap;gap:4px 12px}.kb.check .opening em{font-size:43px}.kb.check .opening .emblem{grid-area:1/2;width:72px}.kb.check .context{grid-column:1/-1}.kb.check .kb-unit:has(#demo){padding-top:13px}.kb.check .kb-kicker{margin-bottom:7px}.kb.check .bench-grid{display:block}.kb.check .bench-grid .bench-col{border-left:0;padding:5px 0 17px}.kb.check .bench-grid .bench-col+.bench-col{padding-top:15px;border-top:1px solid var(--kb-rule)}.kb.check .bench-grid :is(.specimen-sentence,.source-excerpt){font-size:19px;margin:4px 0 11px}.kb.check .bench-note{padding:15px}.kb.check .bench-grid .source-math{margin:7px 0}}
+.kb.check #toggle-word-inline:not([disabled]){display:inline-block;min-height:44px}</style>
+</head>
 <body class="kb check">
   <a class="skip-link" href="#main">跳到正文</a>
 
@@ -19,10 +50,7 @@
 
   <main id="main">
     <!-- 第一屏：让读者亲手删掉三个字 -->
-    <section class="kb-mast" id="top"><p class="kb-id">Bear CrossCheck<small>DSH 插件与 MCP</small></p>
- <h1 id="kb-title">这 <em>25%</em>，说的是谁？</h1><p class="kb-lead">原文只给了两个人数，稿件里写成了百分比。试着删掉三个字，看看同一个数字还说不说得通。</p>
- <div class="kb-actions"><a href="#demo" class="kb-go">核对这句话<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2v15M4 11l6 6 6-6"/></svg></a><a class="kb-second" href="#install">安装方法</a></div>
- <img src="brand/wheat.webp" width="366" height="250" class="kb-mascot" alt=""></section><section class="kb-unit kb-rule"><p class="kb-kicker"><b>核对分母</b>教学示例，人数和比例用于说明核对方法。</p><div class="bench" id="demo" aria-label="核对示例">
+    <section class="opening" id="top"><div class="denom"><h1 id="kb-title"><em>25%</em><span>说的是谁？</span></h1></div><div class="context"><p class="kb-lead">试着删掉稿件里“可评估”三个字。数字没变，它指的还是原来那群人吗？</p><div class="kb-actions"><a href="#demo" class="kb-go">对照原文</a><a class="kb-second" href="#install">安装方法</a></div></div><img src="brand/wheat.webp" width="366" height="250" class="kb-mascot emblem" alt=""></section><section class="kb-unit kb-rule"><p class="kb-kicker"><b>核对分母</b>教学示例，人数和比例用于说明核对方法。</p><div class="bench" id="demo" aria-label="核对示例">
           <div class="bench-grid">
             <div class="bench-col bench-manuscript">
               <div class="col-label">稿件</div>
