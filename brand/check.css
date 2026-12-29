@@ -1,0 +1,27 @@
+.kb.check .container{width:var(--kb-width);padding-inline:0;margin-inline:auto;max-width:1000px}
+.kb.check .bench{border:0;border-radius:0;margin:0;box-shadow:none;overflow:visible}
+.kb.check .bench-grid{grid-template-columns:1fr 1fr;border:0;display:grid}
+.kb.check .bench-col{padding:10px 26px 20px 0;background:transparent;border:0}
+.kb.check .bench-col+.bench-col{padding-left:36px;border-left:1px solid var(--kb-rule)}
+.kb.check .col-label{color:var(--kb-link);font-size:15px;font-weight:600}
+.kb.check :is(.specimen-sentence,.source-excerpt){font:500 22px/1.75 var(--kb-font);color:var(--kb-ink);margin:12px 0 16px}
+.kb.check .source-math{color:var(--kb-link);font:500 17px/1.5 ui-monospace,Menlo,monospace;margin:12px 0}
+.kb.check .bench-note{border:0;border-left:3px solid #3866a5;background:var(--kb-wash);display:flex;align-items:flex-start;gap:16px;padding:19px 24px}
+.kb.check .is-deleted .bench-note{border-left-color:#f27321;background:#fff6eb}
+.kb.check .note-copy p{font:400 17px/1.8 var(--kb-font)}
+.kb.check .bench-toggle{min-height:44px;border-radius:6px;color:#214e95;border-color:#7398c7}
+.kb.check .bench-foot{background:none;padding:15px 0;min-height:44px;border:none}
+.kb.check .hl-source{background:linear-gradient(transparent 76%,#ffe1bf 76%)}
+.kb.check .kb-unit{margin-bottom:15px}
+.kb.check .section-surface{background:var(--kb-wash)}
+.kb.check .section{border-top:1px solid var(--kb-rule)}
+.kb.check .kb-dotplot{display:grid;grid-template-columns:repeat(20,1fr);gap:4px;max-width:340px;margin-top:14px}
+.kb.check .kb-dotplot i{display:block;width:100%;height:7px;background:#dae4f1;border-radius:2px}
+.kb.check .kb-dotplot i:nth-child(-n+20){background:#3866a5}
+@media(max-width:800px){.kb.check .bench-grid{grid-template-columns:1fr}.kb.check .bench-col+.bench-col{border-left:0;border-top:1px solid var(--kb-rule);padding:19px 0}.kb.check .bench-col{padding-right:0}.kb.check .bench-note{display:block;padding:14px 18px}.kb.check :is(.specimen-sentence,.source-excerpt){font-size:19px;margin:8px 0 12px}}
+.kb.check .bench-col{display:block;gap:0}
+.kb.check .bench-col .col-label{margin:0}
+.kb.check .bench-col :is(.specimen-sentence,.source-excerpt){min-height:0;text-wrap:balance}
+.kb.check .bench-note{min-height:0}
+.kb.check .source-math{margin:6px 0;border:0;padding:0}
+.kb.check .note-tag{white-space:nowrap}

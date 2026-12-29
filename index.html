@@ -9,51 +9,25 @@
   <meta name="description" content="有据可查帮你逐句核对论文里的引文。数字、研究对象和结论，都可以回到原文里看。支持 DeepSeek Harness 桌面端与 Claude Code、Codex、Cursor。">
   <link rel="icon" type="image/svg+xml" href="./assets/icon.svg">
   <link rel="stylesheet" href="./assets/site.css">
-</head>
-<body>
+<link rel="stylesheet" href="brand/tokens.css"><link rel="stylesheet" href="brand/brand.css"><link rel="stylesheet" href="brand/check.css">
+ <noscript><style>body.kb button:not(#toggle-word-inline),.kb [role=tablist],.kb .kb-js{display:none!important}.kb #toggle-word-inline{pointer-events:none;display:inline;padding:0;border:0}.kb .prompt-pre.is-collapsed{max-height:none}.kb .kb-fallback{display:block}</style></noscript>
+ <script defer src="brand/reader.js"></script></head>
+<body class="kb check">
   <a class="skip-link" href="#main">跳到正文</a>
 
-  <header class="topbar" id="topbar">
-    <div class="container topbar-inner">
-      <a class="brand" href="#top" aria-label="有据可查 Bear CrossCheck 首页">
-        <img src="./assets/icon.svg" alt="" width="28" height="28">
-        <span class="brand-zh">有据可查</span>
-        <span class="brand-en">Bear CrossCheck</span>
-      </a>
-
-      <nav class="nav" aria-label="页面导航">
-        <a href="#demo" class="hide-xs">核对示例</a>
-        <a href="#reports">审查报告</a>
-        <a href="#install">安装</a>
-        <a href="https://github.com/fei0810/dsh-bear-crosscheck" target="_blank" rel="noopener" class="hide-xs">GitHub</a>
-      </nav>
-    </div>
-  </header>
+  <header class="kb-header" id="topbar"><div class="kb-nav"><a class="kb-sign" href="#top"><span>有据可查</span></a><nav aria-label="页面导航"><a href="#demo">核对示例</a><a href="#reports">审查报告</a><a href="#local-library">本地文库</a><a href="#install">安装</a></nav><a class="kb-git" href="https://github.com/fei0810/dsh-bear-crosscheck">GitHub <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 16 16 4M5 4h11v11"/></svg></a></div></header>
 
   <main id="main">
     <!-- 第一屏：让读者亲手删掉三个字 -->
-    <section class="hero" id="top">
-      <div class="container">
-        <div class="hero-intro">
-          <h1 class="hero-title">这 25%，说的是谁？</h1>
-          <p class="hero-lead">有据可查帮你逐句核对论文里的引文。数字、研究对象和结论，都可以回到原文里看。</p>
-          <div class="hero-actions">
-            <a class="btn btn-primary" href="#install">安装有据可查</a>
-            <a class="btn-text-arrow" href="./samples/sentence-review.html" target="_blank" rel="noopener">打开一份审查报告 <span aria-hidden="true">↗</span></a>
-          </div>
-        </div>
-
-        <div class="bench" id="demo" aria-label="核对示例">
-          <div class="bench-head">
-            <span class="bench-title">核对示例</span>
-            <span class="bench-hint">试着改动这句话</span>
-          </div>
-
+    <section class="kb-mast" id="top"><p class="kb-id">Bear CrossCheck<small>DSH 插件与 MCP</small></p>
+ <h1 id="kb-title">这 <em>25%</em>，说的是谁？</h1><p class="kb-lead">原文只给了两个人数，稿件里写成了百分比。试着删掉三个字，看看同一个数字还说不说得通。</p>
+ <div class="kb-actions"><a href="#demo" class="kb-go">核对这句话<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2v15M4 11l6 6 6-6"/></svg></a><a class="kb-second" href="#install">安装方法</a></div>
+ <img src="brand/wheat.webp" width="366" height="250" class="kb-mascot" alt=""></section><section class="kb-unit kb-rule"><p class="kb-kicker"><b>核对分母</b>教学示例，人数和比例用于说明核对方法。</p><div class="bench" id="demo" aria-label="核对示例">
           <div class="bench-grid">
             <div class="bench-col bench-manuscript">
               <div class="col-label">稿件</div>
               <p class="specimen-sentence" id="draft-sentence">
-                <span class="keep">25%</span> 的<button type="button" class="word-token" id="toggle-word-inline" aria-pressed="false" title="点击删掉或放回「可评估」">可评估</button><span id="draft-subject" class="subject-word">受试者</span>出现了这种不良反应。
+                <span class="keep">25%</span> 的<button disabled type="button" class="word-token" id="toggle-word-inline" aria-pressed="false" title="点击删掉或放回「可评估」">可评估</button><span id="draft-subject" class="subject-word">受试者</span>出现了这种不良反应。
               </p>
               <button type="button" class="bench-toggle" id="toggle-word-btn" aria-pressed="false">删掉「可评估」三个字</button>
             </div>
@@ -63,7 +37,7 @@
               <p class="source-excerpt">
                 在 <span class="keep">80 名</span><mark class="hl-source">可评估</mark>的受试者中，<br class="hide-xs">有 <span class="keep">20 人</span>出现了这种不良反应。
               </p>
-              <p class="source-math mono">20 ÷ 80 = 25%</p>
+              <p class="source-math mono">20 ÷ 80 = 25%</p><div class="kb-dotplot" role="img" aria-label="共 80 格，其中 20 格深蓝，表示出现不良反应的 20 人。"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
             </div>
           </div>
 
@@ -79,11 +53,10 @@
           </noscript>
 
           <div class="bench-foot">
-            <span>教学示例，仅用于说明核对方法。</span>
+            <span>每格代表一人，深蓝色表示出现不良反应的人。</span>
             <a href="#real-review">看一次真实核对 <span aria-hidden="true">↓</span></a>
           </div>
         </div>
-      </div>
     </section>
 
     <!-- 第二屏：真实核对 -->
